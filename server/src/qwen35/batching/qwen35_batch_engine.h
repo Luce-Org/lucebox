@@ -236,6 +236,7 @@ public:
         return slots_.kv_restore_feasible(slot);
     }
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool supports_images() const override;
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,

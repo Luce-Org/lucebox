@@ -96,6 +96,7 @@ public:
     bool kv_recomputable(int slot) const override;
     bool kv_restore_feasible(int slot) const override { return slots_.kv_restore_feasible(slot); }
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     int max_decode_tokens() const override;
 

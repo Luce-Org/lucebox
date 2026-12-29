@@ -71,6 +71,7 @@ public:
         return slots_.kv_restore_feasible(slot);
     }
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     bool supports_images() const override;
     AdmitResult admit_images(uint64_t request_id,

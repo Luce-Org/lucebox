@@ -397,6 +397,7 @@ std::vector<int> PrefixCache::take_orphaned_state_backups(std::vector<int> * tok
     for (int i = (int)entries_.size() - 1; i >= 0; --i) {
         const auto & entry = entries_[(size_t)i];
         if (!entry.state_only) continue;
+        if (slot_reserved(entry.slot)) continue;
         bool extended = false;
         for (int j = 0; j < (int)entries_.size(); ++j) {
             const auto & other = entries_[(size_t)j];
@@ -707,7 +708,8 @@ void PrefixCache::release_inline_reservation(uint64_t id) {
 }
 
 bool PrefixCache::slot_reserved(int slot) const {
-    return (slot >= 0 && slot == planning_kv_slot_) || capture_holds(slot);
+    return (slot >= 0 && (slot == planning_kv_slot_ || slot == full_reserved_slot_)) ||
+           capture_holds(slot);
 }
 
 bool PrefixCache::capture_holds(int slot) const {
@@ -1259,6 +1261,44 @@ void PrefixCache::invalidate_inline_snap(int slot) {
     }
 }
 
+bool PrefixCache::invalidate_exact_slot(int slot) {
+    if (full_disabled_) return false;
+    if (slot == full_reserved_slot_) full_reserved_slot_ = -1;
+    bool removed = false;
+    for (int i = (int)full_entries_.size() - 1; i >= 0; --i) {
+        if (full_entries_[(size_t)i].entry.slot == slot) {
+            if (full_has_pending_evict_ &&
+                full_entries_[(size_t)i].hash == full_pending_evict_key_) {
+                full_has_pending_evict_ = false;
+            }
+            erase_full_entry(i);
+            removed = true;
+        }
+    }
+    return removed;
+}
+
+std::vector<int> PrefixCache::all_slots() const {
+    std::vector<int> out;
+    out.reserve(entries_.size() + full_entries_.size());
+    for (const auto & e : entries_) {
+        out.push_back(e.slot);
+    }
+    for (const auto & fe : full_entries_) {
+        out.push_back(fe.entry.slot);
+    }
+    return out;
+}
+
+size_t PrefixCache::slot_bytes(int slot) const {
+    const int idx = find_slot_entry(slot);
+    if (idx >= 0) return entries_[(size_t)idx].resident_bytes;
+    for (const auto & fe : full_entries_) {
+        if (fe.entry.slot == slot) return fe.entry.resident_bytes;
+    }
+    return 0;
+}
+
 int PrefixCache::pick_evict_victim(int skip_index) const {
     // Every slot can be held by captures in flight, with nothing committed yet.
     if (entries_.empty()) return -1;
@@ -1691,11 +1731,24 @@ int PrefixCache::prepare_full_snap(const std::vector<int32_t> & prompt_ids,
         full_has_pending_evict_ = true;
         abs_slot = full_entries_.front().entry.slot;
     } else {
-        abs_slot = full_slot_base_ + full_next_slot_;
-        full_next_slot_ = (full_next_slot_ + 1) % full_cap_;
+        abs_slot = -1;
+        for (int off = 0; off < full_cap_; ++off) {
+            const int idx = (full_next_slot_ + off) % full_cap_;
+            const int cand = full_slot_base_ + idx;
+            const bool occupied = std::any_of(
+                full_entries_.begin(), full_entries_.end(),
+                [cand](const FullLruEntry & e) { return e.entry.slot == cand; });
+            if (!occupied) {
+                abs_slot = cand;
+                full_next_slot_ = (idx + 1) % full_cap_;
+                break;
+            }
+        }
+        if (abs_slot < 0) return -1;
         full_has_pending_evict_ = false;
     }
 
+    full_reserved_slot_ = abs_slot;
     return abs_slot;
 }
 
@@ -1739,6 +1792,7 @@ void PrefixCache::confirm_full_snap(int slot,
                                     size_t resident_bytes) {
     if (full_disabled_) return;
 
+    if (slot == full_reserved_slot_) full_reserved_slot_ = -1;
     if (full_has_pending_evict_) {
         int idx = find_full_entry(full_pending_evict_key_);
         if (idx >= 0) {
@@ -1775,6 +1829,7 @@ void PrefixCache::confirm_full_snap(int slot,
 
 void PrefixCache::abort_full_snap(int slot) {
     if (full_disabled_) return;
+    if (slot == full_reserved_slot_) full_reserved_slot_ = -1;
     // The reserved backend slot was cleared before generation. Purge every
     // stale key that still names it, including round-robin reuse through a
     // sparse pool where no LRU eviction key was recorded.

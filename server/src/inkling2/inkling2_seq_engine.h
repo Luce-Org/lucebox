@@ -63,6 +63,7 @@ public:
     bool reserve_decode(const StepPlan & plan) override;
     StepResult step(const StepPlan & plan) override;
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     int max_decode_tokens() const override { return kInkling2TwoDSDMaxCommit; }
 

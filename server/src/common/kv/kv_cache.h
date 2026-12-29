@@ -36,6 +36,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace luce::common {
@@ -278,6 +279,12 @@ public:
     // Drop pin `id` (the HTTP DELETE; any thread): its disk file falls under
     // the TTL again, and its RAM entry is unpinned at the next flush_pins.
     bool unpin(const std::string & id);
+    // Reconcile pins and pending pins after specific `.dkv` relative paths
+    // were deleted from disk: atomically prune only the deleted files from
+    // each pin (removing a pin entry only when no files remain), drop
+    // matching pending pins, and clear RAM pin flags for pins no longer in
+    // the catalog. Returns true if any RAM pin flag or pending pin changed.
+    bool reconcile_deleted_disk_paths(const std::vector<std::string> & deleted_paths);
     // Remember a request's prefix region in the ring (SharedPrefixes), and
     // in the pins file with it.
     void remember_prefix(const std::vector<int32_t> & prompt, const std::vector<int> & boundaries);
@@ -354,6 +361,20 @@ public:
     void enforce_budget(int keep_slot);
     // Free the state-only backups whose deeper snapshot left RAM.
     void free_orphaned_state_backups();
+
+    // Free a single RAM slot without writing it back to disk.
+    // `deferred_gpu_slots`, when provided (from memory_report()), marks
+    // slots whose empty snapshot_ref() is a GPU-resident marker (0 host bytes)
+    // rather than a materialized host snapshot.
+    bool free_ram_slot(int slot, bool include_pinned, uint64_t * freed_bytes_out = nullptr,
+                       const std::unordered_set<int> * deferred_gpu_slots = nullptr);
+    // Free all committed RAM slots (and occupied non-staging backend slots)
+    // without writing them back to disk.
+    void clear_all_ram(bool include_pinned,
+                       std::vector<int> * freed_slots_out = nullptr,
+                       std::vector<int> * skipped_slots_out = nullptr,
+                       uint64_t * freed_bytes_out = nullptr,
+                       const std::unordered_set<int> * deferred_gpu_slots = nullptr);
 
     // Graceful shutdown: write out every entry worth keeping, most recently
     // used first, while `limit_s` (counted from `started`) lasts; < 0: no
