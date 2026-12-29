@@ -265,9 +265,11 @@ static void ggml_compute_forward_ds4_indexer_mask(
         struct ggml_tensor * dst) {
     const struct ggml_tensor * base = dst->src[0];
     const struct ggml_tensor * selected = dst->src[1];
+    const struct ggml_tensor * slot_map = dst->src[2];
     GGML_ASSERT(base && selected);
     GGML_ASSERT(base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(selected->type == GGML_TYPE_I32);
+    GGML_ASSERT(!slot_map || (slot_map->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_map)));
     GGML_ASSERT(ggml_are_same_shape(base, dst));
     GGML_ASSERT(ggml_is_contiguous(base) && ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_is_contiguous(selected));
@@ -277,6 +279,8 @@ static void ggml_compute_forward_ds4_indexer_mask(
     const int top_k = (int) selected->ne[0];
     const int raw_rows = ggml_get_op_params_i32(dst, 0);
     const int n_comp = n_attn - raw_rows;
+    const int32_t * slot_data = slot_map ? (const int32_t *) slot_map->data : NULL;
+    const int slot_len = slot_map ? (int) ggml_nelements(slot_map) : 0;
     GGML_ASSERT(raw_rows >= 0 && n_comp >= 0);
     GGML_ASSERT(ggml_nrows(selected) == n_tokens);
 
@@ -294,7 +298,14 @@ static void ggml_compute_forward_ds4_indexer_mask(
         }
         for (int k = 0; k < top_k; ++k) {
             const int comp = selected_row[k];
-            if (comp >= 0 && comp < n_comp) {
+            if (slot_data) {
+                if (comp >= 0 && comp < slot_len) {
+                    const int phys = slot_data[comp];
+                    if (phys >= 0 && phys < n_attn) {
+                        dst_row[phys] = base_row[phys];
+                    }
+                }
+            } else if (comp >= 0 && comp < n_comp) {
                 dst_row[raw_rows + comp] = base_row[raw_rows + comp];
             }
         }

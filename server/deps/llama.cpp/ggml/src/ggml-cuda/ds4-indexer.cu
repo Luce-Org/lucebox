@@ -1307,6 +1307,8 @@ static __global__ void ds4_indexer_mask_scatter_kernel(
         float         * dst,
         const float   * base,
         const int32_t * selected,
+        const int32_t * slot_map,
+        int             slot_map_len,
         int64_t         n_selected,
         int             n_attn,
         int             raw_rows,
@@ -1316,6 +1318,14 @@ static __global__ void ds4_indexer_mask_scatter_kernel(
     if (index >= n_selected) return;
     const int token = (int) (index / top_k);
     const int comp = selected[index];
+    if (slot_map) {
+        if (comp < 0 || comp >= slot_map_len) return;
+        const int phys = slot_map[comp];
+        if (phys < 0 || phys >= n_attn) return;
+        const int64_t output_index = (int64_t) token * n_attn + phys;
+        dst[output_index] = base[output_index];
+        return;
+    }
     if (comp < 0 || comp >= n_comp) return;
     const int64_t output_index =
         (int64_t) token * n_attn + raw_rows + comp;
@@ -1329,9 +1339,11 @@ void ggml_cuda_op_ds4_indexer_mask(
         ggml_tensor * dst) {
     const ggml_tensor * base = dst->src[0];
     const ggml_tensor * selected = dst->src[1];
+    const ggml_tensor * slot_map = dst->src[2];
     GGML_ASSERT(base && selected);
     GGML_ASSERT(base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(selected->type == GGML_TYPE_I32);
+    GGML_ASSERT(!slot_map || (slot_map->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_map)));
     GGML_ASSERT(ggml_are_same_shape(base, dst));
     GGML_ASSERT(ggml_is_contiguous(base) && ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_is_contiguous(selected));
@@ -1357,6 +1369,8 @@ void ggml_cuda_op_ds4_indexer_mask(
             static_cast<float *>(dst->data),
             static_cast<const float *>(base->data),
             static_cast<const int32_t *>(selected->data),
+            slot_map ? static_cast<const int32_t *>(slot_map->data) : nullptr,
+            slot_map ? (int) ggml_nelements(slot_map) : 0,
             n_selected, n_attn, raw_rows, n_comp, top_k);
     CUDA_CHECK(cudaGetLastError());
 }

@@ -978,7 +978,7 @@ void test_feature_gate_kvflash_requires_reading_arch() {
     automatic.kvflash = KvFlashRequest::Auto;
 
     for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "gemma4", "laguna",
-                              "muse_glimmer", "muse-glimmer"}) {
+                              "muse_glimmer", "muse-glimmer", "nemochonk"}) {
         BackendArgs arch_args = args;
         arch_args.paged_attention = arch_is_muse_glimmer_family(arch);
         CHECK(gate_result(arch_args, arch, PlacementBackend::Cuda, fixed).empty());
@@ -993,7 +993,7 @@ void test_feature_gate_kvflash_requires_reading_arch() {
     // The refusal lists the architectures that do read it, from the table.
     const std::string refusal =
         gate_result(args, "deepseek41", PlacementBackend::Cuda, fixed);
-    CHECK(refusal.find("(supported: qwen35, qwen35moe, qwen4exp, laguna, gemma4, muse_glimmer, muse-glimmer)") !=
+    CHECK(refusal.find("(supported: qwen35, qwen35moe, qwen4exp, laguna, gemma4, muse_glimmer, muse-glimmer, nemochonk)") !=
           std::string::npos);
 }
 
@@ -1122,6 +1122,14 @@ void test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency() {
     nemo_c2.max_concurrency = 2;
     CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip).empty());
     CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, pflash).empty());
+    BackendAdmissionContext nemo_kvf;
+    nemo_kvf.kvflash = KvFlashRequest::Fixed;
+    CHECK(gate_result(nemo, "nemochonk", PlacementBackend::Hip, nemo_kvf).empty());
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, nemo_kvf).empty());
+    BackendAdmissionContext nemo_kvf_pf = nemo_kvf;
+    nemo_kvf_pf.pflash_enabled = true;
+    nemo_kvf_pf.pflash_drafter_configured = true;
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, nemo_kvf_pf).empty());
 
     BackendArgs nemo_c3 = nemo;
     nemo_c3.max_concurrency = 3;

@@ -31366,7 +31366,9 @@ namespace luce::common {
 
 struct NemochonkL1TestAccess {
     static void init_tiny_cache(ggml_backend_t cpu, NemochonkCache & c, int max_ctx,
-                                bool with_mtp = false) {
+                                bool with_mtp = false, int pool_tokens = 0,
+                                std::shared_ptr<KvFlashHostBudget> host_budget = nullptr) {
+        const int kv_rows = pool_tokens > 0 ? pool_tokens : max_ctx;
         ggml_init_params p{ggml_tensor_overhead() * 24 + 4096, nullptr, true};
         c.ctx = ggml_init(p);
         c.n_layer = 2;
@@ -31374,6 +31376,8 @@ struct NemochonkL1TestAccess {
         c.n_recr = 1;
         c.max_ctx = max_ctx;
         c.max_ctx_pad = max_ctx;
+        c.pool_tokens = pool_tokens;
+        c.pool_pad = pool_tokens;
         c.n_vocab = 16;
         c.backend = cpu;
         c.k.assign(2, nullptr);
@@ -31381,8 +31385,8 @@ struct NemochonkL1TestAccess {
         c.indexer_k.assign(2, nullptr);
         c.state.assign(2, nullptr);
         c.conv.assign(2, nullptr);
-        c.k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
-        c.v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+        c.k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, kv_rows, 1);
+        c.v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, kv_rows, 1);
         c.indexer_k[0] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
         c.state[1] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 4, 4, 1);
         c.conv[1] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, 3, 4);
@@ -31398,10 +31402,23 @@ struct NemochonkL1TestAccess {
         ggml_backend_buffer_clear(c.buf, 0);
         c.cur_pos = 0;
         c.mtp_cur_pos = 0;
+        if (pool_tokens > 0) {
+            KvFlashConfig pcfg;
+            pcfg.chunk_tokens = 4;
+            pcfg.pool_tokens = pool_tokens;
+            pcfg.sink_chunks = 1;
+            pcfg.tail_window_chunks = 1;
+            auto pager = std::make_unique<KvFlashPager>();
+            pager->set_pinned_host_backing(false);
+            TEST_ASSERT(pager->attach(pcfg, {c.k[0]}, {c.v[0]}));
+            if (host_budget) pager->set_host_budget(std::move(host_budget));
+            c.kvflash = std::move(pager);
+        }
     }
 
-    static std::unique_ptr<NemochonkBackend> make_backend(ggml_backend_t cpu, int max_ctx,
-                                                         bool with_mtp = false) {
+    static std::unique_ptr<NemochonkBackend> make_backend(
+            ggml_backend_t cpu, int max_ctx, bool with_mtp = false, int pool_tokens = 0,
+            std::shared_ptr<KvFlashHostBudget> host_budget = nullptr) {
         NemochonkBackendConfig cfg;
         auto be = std::make_unique<NemochonkBackend>(cfg);
         be->backend_ = cpu;
@@ -31411,12 +31428,46 @@ struct NemochonkL1TestAccess {
         be->w_.n_vocab = 16;
         be->w_.mtp.present = with_mtp;
         be->mtp_depth_ = with_mtp ? 1 : 0;
-        init_tiny_cache(cpu, be->cache_, max_ctx, with_mtp);
+        be->kvflash_pool_tokens_ = pool_tokens;
+        if (pool_tokens > 0) {
+            be->kvflash_host_budget_ = host_budget
+                ? std::move(host_budget)
+                : std::make_shared<KvFlashHostBudget>();
+        }
+        init_tiny_cache(cpu, be->cache_, max_ctx, with_mtp, pool_tokens, be->kvflash_host_budget_);
         auto eng = std::make_unique<NemochonkBatchEngine>(*be);
-        init_tiny_cache(cpu, eng->cache1_, max_ctx, with_mtp);
+        init_tiny_cache(cpu, eng->cache1_, max_ctx, with_mtp, pool_tokens, be->kvflash_host_budget_);
         eng->cache1_ready_ = true;
         be->batch_engine_ = std::move(eng);
         return be;
+    }
+
+    static void simulate_pooled_prefill(NemochonkBatchEngine & e, int slot,
+                                        int from_pos, int to_pos, uint8_t fill_byte) {
+        NemochonkCache & c = e.cache_of(slot);
+        TEST_ASSERT(c.kvflash != nullptr);
+        const size_t k_rb = (size_t) c.k[0]->nb[1];
+        const size_t v_rb = (size_t) c.v[0]->nb[1];
+        const size_t idx_rb = (size_t) c.indexer_k[0]->nb[1];
+        for (int pos = from_pos; pos < to_pos; ++pos) {
+            const int phys = c.kvflash->slot_for(pos);
+            TEST_ASSERT(phys >= 0);
+            std::memset(static_cast<uint8_t *>(c.k[0]->data) + (size_t) phys * k_rb, fill_byte, k_rb);
+            std::memset(static_cast<uint8_t *>(c.v[0]->data) + (size_t) phys * v_rb, fill_byte, v_rb);
+            std::memset(static_cast<uint8_t *>(c.indexer_k[0]->data) + (size_t) pos * idx_rb, fill_byte, idx_rb);
+        }
+        e.slots_[slot].prefill_pos = to_pos;
+        e.slots_[slot].last_checkpoint_idx = -1;
+        e.slots_[slot].last_checkpoint_gen = 0;
+        c.cur_pos = to_pos;
+    }
+
+    static int deferred_checkpoint_of(const NemochonkBatchEngine & e, int slot) {
+        return e.slots_[slot].deferred_checkpoint;
+    }
+
+    static void rollback_captured_checkpoint(NemochonkBatchEngine & e, int cp_idx) {
+        e.rollback_captured_checkpoint(cp_idx);
     }
 
     static void teardown_backend(std::unique_ptr<NemochonkBackend> & be) {
@@ -31453,6 +31504,10 @@ struct NemochonkL1TestAccess {
 
     static NemochonkSnapshot & snapshot(NemochonkBatchEngine & e, int idx) {
         return e.owner_.snapshots_[idx];
+    }
+
+    static NemochonkSnapshot & displaced_snapshot(NemochonkBatchEngine & e, int idx) {
+        return e.owner_.displaced_snapshots_[idx];
     }
 
     static const std::vector<int32_t> & last_committed_tokens(
@@ -31667,6 +31722,326 @@ TEST_CASE(ServerUnitFixture, test_nemochonk_l1_continuation_kv_skip_deferred_and
 
     eng->retire(0);
     eng->retire(1);
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_pooled_deferred_lifecycle) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto budget = std::make_shared<KvFlashHostBudget>();
+    auto be = NemochonkL1TestAccess::make_backend(
+        cpu, /*max_ctx=*/32, /*with_mtp=*/true, /*pool_tokens=*/16, budget);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    NemochonkCache & c1 = NemochonkL1TestAccess::cache(*eng, 1);
+    TEST_ASSERT(c0.kvflash != nullptr && c1.kvflash != nullptr);
+    TEST_ASSERT(c0.k[0]->ne[1] == 16 && c0.indexer_k[0]->ne[1] == 32);
+
+    SamplerCfg sampler;
+    PrefixStorePlan cold_plan;
+    std::vector<int32_t> prompt_a(24, 0);
+    for (size_t i = 0; i < prompt_a.size(); ++i) prompt_a[i] = (int32_t) (i + 1);
+    std::vector<int32_t> prompt_b = {90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101};
+
+    // 1. Inline capture over 16-token pool forces host eviction: sparse=true, pooled=true,
+    //    rejects drop_prefix_kv, snapshot_drop_kv, detach, displaced export, and adopt.
+    auto a1 = eng->admit_with_prefix(1, prompt_a, sampler, cold_plan);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted && a1.slot == 0);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 0, 20, 0x3A);
+    c0.mtp_cur_pos = 20;
+    const std::vector<float> pending_20 = {1.0f, 2.0f, 3.0f, 4.0f};
+    NemochonkL1TestAccess::set_slot_mtp(*eng, 0, pending_20);
+    auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 20}});
+    TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(ev1.sparse);
+    TEST_ASSERT(be->snapshot_ref(0).pooled);
+    TEST_ASSERT(!eng->drop_prefix_kv({1, 20}));
+    TEST_ASSERT(!be->snapshot_drop_kv(0));
+    TEST_ASSERT(be->snapshot_take_displaced(0).ctx() == nullptr);
+    {
+        ggml_init_params bip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+        ggml_context * bad_ctx = ggml_init(bip);
+        ggml_tensor * bad_t = ggml_new_tensor_1d(bad_ctx, GGML_TYPE_I32, 4);
+        ggml_set_name(bad_t, "snap_meta");
+        ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx, cpu);
+        NemochonkSnapshot out_snap;
+        TEST_ASSERT(!adopt_nemochonk_snapshot(c0, bad_ctx, bad_buf, 4, 1, out_snap));
+        ggml_backend_buffer_free(bad_buf);
+        ggml_free(bad_ctx);
+    }
+
+    // 2. Deferred capture at pos 24 sets sparse=true; retire() retains intact pager + mtp_cur_pos.
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 20, 24, 0x4B);
+    c0.mtp_cur_pos = 24;
+    auto ev2 = eng->capture_slot_prefix(0, {2, {2, 24}});
+    TEST_ASSERT(ev2.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(ev2.sparse);
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+    eng->retire(0);
+    TEST_ASSERT(c0.cur_pos == 24 && c0.mtp_cur_pos == 24);
+    TEST_ASSERT(c0.kvflash->n_chunks() >= 6);
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({2, 24}));
+
+    // 3. Exact continuation (fast_a) hits slot 0 with intact pager, then advances to 26 tokens
+    //    so step 4's rewind to 20 truly exercises disabled pooled fast_b.
+    std::vector<int32_t> prompt_a_ext = prompt_a;
+    prompt_a_ext.push_back(25);
+    prompt_a_ext.push_back(26);
+    PrefixStorePlan plan_a2;
+    plan_a2.restore = {2, 24};
+    auto a2 = eng->admit_with_prefix(2, prompt_a_ext, sampler, plan_a2);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted && a2.slot == 0);
+    TEST_ASSERT(a2.prefix_store.restored == plan_a2.restore);
+    TEST_ASSERT(c0.cur_pos == 24 && c0.kvflash->n_chunks() >= 6);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 24, 26, 0x4D);
+    eng->retire(0);
+    TEST_ASSERT(c0.cur_pos == 26 && c0.kvflash->n_chunks() == 7);
+    {
+        std::vector<int> consumed_inv;
+        eng->drain_invalidated_prefix_slots(consumed_inv);
+        TEST_ASSERT(consumed_inv.size() == 1 && consumed_inv[0] == 1);
+    }
+
+    // 4. Shorter-prefix rewind must NOT use fast_b KV-skip: restores exact 5-chunk archive.
+    std::vector<int32_t> prompt_rewind(prompt_a.begin(), prompt_a.begin() + 20);
+    prompt_rewind.push_back(777);
+    PrefixStorePlan plan_rewind;
+    plan_rewind.restore = {1, 20};
+    auto r1 = eng->admit_with_prefix(3, prompt_rewind, sampler, plan_rewind);
+    TEST_ASSERT(r1.status == BatchEngine::AdmitResult::Status::admitted && r1.slot == 0);
+    TEST_ASSERT(r1.prefix_store.restored == plan_rewind.restore);
+    TEST_ASSERT(c0.cur_pos == 20);
+    TEST_ASSERT(c0.kvflash->n_chunks() == 5);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 20, 21, 0x4E);
+    eng->retire(0);
+
+    // 5. Displaced pooled snapshot export rejected.
+    auto b1 = eng->admit_with_prefix(4, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(b1.status == BatchEngine::AdmitResult::Status::admitted && b1.slot == 1);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 1, 0, 8, 0x5C);
+    auto ev_ov = NemochonkL1TestAccess::capture_inline(*eng, 1, {3, {1, 8}});
+    TEST_ASSERT(ev_ov.status == PrefixStoreEvent::Status::saved && ev_ov.sparse);
+    TEST_ASSERT(be->snapshot_take_displaced(0).ctx() == nullptr);
+    eng->retire(1);
+
+    // 6. Pooled snapshot_detach rejected cleanly.
+    TEST_ASSERT(be->snapshot_detach(0).ctx() == nullptr);
+    TEST_ASSERT(!be->snapshot_used(0));
+
+    // 7. Non-destructive flush failure preserves live deferred ownership;
+    //    destructive flush failure clears links and reports cache-slot invalidation.
+    auto a3 = eng->admit_with_prefix(5, prompt_a, sampler, cold_plan);
+    TEST_ASSERT(a3.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s_def = a3.slot;
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, s_def, 0, 24, 0x6D);
+    auto ev_def = eng->capture_slot_prefix(s_def, {4, {3, 24}});
+    TEST_ASSERT(ev_def.status == PrefixStoreEvent::Status::saved && ev_def.sparse);
+    TEST_ASSERT(NemochonkL1TestAccess::deferred_checkpoint_of(*eng, s_def) == 2);
+    budget->max_bytes = 1;
+    TEST_ASSERT(!eng->flush_deferred_slot(s_def, /*drop_on_fail=*/false));
+    TEST_ASSERT(NemochonkL1TestAccess::deferred_checkpoint_of(*eng, s_def) == 2);
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({3, 24}));
+    auto ev_def_fail = eng->capture_slot_prefix(s_def, {5, {4, 24}});
+    TEST_ASSERT(ev_def_fail.status == PrefixStoreEvent::Status::failed);
+    TEST_ASSERT(NemochonkL1TestAccess::deferred_checkpoint_of(*eng, s_def) == 2);
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({3, 24}));
+    TEST_ASSERT(!eng->flush_deferred_slot(s_def, /*drop_on_fail=*/true));
+    TEST_ASSERT(NemochonkL1TestAccess::deferred_checkpoint_of(*eng, s_def) == -1);
+    TEST_ASSERT(!eng->prefix_checkpoint_restorable({3, 24}));
+    std::vector<int> invalidated;
+    eng->drain_invalidated_prefix_slots(invalidated);
+    TEST_ASSERT(invalidated.size() == 1 && invalidated[0] == 2);
+    eng->drain_invalidated_prefix_slots(invalidated);
+    TEST_ASSERT(invalidated.empty());
+    eng->retire(s_def);
+
+    // 8. Pooled fast_a requires exact checkpoint provenance (matching tokens alone are rejected).
+    budget->max_bytes = 0;
+    eng->invalidate_live_slots();
+    std::vector<int32_t> prompt_prov(prompt_a.begin(), prompt_a.begin() + 20);
+    std::vector<int32_t> prompt_prov_ext = prompt_prov;
+    prompt_prov_ext.push_back(555);
+    auto p0 = eng->admit_with_prefix(6, prompt_prov, sampler, cold_plan);
+    TEST_ASSERT(p0.status == BatchEngine::AdmitResult::Status::admitted && p0.slot == 0);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 0, 20, 0x31);
+    auto ev_p0 = NemochonkL1TestAccess::capture_inline(*eng, 0, {6, {1, 20}});
+    TEST_ASSERT(ev_p0.status == PrefixStoreEvent::Status::saved && ev_p0.sparse);
+    eng->retire(0);
+    auto p1 = eng->admit_with_prefix(7, prompt_prov, sampler, cold_plan);
+    TEST_ASSERT(p1.status == BatchEngine::AdmitResult::Status::admitted && p1.slot == 1);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 1, 0, 20, 0x7F);
+    auto ev_p1 = NemochonkL1TestAccess::capture_inline(*eng, 1, {7, {1, 20}});
+    TEST_ASSERT(ev_p1.status == PrefixStoreEvent::Status::saved && ev_p1.sparse);
+    // Keep slot 1 occupied so p_res is forced onto idle slot 0 (matching tokens, stale generation).
+    PrefixStorePlan plan_prov;
+    plan_prov.restore = {1, 20};
+    auto p_res = eng->admit_with_prefix(8, prompt_prov_ext, sampler, plan_prov);
+    TEST_ASSERT(p_res.status == BatchEngine::AdmitResult::Status::admitted && p_res.slot == 0);
+    TEST_ASSERT(p_res.prefix_store.restored == plan_prov.restore);
+    TEST_ASSERT(static_cast<uint8_t *>(c0.indexer_k[0]->data)[0] == 0x7F);
+
+    // 9. Corrupted CoW archive fails preflight BEFORE mutating live indexer/state/conv tensors.
+    NemochonkSnapshot bad_snap;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, bad_snap, nullptr, 0, 20));
+    TEST_ASSERT(bad_snap.kvflash_snap.chunks.size() >= 2);
+    int32_t dup_blk = -1;
+    for (auto & ch : bad_snap.kvflash_snap.chunks) {
+        if (ch.block >= 0) {
+            if (dup_blk < 0) dup_blk = ch.block;
+            else { ch.block = dup_blk; break; }
+        }
+    }
+    TEST_ASSERT(dup_blk >= 0);
+    static_cast<uint8_t *>(c0.indexer_k[0]->data)[0] = 0xAA;
+    static_cast<uint8_t *>(c0.state[1]->data)[0] = 0xBB;
+    static_cast<uint8_t *>(c0.conv[1]->data)[0] = 0xCC;
+    TEST_ASSERT(!restore_nemochonk_snapshot(bad_snap, c0));
+    TEST_ASSERT(static_cast<uint8_t *>(c0.indexer_k[0]->data)[0] == 0xAA);
+    TEST_ASSERT(static_cast<uint8_t *>(c0.state[1]->data)[0] == 0xBB);
+    TEST_ASSERT(static_cast<uint8_t *>(c0.conv[1]->data)[0] == 0xCC);
+    free_nemochonk_snapshot(bad_snap);
+
+    eng->retire(0);
+    eng->retire(1);
+
+    // 10. Malformed out-of-range checkpoint ID safely falls back cold without OOB.
+    {
+        PrefixStorePlan plan_bad;
+        plan_bad.restore = {999, 20};
+        auto res_bad = eng->admit_with_prefix(9, prompt_a, sampler, plan_bad);
+        TEST_ASSERT(res_bad.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(res_bad.prefix_store.invalidated == plan_bad.restore);
+        eng->retire(res_bad.slot);
+    }
+
+    // 11. Deferred flush failure -> smaller replacement succeeds -> fatal step rollback
+    //     without materialized displaced incumbent must report cache-slot invalidation
+    //     so PrefixCache drops the orphaned entry and recapture is not blocked.
+    {
+        const std::string tpath = write_deepseek_marker_tokenizer_fixture();
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(tpath.c_str()));
+        PrefixCache pc(8, tok);
+
+        std::vector<int> dummy_inv;
+        eng->drain_invalidated_prefix_slots(dummy_inv);
+        budget->max_bytes = 0;
+
+        auto s0 = eng->admit_with_prefix(10, prompt_a, sampler, cold_plan);
+        TEST_ASSERT(s0.status == BatchEngine::AdmitResult::Status::admitted && s0.slot == 0);
+        NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 0, 24, 0x22);
+        auto ev_d = eng->capture_slot_prefix(0, {8, {3, 24}});
+        TEST_ASSERT(ev_d.status == PrefixStoreEvent::Status::saved && ev_d.sparse);
+        TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 2));
+        pc.confirm_inline_snap(2, 24, prompt_a, /*protect=*/false, 1024);
+
+        budget->max_bytes = budget->used_bytes.load() + 3 * c0.kvflash->chunk_bytes();
+        auto s1 = eng->admit_with_prefix(11, prompt_b, sampler, cold_plan);
+        TEST_ASSERT(s1.status == BatchEngine::AdmitResult::Status::admitted && s1.slot == 1);
+        NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 1, 0, 4, 0x44);
+        auto ev_rep = NemochonkL1TestAccess::capture_inline(*eng, 1, {9, {3, 4}});
+        TEST_ASSERT(ev_rep.status == PrefixStoreEvent::Status::saved && ev_rep.sparse);
+        TEST_ASSERT(NemochonkL1TestAccess::displaced_snapshot(*eng, 2).ctx == nullptr);
+
+        NemochonkL1TestAccess::rollback_captured_checkpoint(*eng, 2);
+        TEST_ASSERT(!eng->prefix_checkpoint_restorable({3, 24}));
+        std::vector<int> inv;
+        eng->drain_invalidated_prefix_slots(inv);
+        TEST_ASSERT(std::find(inv.begin(), inv.end(), 2) != inv.end());
+        for (int s : inv) pc.invalidate_inline_snap(s);
+        auto recap = pc.reserve_inline_snap(prompt_a, 0, false, 24);
+        TEST_ASSERT(recap.active());
+        recap.cancel();
+
+        budget->max_bytes = 0;
+        eng->retire(0);
+        eng->retire(1);
+        remove_test_path(tpath);
+    }
+
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_props_kvflash_shared_host_accounting) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto budget = std::make_shared<KvFlashHostBudget>();
+    auto be = NemochonkL1TestAccess::make_backend(
+        cpu, /*max_ctx=*/32, /*with_mtp=*/false, /*pool_tokens=*/16, budget);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    SamplerCfg sampler;
+    PrefixStorePlan cold_plan;
+    std::vector<int32_t> prompt_a(24, 1);
+
+    auto a0 = eng->admit_with_prefix(1, prompt_a, sampler, cold_plan);
+    TEST_ASSERT(a0.status == BatchEngine::AdmitResult::Status::admitted && a0.slot == 0);
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 0, 20, 0x1A);
+    auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 20}});
+    TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved && ev1.sparse);
+
+    // Deferred checkpoint #2 on live slot 0 at pos 24.
+    NemochonkL1TestAccess::simulate_pooled_prefill(*eng, 0, 20, 24, 0x2B);
+    auto ev2 = eng->capture_slot_prefix(0, {2, {2, 24}});
+    TEST_ASSERT(ev2.status == PrefixStoreEvent::Status::saved && ev2.sparse);
+
+    // Overwrite checkpoint #1 so its CoW snapshot moves to displaced_snapshots_[0].
+    auto ev3 = NemochonkL1TestAccess::capture_inline(*eng, 0, {3, {1, 24}});
+    TEST_ASSERT(ev3.status == PrefixStoreEvent::Status::saved && ev3.sparse);
+
+    // Compute exact unique KvFlashHostChunk bytes across live pager + displaced + active snap.
+    std::unordered_set<const KvFlashHostChunk *> expected_seen;
+    const size_t live_kvf =
+        c0.kvflash->unique_host_bytes(expected_seen) +
+        NemochonkL1TestAccess::cache(*eng, 1).kvflash->unique_host_bytes(expected_seen);
+    const auto & d0 = NemochonkL1TestAccess::displaced_snapshot(*eng, 0);
+    const uint64_t d0_non_kvf = (d0.buf ? (uint64_t) ggml_backend_buffer_get_size(d0.buf) : 0) +
+        (uint64_t) ((d0.logits.capacity() + d0.pending_h.capacity()) * sizeof(float) +
+                    d0.tokens.capacity() * sizeof(int32_t));
+    const size_t d0_kvf = d0.kvflash_snap.unique_host_bytes(expected_seen);
+    const size_t snap0_kvf =
+        NemochonkL1TestAccess::snapshot(*eng, 0).kvflash_snap.unique_host_bytes(expected_seen);
+    const auto rep = be->memory_report();
+    TEST_ASSERT(rep.available);
+    TEST_ASSERT(rep.cache.host_state_bytes == eng->host_state_bytes() + live_kvf + d0_non_kvf + d0_kvf);
+    bool saw_deferred = false;
+    bool saw_materialized = false;
+    for (const auto & s : rep.snapshots) {
+        if (s.slot == 1) {
+            saw_deferred = (s.bytes == 0 && !s.host && s.live_slot == 0);
+        } else if (s.slot == 0) {
+            const auto & sn0 = NemochonkL1TestAccess::snapshot(*eng, 0);
+            const uint64_t sn0_non_kvf = (uint64_t) (
+                (sn0.logits.capacity() + sn0.pending_h.capacity()) * sizeof(float) +
+                sn0.tokens.capacity() * sizeof(int32_t));
+            saw_materialized = (s.live_slot == -1 && s.host &&
+                                s.host_copy_bytes == sn0_non_kvf + snap0_kvf);
+        }
+    }
+    TEST_ASSERT(saw_deferred && saw_materialized);
+
+    // Release snapshots and reset slot 0: all KVFlash host bytes drop to 0.
+    be->snapshot_free(0);
+    be->snapshot_free(1);
+    be->snapshot_drop_displaced(0);
+    eng->retire(0);
+    eng->invalidate_live_slots();
+    std::unordered_set<const KvFlashHostChunk *> after_seen;
+    TEST_ASSERT(c0.kvflash->unique_host_bytes(after_seen) == 0);
+    const auto rep_after = be->memory_report();
+    TEST_ASSERT(rep_after.snapshots.empty());
+    TEST_ASSERT(rep_after.cache.host_state_bytes < rep.cache.host_state_bytes);
+
     NemochonkL1TestAccess::teardown_backend(be);
     ggml_backend_free(cpu);
 }

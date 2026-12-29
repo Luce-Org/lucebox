@@ -41,27 +41,34 @@ size_t nemochonk_prefill_mem_budget_bytes() {
     return budget;
 }
 
-int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad) {
+int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad,
+                                    int min_kv_pad, int recall_topk_per_tok_bytes,
+                                    int64_t budget_bytes) {
     if (want <= 0) return 1;
-    const size_t budget = nemochonk_prefill_mem_budget_bytes();
+    const size_t budget = budget_bytes >= 0
+        ? (size_t) budget_bytes
+        : nemochonk_prefill_mem_budget_bytes();
     if (budget == 0) return want;
     // Peak transient bytes per (KV position * token) in the sparse path:
     //   F32 base mask 4 + F32 indexer scores 4 + F32 masked mask 4 +
     //   F16 attention mask 2 + tiled top-k workspace ~3 = ~11-12; use 16 for
-    //   headroom (attention/moe activations, alignment, pool slack).
-    constexpr size_t bytes_per_kv_token = 16;
+    //   headroom (28 when recall capture adds logical masks + scores).
+    const size_t bytes_per_kv_token = recall_topk_per_tok_bytes > 0 ? 28u : 16u;
     const int ctx = max_ctx > 0 ? max_ctx : 8192;
     int64_t max_pad = max_ctx_pad > 0 ? (int64_t) max_ctx_pad
                                        : (int64_t) (((ctx + 255) / 256) * 256);
     if (max_pad <= 0) max_pad = 256;
-    // Find the largest feasible n <= want satisfying bytes_per_kv_token * kv_bound(pos0 + n) * n <= budget.
+    // Find the largest feasible n <= want satisfying per_tok_bytes(kv_bound(pos0 + n)) * n <= budget.
     // Computing kv_bound from pos0 + want pessimistically shrank larger wants (e.g. 4096 -> 1536 < 2048).
     auto fits = [&](int64_t n) -> bool {
         int64_t kv_bound = (int64_t) pos0 + n;
+        if (min_kv_pad > 0 && kv_bound < (int64_t) min_kv_pad) kv_bound = (int64_t) min_kv_pad;
         if (kv_bound > max_pad) kv_bound = max_pad;
         kv_bound = ((kv_bound + 255) / 256) * 256;
         if (kv_bound < 256) kv_bound = 256;
-        return (size_t) n <= budget / (bytes_per_kv_token * (size_t) kv_bound);
+        const size_t per_tok_bytes =
+            bytes_per_kv_token * (size_t) kv_bound + (size_t) std::max(0, recall_topk_per_tok_bytes);
+        return (size_t) n <= budget / std::max<size_t>(1, per_tok_bytes);
     };
     if (fits(want)) return want;
     int64_t lo = 1, hi = want;
@@ -178,7 +185,13 @@ struct Builder {
     int kv_len = 0;
     int kv_pad = 0;
     ggml_tensor * kq_mask_base = nullptr;
+    ggml_tensor * idx_mask_base = nullptr;     // logical [kv_pad, T] resident-only mask for pooled indexer attention
+    ggml_tensor * recall_mask_base = nullptr;  // optional logical [kv_pad, T] full causal mask for recall voting
+    ggml_tensor * kv_write_rows = nullptr;  // I64 [T] physical KV rows when pooled
+    ggml_tensor * slot_map = nullptr;       // I32 [kv_pad] logical->physical row map (-1 = evicted)
     ggml_tensor * pos_idx = nullptr;  // I64 [T] row indices for cache writes (stable graphs)
+    bool capture_idx_topk = false;
+    std::vector<ggml_tensor *> idx_topk_nodes;
     NemochonkCache * cache2 = nullptr;  // optional 2nd slot for batched 2-slot verify (T = 2*R)
     int kv_pad2 = 0;
     ggml_tensor * kq_mask_base2 = nullptr;
@@ -588,10 +601,12 @@ struct Builder {
             k_idx = mm(L.indexer_attn_k, x);  // [128, T]
         }
 
-        // Store K/V into the attention cache at [pos0, pos0+T). Stable
-        // decode/verify graphs write via row indices so the graph keeps fixed
-        // tensor pointers (and can be captured/replayed).
-        if (pos_idx) {
+        // Store K/V into the attention cache at physical rows (when pooled) or
+        // logical [pos0, pos0+T). Indexer K always stays at logical positions.
+        if (kv_write_rows) {
+            ggml_build_forward_expand(gf, ggml_set_rows(c, k_cache, k, kv_write_rows));
+            ggml_build_forward_expand(gf, ggml_set_rows(c, v_cache, v, kv_write_rows));
+        } else if (pos_idx) {
             ggml_build_forward_expand(gf, ggml_set_rows(c, k_cache, k, pos_idx));
             ggml_build_forward_expand(gf, ggml_set_rows(c, v_cache, v, pos_idx));
         } else {
@@ -620,10 +635,10 @@ struct Builder {
 
         ggml_tensor * mask_f16 = nullptr;
         const int n_kv = pos0 + T;
-        // Stable graphs (pos_idx != nullptr) are reused across all positions in
-        // a kv_pad bucket, so size the indexer key view to kv_pad and gate
-        // visibility via kq_mask_base instead of baking build-time pos0/n_kv.
-        const int idx_rows = pos_idx ? kv_pad : n_kv;
+        const int kv_view_pad = (kv_write_rows && kq_mask_base) ? (int) kq_mask_base->ne[0] : kv_pad;
+        // Stable and pooled graphs size the indexer key view to kv_pad and gate
+        // visibility via idx_mask_base/kq_mask_base.
+        const int idx_rows = (pos_idx || kv_write_rows) ? kv_pad : n_kv;
         if (idx_rows <= w.indexer_top_k) {
             mask_f16 = ggml_cast(c, kq_mask_base, GGML_TYPE_F16);
         } else {
@@ -640,19 +655,32 @@ struct Builder {
 
             ggml_tensor * keys = ggml_view_2d(c, idx_cache, 128, idx_rows,
                 idx_cache->nb[1], 0);
-            ggml_tensor * scores = pos_idx
-                ? (verify
-                    ? ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, kq_mask_base, 1)
-                    : ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, kq_mask_base, 0, 1))
-                : ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1);
+            ggml_tensor * imask = idx_mask_base ? idx_mask_base : kq_mask_base;
+            ggml_tensor * scores = (pos_idx && verify)
+                ? ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, imask, 1)
+                : ((pos_idx || idx_mask_base)
+                    ? ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, imask, 0, 1)
+                    : ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1));
             ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
-            ggml_tensor * masked = ggml_ds4_indexer_mask(c, kq_mask_base, topk, 0);
+            if (capture_idx_topk) {
+                ggml_tensor * cap_topk = topk;
+                if (recall_mask_base) {
+                    ggml_tensor * r_scores = ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, recall_mask_base, 0, 1);
+                    cap_topk = ggml_top_k(c, r_scores, w.indexer_top_k);
+                }
+                ggml_set_output(cap_topk);
+                ggml_build_forward_expand(gf, cap_topk);
+                idx_topk_nodes.push_back(cap_topk);
+            }
+            ggml_tensor * masked = slot_map
+                ? ggml_ds4_indexer_mask_pool(c, kq_mask_base, topk, slot_map)
+                : ggml_ds4_indexer_mask(c, kq_mask_base, topk, 0);
             mask_f16 = ggml_cast(c, masked, GGML_TYPE_F16);
         }
 
-        ggml_tensor * k_view = ggml_view_3d(c, k_cache, D, kv_pad, 1,
+        ggml_tensor * k_view = ggml_view_3d(c, k_cache, D, kv_view_pad, 1,
             k_cache->nb[1], k_cache->nb[2], 0);
-        ggml_tensor * v_view = ggml_view_3d(c, v_cache, D, kv_pad, 1,
+        ggml_tensor * v_view = ggml_view_3d(c, v_cache, D, kv_view_pad, 1,
             v_cache->nb[1], v_cache->nb[2], 0);
         ggml_tensor * qfa = ggml_cont(c, ggml_permute(c, q3, 0, 2, 1, 3));  // [D, T, H, 1]
         ggml_tensor * attn = ggml_flash_attn_ext(c, qfa, k_view, v_view, mask_f16,
@@ -1078,7 +1106,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                                 ggml_tensor ** out_logits_expert_tensor,
                                 int top_k,
                                 std::vector<int32_t> * out_top_ids,
-                                std::vector<float> * out_top_vals) {
+                                std::vector<float> * out_top_vals,
+                                std::vector<int32_t> * out_idx_topk,
+                                bool recall_unmasked) {
     if (n_tokens <= 0) return false;
     const int kv_len = pos0 + n_tokens;
     if (kv_len > cache.max_ctx) {
@@ -1097,8 +1127,20 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         return false;
     }
 
+    const bool pooled = (cache.kvflash != nullptr);
+    const bool capture_topk = (out_idx_topk != nullptr);
+    if (pooled && !cache.kvflash->alloc_span(pos0, n_tokens)) {
+        set_last_error(kNemochonkKvFlashAllocErr);
+        return false;
+    }
     const auto t_profile0 = std::chrono::steady_clock::now();
-    const bool stable = n_tokens <= NEMOCHONK_MTP_MAX_VERIFY;
+    const bool stable = (n_tokens <= NEMOCHONK_MTP_MAX_VERIFY) && !capture_topk;
+    int phys_pad = kv_pad;
+    if (pooled) {
+        const int ext = cache.kvflash->resident_row_extent();
+        const int ext_pad = ((std::max(1, ext) + 255) / 256) * 256;
+        phys_pad = std::min(cache.pool_pad, std::max(256, ext_pad));
+    }
     const bool greedy_only = (out_greedy_tok != nullptr && !lazy_logits &&
                               ((n_tokens == 1 && !all_logits && !verify) ||
                                (verify && all_logits)));
@@ -1116,7 +1158,8 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     if (stable) {
         const int skind = (verify ? 1 : 0) | (all_logits ? 2 : 0) | (want_top_k ? 4 : 0) | (greedy_only ? 8 : 0);
         const int sa = want_top_k ? (n_tokens | (top_k << 8)) : n_tokens;
-        se = acquire_stable_entry(cache, skind, sa, kv_pad, target_backend, expert_backend);
+        se = acquire_stable_entry(cache, skind, sa, kv_pad, target_backend, expert_backend,
+                                    pooled ? phys_pad : 0);
         if (!se) {
             set_last_error("nemochonk: graph context allocation failed");
             return false;
@@ -1152,6 +1195,10 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
 
     ggml_tensor * inp_embed = nullptr;
     ggml_tensor * kq_mask_base = nullptr;
+    ggml_tensor * idx_mask_base = nullptr;
+    ggml_tensor * recall_mask_base = nullptr;
+    ggml_tensor * kv_write_rows = nullptr;
+    ggml_tensor * slot_map = nullptr;
     ggml_tensor * pos_idx = nullptr;
     ggml_tensor * x = nullptr;
     ggml_tensor * logits = nullptr;
@@ -1165,6 +1212,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     ggml_tensor * top_ids_expert = nullptr;
     ggml_tensor * top_vals_expert = nullptr;
     std::vector<ggml_tensor *> expert_nodes;
+    std::vector<ggml_tensor *> idx_topk_nodes;
 
     if (!reuse) {
         gf = ggml_new_graph_custom(ctx, kNemochonkGraphNodes, false);
@@ -1173,9 +1221,29 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         ggml_set_name(inp_embed, "inp_embed");
         ggml_set_input(inp_embed);
 
-        kq_mask_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv_pad, n_tokens, 1, 1);
+        kq_mask_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, phys_pad, n_tokens, 1, 1);
         ggml_set_name(kq_mask_base, "kq_mask_base");
         ggml_set_input(kq_mask_base);
+        if (pooled) {
+            kv_write_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+            ggml_set_name(kv_write_rows, "kv_write_rows");
+            ggml_set_input(kv_write_rows);
+            // Match line 625 (idx_rows <= indexer_top_k skips the indexer subgraph):
+            // avoid declaring unreferenced input tensors that ggml won't allocate.
+            if (kv_pad > w.indexer_top_k) {
+                idx_mask_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv_pad, n_tokens, 1, 1);
+                ggml_set_name(idx_mask_base, "idx_mask_base");
+                ggml_set_input(idx_mask_base);
+                slot_map = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv_pad);
+                ggml_set_name(slot_map, "slot_map");
+                ggml_set_input(slot_map);
+                if (capture_topk && recall_unmasked) {
+                    recall_mask_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv_pad, n_tokens, 1, 1);
+                    ggml_set_name(recall_mask_base, "recall_mask_base");
+                    ggml_set_input(recall_mask_base);
+                }
+            }
+        }
         if (stable) {
             pos_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
             ggml_set_name(pos_idx, "pos_idx");
@@ -1184,8 +1252,13 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
 
         Builder b(ctx, gf, w, cache, pos0, n_tokens, kv_pad);
         b.kq_mask_base = kq_mask_base;
+        b.idx_mask_base = idx_mask_base;
+        b.recall_mask_base = recall_mask_base;
+        b.kv_write_rows = kv_write_rows;
+        b.slot_map = slot_map;
         b.pos_idx = pos_idx;
         b.verify = verify;
+        b.capture_idx_topk = capture_topk;
 
         x = b.build_trunk(inp_embed);
         if (!x) {
@@ -1194,6 +1267,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             return false;
         }
         expert_nodes = b.expert_nodes;
+        idx_topk_nodes = b.idx_topk_nodes;
         if (want_hidden || stable) {
             ggml_set_name(x, "hidden");
             ggml_set_output(x);
@@ -1312,6 +1386,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             se->split_cached = false;
             se->in_embed = inp_embed;
             se->in_mask = kq_mask_base;
+            se->in_idx_mask = idx_mask_base;
+            se->in_kv_wrows = kv_write_rows;
+            se->in_slot_map = slot_map;
             se->in_pos = pos_idx;
             se->out_logits = logits;
             se->out_logits_expert = logits_expert;
@@ -1333,6 +1410,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             se->split_cached = true;
             se->in_embed = inp_embed;
             se->in_mask = kq_mask_base;
+            se->in_idx_mask = idx_mask_base;
+            se->in_kv_wrows = kv_write_rows;
+            se->in_slot_map = slot_map;
             se->in_pos = pos_idx;
             se->out_logits = logits;
             se->out_logits_expert = logits_expert;
@@ -1351,6 +1431,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     } else {
         inp_embed = se->in_embed;
         kq_mask_base = se->in_mask;
+        idx_mask_base = se->in_idx_mask;
+        kv_write_rows = se->in_kv_wrows;
+        slot_map = se->in_slot_map;
         pos_idx = se->in_pos;
         x = se->out_hidden;
         logits = se->out_logits;
@@ -1434,7 +1517,11 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     const auto t_profile_alloc = std::chrono::steady_clock::now();
 
     const size_t embed_bytes = sizeof(float) * (size_t) w.n_embd * (size_t) n_tokens;
-    const size_t mask_bytes = sizeof(float) * (size_t) kv_pad * (size_t) n_tokens;
+    const size_t mask_bytes = sizeof(float) * (size_t) phys_pad * (size_t) n_tokens;
+    const size_t idx_mask_bytes = idx_mask_base ? sizeof(float) * (size_t) kv_pad * (size_t) n_tokens : 0;
+    const size_t recall_mask_bytes = recall_mask_base ? sizeof(float) * (size_t) kv_pad * (size_t) n_tokens : 0;
+    const size_t kv_wrows_bytes = kv_write_rows ? sizeof(int64_t) * (size_t) n_tokens : 0;
+    const size_t slot_map_bytes = slot_map ? sizeof(int32_t) * (size_t) kv_pad : 0;
     const size_t pos_bytes = pos_idx ? sizeof(int64_t) * (size_t) n_tokens : 0;
     const size_t logit_rows = all_logits ? (size_t) n_tokens : 1;
     const bool defer_logits = lazy_logits && all_logits && (direct || split_cached) &&
@@ -1445,11 +1532,56 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     const size_t top_t_bytes = want_top_k ? (sizeof(int32_t) + sizeof(float)) * (size_t) top_k * logit_rows : 0;
     const size_t hidden_bytes = want_hidden ? sizeof(float) * (size_t) w.n_embd * (size_t) n_tokens : 0;
 
-    std::vector<float> mask((size_t) kv_pad * (size_t) n_tokens, -INFINITY);
-    for (int t = 0; t < n_tokens; ++t) {
-        const int visible = pos0 + t + 1;
-        float * row = mask.data() + (size_t) t * kv_pad;
-        for (int col = 0; col < visible; ++col) row[col] = 0.0f;
+    std::vector<float> mask((size_t) phys_pad * (size_t) n_tokens, -INFINITY);
+    std::vector<float> idx_mask;
+    std::vector<float> recall_mask;
+    std::vector<int64_t> kv_wrows_host;
+    std::vector<int32_t> slot_map_host;
+    if (pooled) {
+        std::vector<int32_t> spos((size_t) cache.kvflash->arena_tokens(), -1);
+        cache.kvflash->fill_slot_pos(spos.data());
+        const int s_hi = std::min(phys_pad, (int) spos.size());
+        for (int t = 0; t < n_tokens; ++t) {
+            const int abs_q = pos0 + t;
+            float * row = mask.data() + (size_t) t * phys_pad;
+            for (int p = 0; p < s_hi; ++p) {
+                const int lp = spos[(size_t) p];
+                if (lp >= 0 && lp <= abs_q) row[p] = 0.0f;
+            }
+        }
+        kv_wrows_host.resize((size_t) n_tokens);
+        for (int t = 0; t < n_tokens; ++t) kv_wrows_host[(size_t) t] = (int64_t) cache.kvflash->slot_of(pos0 + t);
+        if (slot_map || idx_mask_base) {
+            slot_map_host.assign((size_t) kv_pad, -1);
+            for (int j = 0; j < kv_len; ++j) slot_map_host[(size_t) j] = cache.kvflash->slot_of(j);
+        }
+        if (idx_mask_base) {
+            // Keep actual attention selection strictly resident-only so evicted
+            // rows never steal top-k slots from resident evidence.
+            idx_mask.assign((size_t) kv_pad * (size_t) n_tokens, -INFINITY);
+            for (int t = 0; t < n_tokens; ++t) {
+                const int visible = pos0 + t + 1;
+                float * irow = idx_mask.data() + (size_t) t * kv_pad;
+                for (int col = 0; col < visible; ++col) {
+                    if (slot_map_host[(size_t) col] >= 0) irow[col] = 0.0f;
+                }
+            }
+        }
+        if (recall_mask_base) {
+            // Unmasked causal scores feed recall voting separately from attention.
+            recall_mask.assign((size_t) kv_pad * (size_t) n_tokens, -INFINITY);
+            for (int t = 0; t < n_tokens; ++t) {
+                const int visible = pos0 + t + 1;
+                float * rrow = recall_mask.data() + (size_t) t * kv_pad;
+                for (int col = 0; col < visible; ++col) rrow[col] = 0.0f;
+            }
+        }
+    } else {
+        for (int t = 0; t < n_tokens; ++t) {
+            const int visible = pos0 + t + 1;
+            float * row = mask.data() + (size_t) t * kv_pad;
+            for (int col = 0; col < visible; ++col) row[col] = 0.0f;
+        }
     }
     std::vector<int64_t> idx;
     if (pos_idx) {
@@ -1458,7 +1590,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     }
 
     const bool use_pinned = stable && (direct || split_cached) && nemochonk_pinned_io_enabled() &&
-        cache.io_stage.reserve(target_backend, embed_bytes + mask_bytes + pos_bytes + logits_bytes + top_t_bytes + hidden_bytes + 4096);
+        cache.io_stage.reserve(target_backend, embed_bytes + mask_bytes + idx_mask_bytes + kv_wrows_bytes + slot_map_bytes + pos_bytes + logits_bytes + top_t_bytes + hidden_bytes + 4096);
     const size_t logits_e_bytes = (!defer_logits && !greedy_only && !want_top_k && logits_expert)
         ? sizeof(float) * (size_t) w.vocab_expert * logit_rows : 0;
     const size_t expert_stage_need = greedy_only
@@ -1472,10 +1604,18 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         if (use_pinned_expert) cache.io_stage_expert.reset();
         cache.io_stage.set(target_backend, inp_embed, embed, 0, embed_bytes);
         cache.io_stage.set(target_backend, kq_mask_base, mask.data(), 0, mask_bytes);
+        if (idx_mask_base) cache.io_stage.set(target_backend, idx_mask_base, idx_mask.data(), 0, idx_mask_bytes);
+        if (recall_mask_base) cache.io_stage.set(target_backend, recall_mask_base, recall_mask.data(), 0, recall_mask_bytes);
+        if (kv_write_rows) cache.io_stage.set(target_backend, kv_write_rows, kv_wrows_host.data(), 0, kv_wrows_bytes);
+        if (slot_map) cache.io_stage.set(target_backend, slot_map, slot_map_host.data(), 0, slot_map_bytes);
         if (pos_idx) cache.io_stage.set(target_backend, pos_idx, idx.data(), 0, pos_bytes);
     } else {
         ggml_backend_tensor_set(inp_embed, embed, 0, embed_bytes);
         ggml_backend_tensor_set(kq_mask_base, mask.data(), 0, mask_bytes);
+        if (idx_mask_base) ggml_backend_tensor_set(idx_mask_base, idx_mask.data(), 0, idx_mask_bytes);
+        if (recall_mask_base) ggml_backend_tensor_set(recall_mask_base, recall_mask.data(), 0, recall_mask_bytes);
+        if (kv_write_rows) ggml_backend_tensor_set(kv_write_rows, kv_wrows_host.data(), 0, kv_wrows_bytes);
+        if (slot_map) ggml_backend_tensor_set(slot_map, slot_map_host.data(), 0, slot_map_bytes);
         if (pos_idx) ggml_backend_tensor_set(pos_idx, idx.data(), 0, pos_bytes);
     }
     const auto t_profile_upload = std::chrono::steady_clock::now();
@@ -1695,6 +1835,18 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             ggml_backend_tensor_get(x, out_hidden.data(), 0, hidden_bytes);
         }
     }
+    if (capture_topk) {
+        out_idx_topk->clear();
+        if (!idx_topk_nodes.empty()) {
+            const size_t per_layer = (size_t) w.indexer_top_k * (size_t) n_tokens;
+            out_idx_topk->resize(idx_topk_nodes.size() * per_layer);
+            for (size_t l = 0; l < idx_topk_nodes.size(); ++l) {
+                ggml_backend_tensor_get(idx_topk_nodes[l],
+                                        out_idx_topk->data() + l * per_layer,
+                                        0, per_layer * sizeof(int32_t));
+            }
+        }
+    }
     const auto t_profile_end = std::chrono::steady_clock::now();
 
     if (nemochonk_profile_enabled()) {
@@ -1729,6 +1881,40 @@ bool nemochonk_graph_forward(ggml_backend_t target_backend,
     return nemochonk_graph_forward_ex(target_backend, expert_backend, sched, w, cache,
                                       pos0, n_tokens, embed, false, false, false,
                                       out_logits, unused_hidden);
+}
+
+bool nemochonk_decode_forward_one(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t sched,
+                                  const NemoChonkWeights & w,
+                                  NemochonkCache & cache,
+                                  int pos,
+                                  const float * embed,
+                                  bool want_hidden,
+                                  std::vector<float> & out_logits,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok) {
+    if (out_greedy_tok) *out_greedy_tok = -1;
+    const bool do_probe = nemochonk_should_decode_recall_probe(cache);
+    std::vector<int32_t> probe_topk;
+    if (!nemochonk_graph_forward_ex(target_backend, expert_backend, sched, w, cache,
+                                    pos, 1, embed, false, want_hidden, false,
+                                    out_logits, out_hidden, false, nullptr,
+                                    do_probe ? nullptr : out_greedy_tok, nullptr,
+                                    0, nullptr, nullptr,
+                                    do_probe ? &probe_topk : nullptr,
+                                    do_probe)) {
+        return false;
+    }
+    if (do_probe) {
+        if (!probe_topk.empty()) {
+            (void) nemochonk_dsa_recall_mid_decode(cache, probe_topk, w.indexer_top_k);
+        }
+        cache.decode_recall_accum = 0;
+    } else {
+        cache.decode_recall_accum++;
+    }
+    return true;
 }
 
 bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,

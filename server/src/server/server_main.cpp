@@ -1603,7 +1603,7 @@ static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
             const char * recall_env = std::getenv("LUCE_Q4_INDEXER_RECALL");
             opts.kvflash_recall = !(recall_env && std::strcmp(recall_env, "0") == 0);
         }
-    } else if (arch_is_muse_glimmer_family(arch)) {
+    } else if (arch_is_muse_glimmer_family(arch) || arch == "nemochonk") {
         opts.kvflash_pool = qwen4exp_kvflash_pool(model);
     }
     if (model.bargs.draft_path) opts.draft_path = *model.bargs.draft_path;
@@ -2698,7 +2698,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.kvflash_think_rewind = ks.think_rewind;
         sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
         sconfig.kvflash_recall_mode = ks.mode_string();
-    } else if ((arch == "qwen35" || arch_is_muse_glimmer_family(arch)) &&
+    } else if ((arch == "qwen35" || arch_is_muse_glimmer_family(arch) || arch == "nemochonk") &&
                !backend_placement.target.is_layer_split()) {
         sconfig.kvflash_enabled = false;
         sconfig.kvflash_pool_tokens = 0;

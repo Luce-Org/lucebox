@@ -16,6 +16,11 @@ namespace luce::common {
 // Maximum graph nodes / tensors allocated per forward graph.
 constexpr int kNemochonkGraphNodes = 32768;
 
+// Slot-local KVFlash pager capacity error (safe to isolate per slot in
+// NemochonkBatchEngine::step without retiring healthy sibling slots).
+inline constexpr const char * kNemochonkKvFlashAllocErr =
+    "nemochonk: kvflash alloc_span failed";
+
 // Transient prefill graph memory budget (bytes) for the per-chunk masks and
 // indexer scores (F32 base mask, sparse scores/mask, F16 mask, tiled top-k
 // workspace). These buffers grow with kv_len * n_tokens, so long-context
@@ -29,7 +34,10 @@ size_t nemochonk_prefill_mem_budget_bytes();
 // callers must pass their fixed configured chunk width as `want` (not the
 // remaining prompt length) to keep cold and restored prefills cutting at
 // identical boundaries.
-int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad);
+int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad,
+                                    int min_kv_pad = 0,
+                                    int recall_topk_per_tok_bytes = 0,
+                                    int64_t budget_bytes = -1);
 
 // Build and run one forward pass of `n_tokens` tokens starting at absolute
 // position `pos0`. `embed` is F32 [n_embd, n_tokens] on the host. Writes the
@@ -42,6 +50,22 @@ bool nemochonk_graph_forward(ggml_backend_t target_backend,
                              int pos0, int n_tokens,
                              const float * embed,
                              std::vector<float> & out_logits);
+
+// Single-token decode forward with shared mid-decode KVFlash recall probe
+// dispatch and exact 1-in-16 row accounting across serial and batched paths.
+// When a probe fires, `*out_greedy_tok` (if provided) is left as -1 so callers
+// sample from `out_logits`.
+bool nemochonk_decode_forward_one(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t sched,
+                                  const NemoChonkWeights & w,
+                                  NemochonkCache & cache,
+                                  int pos,
+                                  const float * embed,
+                                  bool want_hidden,
+                                  std::vector<float> & out_logits,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok = nullptr);
 
 // Extended target forward: optionally return logits for every token row
 // (`all_logits`, verify batches) and the final normalized hidden rows
@@ -63,7 +87,9 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                                 ggml_tensor ** out_logits_expert_tensor = nullptr,
                                 int top_k = 0,
                                 std::vector<int32_t> * out_top_ids = nullptr,
-                                std::vector<float> * out_top_vals = nullptr);
+                                std::vector<float> * out_top_vals = nullptr,
+                                std::vector<int32_t> * out_idx_topk = nullptr,
+                                bool recall_unmasked = false);
 
 // Batched two-slot speculative verify: processes `n_per_slot` verify tokens
 // for both `cache0` and `cache1` in a single dual-GPU trunk pass (T = 2 * R),

@@ -860,9 +860,14 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
                 else ++n_recr;
             }
             const uint64_t ctx_pad = (((uint64_t) max_ctx + 255ull) / 256ull) * 256ull;
+            const int eff_pool = nemochonk_effective_kvflash_pool(
+                max_ctx, opts.kvflash_pool < 0 ? 1 : opts.kvflash_pool);
+            const uint64_t kv_pad = eff_pool > 0
+                ? (((uint64_t) eff_pool + 255ull) / 256ull) * 256ull
+                : ctx_pad;
             const uint64_t attn_per_layer = sat_mul_u64(
-                sat_mul_u64(sat_add_u64(sat_mul_u64(2ull, (uint64_t) head_k), (uint64_t) idx_dim),
-                            ctx_pad),
+                sat_add_u64(sat_mul_u64(sat_mul_u64(2ull, (uint64_t) head_k), kv_pad),
+                            sat_mul_u64((uint64_t) idx_dim, ctx_pad)),
                 sizeof(uint16_t));
             const uint64_t ssm_v = ssm_grp > 0 ? ((uint64_t) ssm_inner / (uint64_t) ssm_grp) : 0ull;
             const uint64_t ssm_channels = sat_mul_u64(
