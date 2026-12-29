@@ -590,7 +590,8 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
             prompt, restored_len, query.prefer_head, forced_cut, out.restore_slot,
             [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
             /*reachable_from=*/0, checkpoints_.restore_point_spacing(), learned,
-            restore_kv_slot, plan_boundaries);
+            restore_kv_slot, plan_boundaries,
+            /*credit_superseded=*/true, query.background);
     };
     PrefixCache::InlineReservation capture =
         reserve_capture(query.forced_cut, query.learned_cut);
@@ -770,6 +771,35 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         /*credit_superseded=*/false);
     if (!capture.active() || capture.slot() == keep_slot ||
         capture.target_cut() != target) {
+        capture.cancel();
+        return {};
+    }
+    PrefixCaptureTicket ticket;
+    ticket.id = next_capture_id_++;
+    if (next_capture_id_ == 0) next_capture_id_ = 1;
+    ticket.checkpoint = EngineCheckpoints::ref(
+        Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
+    return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
+}
+
+PrefixCaptureTxn KvCache::plan_partial_prefill_capture(
+        const std::vector<int32_t> & prompt, int prefilled_tokens,
+        int restore_slot, bool background) {
+    if (!engine_ || !engine_->supported() || prefilled_tokens <= 0 ||
+        prefilled_tokens >= (int)prompt.size()) {
+        return {};
+    }
+    EngineCheckpoints & engine = *engine_;
+    const std::vector<int> bounds = {prefilled_tokens};
+    PrefixCache::InlineReservation capture = index_.reserve_inline_snap(
+        prompt, /*restored_prefix_len=*/0, /*prefer_tools_boundary=*/false,
+        /*forced_cut=*/prefilled_tokens, restore_slot,
+        [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, restore_slot, &bounds,
+        /*credit_superseded=*/false, background);
+    if (!capture.active() || capture.slot() == restore_slot ||
+        capture.target_cut() != prefilled_tokens) {
         capture.cancel();
         return {};
     }

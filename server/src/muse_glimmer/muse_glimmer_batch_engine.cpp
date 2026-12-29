@@ -1028,6 +1028,18 @@ bool MuseGlimmerBatchEngine::slot_committed_history(
     return true;
 }
 
+int MuseGlimmerBatchEngine::slot_prefilled_tokens(int slot) const {
+    if (!slots_.is_active(slot)) return 0;
+    const BatchSlot & s = slots_.slot(slot);
+    if (s.parked() || s.cur_pos <= 0 || s.cur_pos >= s.prompt_len) return 0;
+    if (slot_has_images_[(size_t)slot]) {
+        const auto * p = dynamic_cast<const MuseGlimmerImagePrompt *>(
+            slot_images_[(size_t)slot].payload.get());
+        if (!p || p->splits_image(s.cur_pos)) return 0;
+    }
+    return s.cur_pos;
+}
+
 PrefixStoreEvent MuseGlimmerBatchEngine::capture_slot_prefix(
         int slot, PrefixCaptureTicket ticket) {
     PrefixStoreEvent event;

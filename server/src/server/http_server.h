@@ -689,6 +689,8 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Set when the client sent X-Lucebox-Background: 1 (low-priority batch traffic).
+    bool                      background = false;
     // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
     // to req.messages; agent-turn replay must not re-render raw req.messages.
     bool                      context_pruned = false;
@@ -970,6 +972,7 @@ private:
         bool role_emitted = false;
         bool reasoning_streamed = false;
         std::optional<bool> include_usage;
+        const bool * stream_opened = nullptr;
     };
     struct InnerSseAccumulator;
 
@@ -982,7 +985,8 @@ private:
                                const std::string & client = {},
                                EngineLoad::Place * waiting = nullptr,
                                InnerStreamSink * stream_sink = nullptr,
-                               std::vector<std::string> * dropped_tool_names = nullptr);
+                               std::vector<std::string> * dropped_tool_names = nullptr,
+                               bool background = false);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the
@@ -1217,6 +1221,7 @@ private:
         std::string query;  // raw query string (after '?')
         std::string body;
         std::string user_agent;
+        bool background = false;
     };
     int read_http_request(SocketHandle fd, HttpRequest & out);
     void send_busy_503(SocketHandle fd);

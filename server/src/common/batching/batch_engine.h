@@ -303,6 +303,8 @@ public:
     // Post-decode prefix capture: read the exact committed token history currently
     // held in `slot`'s live KV/recurrent state, and snapshot it before retire().
     virtual bool slot_committed_history(int /*slot*/, std::vector<int32_t> & /*out*/) const { return false; }
+    // Committed prompt tokens during in-flight prefill (0 when unsupported or not safely capturable).
+    virtual int slot_prefilled_tokens(int /*slot*/) const { return 0; }
     virtual PrefixStoreEvent capture_slot_prefix(int /*slot*/, PrefixCaptureTicket /*ticket*/) { return {}; }
     // State-only checkpoints. A checkpoint that a deeper one extends repeats
     // its attention rows: drop_prefix_kv() frees them and keeps what the

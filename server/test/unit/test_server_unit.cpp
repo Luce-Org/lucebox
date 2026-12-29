@@ -32499,3 +32499,89 @@ TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
 
     ggml_backend_free(cpu);
 }
+
+TEST_CASE(ServerUnitFixture, test_server_status_foreground_background_tracking) {
+    ServerStatus status;
+    json j0 = status.to_json();
+    TEST_ASSERT(j0["foreground_active_requests"] == 0);
+    TEST_ASSERT(j0["background_active_requests"] == 0);
+    TEST_ASSERT(j0["foreground_idle_s"].is_null());
+
+    {
+        ClientRequestGuard bg(status, /*background=*/true);
+        json j1 = status.to_json();
+        TEST_ASSERT(j1["foreground_active_requests"] == 0);
+        TEST_ASSERT(j1["background_active_requests"] == 1);
+        TEST_ASSERT(j1["foreground_idle_s"].is_null());
+    }
+    json j2 = status.to_json();
+    TEST_ASSERT(j2["background_active_requests"] == 0);
+    TEST_ASSERT(j2["foreground_idle_s"].is_null());
+
+    {
+        ClientRequestGuard fg(status, /*background=*/false);
+        json j3 = status.to_json();
+        TEST_ASSERT(j3["foreground_active_requests"] == 1);
+        TEST_ASSERT(j3["foreground_idle_s"].get<double>() == 0.0);
+    }
+    json j4 = status.to_json();
+    TEST_ASSERT(j4["foreground_active_requests"] == 0);
+    TEST_ASSERT(j4["foreground_idle_s"].is_number());
+    TEST_ASSERT(j4["foreground_idle_s"].get<double>() >= 0.0);
+}
+
+TEST_CASE(ServerUnitFixture, test_evict_prefers_background_and_small_over_graced_large_leaf) {
+    // Older foreground leaf (idx 0) vs newer background leaf (idx 1): background goes first.
+    std::vector<std::vector<int32_t>> ids = {{1, 1}, {2, 2}};
+    std::vector<bool> protect = {false, false};
+    std::vector<bool> bg = {false, true};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&ids[0], &ids[1]}, &protect, -1, nullptr, &bg, nullptr) == 1);
+
+    // Older large foreground leaf with grace vs newer much-smaller foreground leaf (<= 1/4 size):
+    // small leaf goes first.
+    std::vector<int32_t> big(100, 1);
+    std::vector<int32_t> small_v(20, 2);
+    std::vector<bool> no_bg = {false, false};
+    std::vector<int> grace = {2, 0};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&big, &small_v}, &protect, -1, nullptr, &no_bg, &grace) == 1);
+
+    // Once grace reaches 0, normal oldest-first LRU applies.
+    std::vector<int> no_grace = {0, 0};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&big, &small_v}, &protect, -1, nullptr, &no_bg, &no_grace) == 0);
+}
+
+TEST_CASE(ServerUnitFixture, test_prefix_cache_hold_slot_prevents_eviction) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(2, tokenizer);
+    TEST_ASSERT(!cache.disabled());
+
+    std::vector<int32_t> p1 = {1, 100, 4, 101};
+    std::vector<int32_t> p2 = {2, 200, 4, 201};
+    std::vector<int32_t> p3 = {3, 300, 4, 301};
+
+    auto r1 = cache.reserve_inline_snap(p1, 0, false, (int)p1.size());
+    TEST_ASSERT(r1.active());
+    const int s1 = r1.slot();
+    TEST_ASSERT(r1.commit(p1));
+
+    auto r2 = cache.reserve_inline_snap(p2, 0, false, (int)p2.size());
+    TEST_ASSERT(r2.active());
+    const int s2 = r2.slot();
+    TEST_ASSERT(r2.commit(p2));
+
+    // Hold s1 (oldest leaf): evicting for p3 must pick s2 instead.
+    cache.hold_slot(s1);
+    auto r3 = cache.reserve_inline_snap(p3, 0, false, (int)p3.size());
+    TEST_ASSERT(r3.active());
+    TEST_ASSERT(r3.slot() == s2);
+    TEST_ASSERT(r3.commit(p3));
+    cache.release_slot(s1);
+
+    TEST_ASSERT(cache.lookup(p1).first == s1);
+    unlink(path.c_str());
+}

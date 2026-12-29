@@ -53,7 +53,9 @@ namespace luce::common {
 int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> & ids_lru,
                                const std::vector<bool> * protected_lru = nullptr,
                                int skip_index = -1,
-                               const std::vector<bool> * held_lru = nullptr);
+                               const std::vector<bool> * held_lru = nullptr,
+                               const std::vector<bool> * background_lru = nullptr,
+                               const std::vector<int> * grace_lru = nullptr);
 
 // ─── Prefix cache entry ─────────────────────────────────────────────────
 
@@ -144,7 +146,7 @@ public:
         friend class PrefixCache;
         InlineReservation(PrefixCache * cache, uint64_t id, int slot,
                           int target_cut, PrefixHash victim, bool has_victim,
-                          bool protect);
+                          bool protect, bool background = false);
         void clear();
         void take(InlineReservation && other);
 
@@ -155,6 +157,7 @@ public:
         PrefixHash victim_{};
         bool has_victim_ = false;
         bool protect_ = false;
+        bool background_ = false;
     };
 
     using InlineSnapshotSize = std::function<size_t(int target_cut)>;
@@ -217,7 +220,8 @@ public:
         // (kv_source_slot): never a victim either.
         int restore_kv_slot = -1,
         const std::vector<int> * precomputed_boundaries = nullptr,
-        bool credit_superseded = true);
+        bool credit_superseded = true,
+        bool background = false);
 
     // Commit an already-materialized snapshot without a reservation. Used by
     // cache import/bootstrap paths and tests.
@@ -225,6 +229,10 @@ public:
                              const std::vector<int32_t> & prompt_ids,
                              bool protect = false,
                              size_t resident_bytes = 0);
+
+    // Pin/unpin a cache slot while a live request is using its snapshot.
+    void hold_slot(int slot);
+    void release_slot(int slot);
 
     // Remove committed metadata for an engine-invalidated checkpoint.
     void invalidate_inline_snap(int slot);
@@ -431,6 +439,8 @@ private:
         int                  slot;
         std::vector<int32_t> ids;  // prefix tokens [0, target_cut) for prefix-aware eviction
         bool                 protect = false;  // sticky tools-boundary pin
+        bool                 background = false;  // X-Lucebox-Background: 1 entry
+        int                  evict_grace = 0;  // spares large foreground leaves briefly
         size_t               resident_bytes = 0;
         // Kept behind a deeper snapshot of its conversation only so an
         // edit of the last message can resume (prune_superseded_ancestors).
@@ -489,6 +499,9 @@ private:
     size_t state_backup_bytes_ = 0;
     // The reservation being planned restores with this slot's rows.
     int planning_kv_slot_ = -1;
+    // Refcounts for cache slots held by active (prefilling/decoding) requests.
+    std::vector<std::pair<int, int>> live_slot_holds_;
+    bool slot_held_live(int slot) const;
     bool prunes_superseded_ = false;
     bool record_evictions_ = false;
     std::vector<Evicted> evicted_log_;
@@ -579,7 +592,8 @@ private:
     void erase_extra_victims(const InlineReservation & reservation);
     void replace_inline_entry(int slot, int target_cut,
                               const std::vector<int32_t> & prompt_ids,
-                              bool protect, size_t resident_bytes);
+                              bool protect, size_t resident_bytes,
+                              bool background = false);
 
     int find_full_entry(const PrefixHash & h) const;
     void erase_full_entry(int idx);

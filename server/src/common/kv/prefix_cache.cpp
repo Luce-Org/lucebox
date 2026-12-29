@@ -41,7 +41,9 @@ static bool is_strict_prefix(const std::vector<int32_t> & a,
 int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> & ids_lru,
                                const std::vector<bool> * protected_lru,
                                int skip_index,
-                               const std::vector<bool> * held_lru) {
+                               const std::vector<bool> * held_lru,
+                               const std::vector<bool> * background_lru,
+                               const std::vector<int> * grace_lru) {
     const int n = (int)ids_lru.size();
     if (n <= 0) return 0;
     auto is_protected = [&](int i) {
@@ -202,14 +204,43 @@ int select_inline_evict_victim(const std::vector<const std::vector<int32_t> *> &
         if (is_skipped(i) || is_protected(i) || behind_served[(size_t)i]) continue;
         if (is_ancestor[(size_t)i] && has_ancestor[(size_t)i]) return i;
     }
-    // Oldest-first scan: prefer an unprotected leaf so sticky tools pins
-    // survive. skip_index (the in-flight restore source) is never a victim.
+    // Oldest-first scan: prefer an unprotected background leaf first, then an
+    // unprotected foreground leaf (sparing a large leaf with grace when a much
+    // smaller leaf <= 1/4 its size exists), so sticky tools pins and active
+    // foreground conversations survive short batch traffic.
+    int oldest_bg_leaf = -1;
+    int oldest_fg_leaf = -1;
     int oldest_protected_leaf = -1;
     for (int i = 0; i < n; i++) {
         if (is_skipped(i)) continue;
         if (is_ancestor[(size_t)i]) continue;
-        if (!is_protected(i)) return i;  // oldest unprotected leaf
-        if (oldest_protected_leaf < 0) oldest_protected_leaf = i;
+        if (!is_protected(i)) {
+            const bool is_bg = background_lru && i < (int)background_lru->size() &&
+                               (*background_lru)[(size_t)i];
+            if (is_bg) {
+                if (oldest_bg_leaf < 0) oldest_bg_leaf = i;
+            } else if (oldest_fg_leaf < 0) {
+                oldest_fg_leaf = i;
+            }
+        } else if (oldest_protected_leaf < 0) {
+            oldest_protected_leaf = i;
+        }
+    }
+    if (oldest_bg_leaf >= 0) return oldest_bg_leaf;
+    if (oldest_fg_leaf >= 0) {
+        const int grace = (grace_lru && oldest_fg_leaf < (int)grace_lru->size())
+            ? (*grace_lru)[(size_t)oldest_fg_leaf] : 0;
+        if (grace > 0) {
+            const size_t large_len = ids_lru[(size_t)oldest_fg_leaf]->size();
+            for (int j = 0; j < n; ++j) {
+                if (j == oldest_fg_leaf || is_skipped(j) || is_protected(j) ||
+                    is_ancestor[(size_t)j]) continue;
+                if (ids_lru[(size_t)j]->size() * 4 <= large_len) {
+                    return j;
+                }
+            }
+        }
+        return oldest_fg_leaf;
     }
     // No other conversation has a leaf to give: the served one's own turns.
     for (int i = 0; i < n; i++) {
@@ -589,9 +620,10 @@ void PrefixCache::record_inline_hit(
 
 PrefixCache::InlineReservation::InlineReservation(
         PrefixCache * cache, uint64_t id, int slot, int target_cut,
-        PrefixHash victim, bool has_victim, bool protect)
+        PrefixHash victim, bool has_victim, bool protect, bool background)
     : cache_(cache), id_(id), slot_(slot), target_cut_(target_cut),
-      victim_(victim), has_victim_(has_victim), protect_(protect) {}
+      victim_(victim), has_victim_(has_victim), protect_(protect),
+      background_(background) {}
 
 PrefixCache::InlineReservation::~InlineReservation() { cancel(); }
 
@@ -671,6 +703,7 @@ void PrefixCache::InlineReservation::clear() {
     victim_ = {};
     has_victim_ = false;
     protect_ = false;
+    background_ = false;
 }
 
 void PrefixCache::InlineReservation::take(InlineReservation && other) {
@@ -681,6 +714,7 @@ void PrefixCache::InlineReservation::take(InlineReservation && other) {
     victim_ = other.victim_;
     has_victim_ = other.has_victim_;
     protect_ = other.protect_;
+    background_ = other.background_;
     other.clear();
 }
 
@@ -758,7 +792,8 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         bool forced_cut_learned,
         int restore_kv_slot,
         const std::vector<int> * precomputed_boundaries,
-        bool credit_superseded) {
+        bool credit_superseded,
+        bool background) {
     if (disabled_ || (resident_budget_bounded_ && max_resident_bytes_ == 0)) return {};
     // The rows this request restores with stay where they are while it is
     // planned: slot_reserved() answers for them until the plan is made.
@@ -910,6 +945,15 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
             log_no_slot("no evictable entry");
             return {};
         }
+        // Bounded aging: decrement grace on any earlier foreground leaf spared
+        // by this eviction decision so abandoned large entries eventually leave.
+        for (int gi = 0; gi < victim; ++gi) {
+            if (!entries_[(size_t)gi].protect &&
+                !entries_[(size_t)gi].background &&
+                entries_[(size_t)gi].evict_grace > 0) {
+                --entries_[(size_t)gi].evict_grace;
+            }
+        }
         victim_key = entries_[(size_t)victim].hash;
         has_victim = true;
         slot = entries_[(size_t)victim].slot;
@@ -959,7 +1003,8 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         if (prunes_superseded_ && credit_superseded) {
             for (const int i : superseded_entries(
                      prompt_ids.data(), (size_t)target_cut)) {
-                if (slot_reserved(entries_[(size_t)i].slot)) continue;
+                if (slot_reserved(entries_[(size_t)i].slot) ||
+                    slot_held_live(entries_[(size_t)i].slot)) continue;
                 reclaimed[(size_t)i] = true;
                 reclaimed_bytes += superseded_credit(i);
             }
@@ -1060,6 +1105,7 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
                         if (restore_source_slot >= 0 &&
                             entry.slot == restore_source_slot) continue;
                         if (slot_reserved(entry.slot) ||
+                            slot_held_live(entry.slot) ||
                             slot_credited(entry.slot)) continue;
                         if (entry.ids.size() < (size_t)target_cut &&
                             entry.fp64 == prefix_fp64(prompt_ids.data(), (int)entry.ids.size()) &&
@@ -1129,13 +1175,14 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
          std::move(extra_victims), std::move(extra_slots),
          std::move(credited_slots)});
     return InlineReservation(
-        this, id, slot, target_cut, victim_key, has_victim, protect);
+        this, id, slot, target_cut, victim_key, has_victim, protect, background);
 }
 
 void PrefixCache::replace_inline_entry(
         int slot, int target_cut,
         const std::vector<int32_t> & prompt_ids,
-        bool protect, size_t resident_bytes) {
+        bool protect, size_t resident_bytes,
+        bool background) {
     for (int i = (int)entries_.size() - 1; i >= 0; --i) {
         if (entries_[(size_t)i].slot == slot) {
             std::fprintf(stderr,
@@ -1150,8 +1197,15 @@ void PrefixCache::replace_inline_entry(
         prompt_ids.begin(), prompt_ids.begin() + target_cut);
     const uint64_t fp64 = prefix_fp64(ids.data(), target_cut);
     const uint64_t rolling_hash64 = prefix_rolling_hash64(ids.data(), target_cut);
-    entries_.push_back(
-        {key, slot, std::move(ids), protect, resident_bytes});
+    LruEntry new_entry;
+    new_entry.hash = key;
+    new_entry.slot = slot;
+    new_entry.ids = std::move(ids);
+    new_entry.protect = protect;
+    new_entry.background = background;
+    new_entry.evict_grace = background ? 0 : std::min(8, target_cut / 8192);
+    new_entry.resident_bytes = resident_bytes;
+    entries_.push_back(std::move(new_entry));
     entries_.back().fp64 = fp64;
     entries_.back().rolling_hash64 = rolling_hash64;
     len_index_dirty_ = true;
@@ -1195,7 +1249,8 @@ bool PrefixCache::commit_inline_reservation(
     }
     replace_inline_entry(
         reservation.slot_, committed_cut, prompt_ids,
-        protect || reservation.protect_, resident_bytes);
+        protect || reservation.protect_, resident_bytes,
+        reservation.background_);
     release_inline_reservation(reservation.id_);
     reservation.clear();
     return true;
@@ -1259,22 +1314,58 @@ void PrefixCache::invalidate_inline_snap(int slot) {
     }
 }
 
+void PrefixCache::hold_slot(int slot) {
+    if (slot < 0) return;
+    for (auto & kv : live_slot_holds_) {
+        if (kv.first == slot) {
+            ++kv.second;
+            return;
+        }
+    }
+    live_slot_holds_.push_back({slot, 1});
+}
+
+void PrefixCache::release_slot(int slot) {
+    if (slot < 0) return;
+    for (auto it = live_slot_holds_.begin(); it != live_slot_holds_.end(); ++it) {
+        if (it->first == slot) {
+            if (--it->second <= 0) live_slot_holds_.erase(it);
+            return;
+        }
+    }
+}
+
+bool PrefixCache::slot_held_live(int slot) const {
+    for (const auto & kv : live_slot_holds_) {
+        if (kv.first == slot && kv.second > 0) return true;
+    }
+    return false;
+}
+
 int PrefixCache::pick_evict_victim(int skip_index) const {
     // Every slot can be held by captures in flight, with nothing committed yet.
     if (entries_.empty()) return -1;
     std::vector<const std::vector<int32_t> *> ids_lru;
     std::vector<bool> protected_lru;
     std::vector<bool> held_lru;
+    std::vector<bool> background_lru;
+    std::vector<int> grace_lru;
     ids_lru.reserve(entries_.size());
     protected_lru.reserve(entries_.size());
     held_lru.reserve(entries_.size());
+    background_lru.reserve(entries_.size());
+    grace_lru.reserve(entries_.size());
     for (const auto & entry : entries_) {
         ids_lru.push_back(&entry.ids);
         protected_lru.push_back(entry.protect);
-        // A capture in flight writes over its victim's slot: never a second victim.
-        held_lru.push_back(slot_reserved(entry.slot));
+        // A capture in flight or live request holds its slot: never a victim.
+        held_lru.push_back(slot_reserved(entry.slot) || slot_held_live(entry.slot));
+        background_lru.push_back(entry.background);
+        grace_lru.push_back(entry.evict_grace);
     }
-    return select_inline_evict_victim(ids_lru, &protected_lru, skip_index, &held_lru);
+    return select_inline_evict_victim(
+        ids_lru, &protected_lru, skip_index, &held_lru,
+        &background_lru, &grace_lru);
 }
 
 std::vector<int> PrefixCache::superseded_entries(

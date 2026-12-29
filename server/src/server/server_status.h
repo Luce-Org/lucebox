@@ -99,6 +99,27 @@ public:
         started_at_ = std::chrono::steady_clock::now();
     }
 
+    // Outer client request lifecycle (foreground vs X-Lucebox-Background: 1).
+    void note_client_request_start(bool background) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (background) {
+            ++background_active_requests_;
+        } else {
+            ++foreground_active_requests_;
+            saw_foreground_request_ = true;
+        }
+    }
+
+    void note_client_request_end(bool background) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (background) {
+            if (background_active_requests_ > 0) --background_active_requests_;
+        } else {
+            if (foreground_active_requests_ > 0) --foreground_active_requests_;
+            last_foreground_end_at_ = Clock::now();
+        }
+    }
+
     // Start of a concurrent request (set_running handles single-request mode):
     // clears session_over_ and refreshes the agent tool-use prior.
     void note_request_start(bool has_tools) {
@@ -415,6 +436,9 @@ public:
         bool cache_hit = false, pflash = false, spec_decode = false;
         std::string messages_json;
         int active_requests = 0, parked_requests = 0;
+        int foreground_active = 0, background_active = 0;
+        bool saw_foreground = false;
+        double foreground_idle_s = -1.0;
         size_t offloaded_kv_bytes = 0;
 
         {
@@ -434,6 +458,16 @@ public:
             messages_json = messages_json_;
             active_requests = active_requests_;
             parked_requests = parked_requests_;
+            foreground_active = foreground_active_requests_;
+            background_active = background_active_requests_;
+            saw_foreground = saw_foreground_request_;
+            if (foreground_active > 0) {
+                foreground_idle_s = 0.0;
+            } else if (saw_foreground) {
+                foreground_idle_s = std::chrono::duration<double>(
+                    Clock::now() - last_foreground_end_at_).count();
+                if (foreground_idle_s < 0.0) foreground_idle_s = 0.0;
+            }
             offloaded_kv_bytes = offloaded_kv_bytes_;
             if (phase != InferencePhase::IDLE) {
                 elapsed_s = std::chrono::duration<double>(
@@ -446,6 +480,13 @@ public:
         j["total_requests"] = total_requests;
         j["active_requests"] = active_requests;
         j["parked_requests"] = parked_requests;
+        j["foreground_active_requests"] = foreground_active;
+        j["background_active_requests"] = background_active;
+        if (saw_foreground) {
+            j["foreground_idle_s"] = foreground_idle_s;
+        } else {
+            j["foreground_idle_s"] = nullptr;
+        }
         j["offloaded_kv_bytes"] = offloaded_kv_bytes;
 
         if (phase != InferencePhase::IDLE && active_requests == 0) {
@@ -523,6 +564,10 @@ private:
     std::string messages_json_;
     int active_requests_ = 0;
     int parked_requests_ = 0;
+    int foreground_active_requests_ = 0;
+    int background_active_requests_ = 0;
+    bool saw_foreground_request_ = false;
+    std::chrono::steady_clock::time_point last_foreground_end_at_{};
     size_t offloaded_kv_bytes_ = 0;
 
     // History.
@@ -583,6 +628,18 @@ private:
 struct StatusGuard {
     ServerStatus & status;
     ~StatusGuard() { status.set_idle(); }
+};
+
+// RAII guard tracking an outer client request (foreground vs background).
+struct ClientRequestGuard {
+    ServerStatus & status;
+    bool background = false;
+    ClientRequestGuard(ServerStatus & s, bool bg) : status(s), background(bg) {
+        status.note_client_request_start(background);
+    }
+    ~ClientRequestGuard() {
+        status.note_client_request_end(background);
+    }
 };
 
 }  // namespace luce::common

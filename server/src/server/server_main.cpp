@@ -2419,7 +2419,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // why it lives here and not in the gate.
     if (backend_cache.paged_attention) {
         if (backend_execution.max_concurrency > 1 && !model.prefix_cache_slots_set && sconfig.prefix_cache_cap > 0) {
-            sconfig.prefix_cache_cap = std::clamp(backend_execution.max_concurrency * 3, sconfig.prefix_cache_cap, 64);
+            sconfig.prefix_cache_cap = std::clamp(backend_execution.max_concurrency * 6, sconfig.prefix_cache_cap, 63);
         }
         if (backend_execution.max_concurrency > 1 && sconfig.prefix_cache_cap > 0) {
             std::fprintf(stderr,
