@@ -8,6 +8,7 @@
 
 #include "inkling2_2dsd_draft.h"
 #include "inkling2_2dsd_graph.h"
+#include "inkling2_top_cands.h"
 #include "common/generation_types.h"
 
 #include <cstdint>
@@ -51,19 +52,17 @@ struct Inkling2TwoDSDStats {
     double    draft_s           = 0.0;
 };
 
-// Optional per-node depth-R sampling payload captured when running non-greedy 2DSD.
-// Stores either compact subop-32 GPU top-candidates (516 i32 = 2 KB) or a full logits row fallback.
+// Save depth-R rows during advance. Only the reached path is sampled, at
+// absolute position parent.position + 1 (the same counter as the drafter).
 struct Inkling2TwoDSDDepthRSample {
-    std::vector<int32_t> top_cands; // 516 ints from EXACT_GPU_TOP_CANDS when fast path active
-    std::vector<float>   logits;    // full row fallback (only populated if top_cands empty or flat)
+    Inkling2Distribution probs;
+    std::vector<float> logits;
 };
 
-// Callbacks for lossless non-greedy 2DSD:
-//   - capture(readout_idx, out): called when a node reaches depth==R during advance_nodes (before verify).
-//   - sample(payload, greedy_tok): called inside verify ONLY along the committed path (exact AR RNG order!).
 struct Inkling2TwoDSDSamplerHooks {
+    Inkling2Dice dice;
     std::function<void(int readout_idx, Inkling2TwoDSDDepthRSample & out)> capture;
-    std::function<int32_t(const Inkling2TwoDSDDepthRSample & payload, int32_t greedy_tok)> sample;
+    std::function<int32_t(const Inkling2TwoDSDDepthRSample & payload, int pos)> sample;
 };
 
 // Abstract target+drafter runner interface (implemented by GPU backend and unit-test mocks).

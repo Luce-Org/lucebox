@@ -20,6 +20,7 @@
 #include "inkling2_internal.h"
 #include "inkling2_cache.h"
 #include "inkling2_graph.h"
+#include "inkling2_shortlist.h"
 
 #include <array>
 #include <memory>
@@ -133,6 +134,7 @@ private:
     Inkling2Weights       weights_;
     std::vector<std::array<uint8_t, 20>> lora_digests_;
     Inkling2Cache         cache_;
+    Inkling2DraftShortlist shortlist_;
     std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;
     int                   fitted_max_ctx_ = 0;

@@ -6,6 +6,7 @@
 
 #include "inkling2_internal.h"
 #include "common/pinned_stage.h"
+#include "inkling2_shortlist.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -87,6 +88,7 @@ struct Inkling2DSparkDraftSlot {
     ggml_tensor *  draft_out_all    = nullptr; // I32 [draft_n_spec] packed output (1 single D2H readback!)
     int64_t        draft_kv_span = 0;
     int            draft_n_spec  = 0;
+    bool           draft_compact = false;
     bool           draft_built   = false;
 };
 
@@ -123,6 +125,7 @@ struct Inkling2DSparkStochDraftSlot {
     int64_t kv_span = 0;
     int     n_spec  = 0;
     float   temp    = 0.0f;
+    bool    compact = false;
     bool    built   = false;
 };
 
@@ -309,6 +312,7 @@ struct Inkling2Cache {
     Inkling2GraphWorkspace decode_ws;
     std::array<Inkling2GraphWorkspace, kInkling2MaxVerify + 1> verify_ws;
     Inkling2DSparkWorkspace dspark_ws;
+    Inkling2DSparkShortlist dspark_shortlist;
     Inkling2TreeCache       tree;
 };
 

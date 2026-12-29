@@ -7,6 +7,8 @@
 #include "ggml-cuda.h"
 #include "inkling2_internal.h"
 #include "inkling2_2dsd_executor.h"
+#include "common/step_graph.h"
+#include "ggml-inkling2-dice.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1637,6 +1639,100 @@ static bool test_2dsd_executor() {
     return all_ok;
 }
 
+// Exercise a real Q4_0 projection, subop 18, and global-ID Markov ranking.
+// Change the map, weights, positions, nonce, and temperature under one graph.
+static bool test_2dsd_shortlist_replay(ggml_backend_t backend) {
+    using namespace luce::common;
+    constexpr int V = 34000, H = 256, L = 2;
+    ggml_context * ctx = ggml_init({ggml_graph_overhead() + (1 << 20), nullptr, true});
+    Inkling2Weights w;
+    w.twodsd.vocab_size = V;
+    w.eos_id = w.eos_chat_id = -1;
+    auto * full = w.twodsd.lm_head_q4 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, H, V);
+    auto * hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, L);
+    auto * prev = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, L);
+    auto * w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, V);
+    auto * w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V);
+    auto * meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3 + L);
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) { ggml_free(ctx); return false; }
+    ggml_backend_buffer_clear(buf, 0);
+    const int32_t parents[L] = {33010, 33011};
+    ggml_backend_tensor_set(prev, parents, 0, sizeof(parents));
+    std::vector<float> x(H * L, 1.f);
+    ggml_backend_tensor_set(hidden, x.data(), 0, x.size() * sizeof(float));
+    for (int l = 0; l < L; ++l) {
+        const auto first = ggml_fp32_to_fp16(l ? -1.f : 1.f);
+        ggml_backend_tensor_set(w1, &first, parents[l] * w1->nb[1], sizeof(first));
+    }
+    auto set_row = [&](ggml_tensor * t, int row, float first, float rest) {
+        std::vector<float> values(H, rest);
+        values[0] = first;
+        std::vector<uint8_t> packed(t->nb[1]);
+        ggml_quantize_chunk(t->type, values.data(), packed.data(), 0, 1, H, nullptr);
+        ggml_backend_tensor_set(t, packed.data(), row * t->nb[1], packed.size());
+    };
+    for (int id : {11, 33001}) set_row(full, id, 0.25f, 0.25f);
+    set_row(full, 33002, 0.248046875f, 0.248046875f); // base score 63.5 vs 64
+    set_row(w2, 33001, 1.f, 0.f);
+    set_row(w2, 33002, -1.f, 0.f);
+    Inkling2DraftShortlist shortlist;
+    shortlist.begin(w, {33001});
+    bool ok = shortlist.prepare(backend);
+    ggml_backend_synchronize(backend);
+    if (ok) {
+        auto * base = ggml_mul_mat(ctx, shortlist.projection(), hidden);
+        auto * cand = ggml_inkling2_dspark_topk_cands(ctx, base, Inkling2ShortlistMap::rows);
+        auto * picks = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * L);
+        picks->op = GGML_OP_INKLING2_OP;
+        picks->src[0] = cand; picks->src[1] = base; picks->src[2] = prev;
+        picks->src[3] = w1; picks->src[4] = w2; picks->src[5] = meta;
+        picks->src[6] = shortlist.global_ids();
+        test_set_op_i32(picks, 0, 48);
+        test_set_op_i32(picks, 1, 3);
+        ggml_set_output(picks);
+        auto * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, picks);
+        auto * alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ok = ggml_gallocr_alloc_graph(alloc, gf);
+        const size_t before = ggml_backend_cuda_get_graph_launch_count();
+        for (int pass = 0; ok && pass < 16; ++pass) {
+            const int id = 33001 + (pass & 1);
+            shortlist.begin(w, {id});
+            if (!shortlist.prepare(backend) || picks->src[6] != shortlist.global_ids()) { ok = false; break; }
+            const uint64_t nonce = 0xabcdef012345ULL + pass;
+            const float temp = pass % 3 ? 0.91f : 0.f;
+            int32_t m[3 + L] = {(int32_t) nonce, (int32_t) (nonce >> 32), 0, 7 + pass, 23 + pass};
+            std::memcpy(m + 2, &temp, sizeof(float));
+            ggml_backend_tensor_set(meta, m, 0, sizeof(m));
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { ok = false; break; }
+            int32_t got[2 * L];
+            ggml_backend_tensor_get(picks, got, 0, sizeof(got));
+            for (int l = 0; l < L; ++l) {
+                const int pos = m[3 + l] + 3;
+                const double markov = (l ? -1 : 1) * (id == 33001 ? 1 : -1);
+                const double delta = markov - (id == 33002 ? 0.5 : 0);
+                const bool win = delta + temp * ggml_inkling2_gumbel(nonce, pos, id) >
+                                          temp * ggml_inkling2_gumbel(nonce, pos, 11);
+                ok &= got[l] == (win ? id : 11);
+                ok &= got[L + l] == (temp ? (win ? 11 : id) : -1);
+            }
+        }
+        const size_t launches = ggml_backend_cuda_get_graph_launch_count() - before;
+        // Eager-only builds never launch graphs. When the preceding tests
+        // used graphs this graph must replay too.
+        if (before) ok &= launches > 1;
+        std::printf("[test_inkling2_ops] 2dsd_shortlist graph launches=%zu (%s)\n", launches, ok ? "PASS" : "FAIL");
+        retire_cuda_graph_arena(backend, ctx, nullptr, 0);
+        ggml_gallocr_free(alloc);
+    }
+    ggml_backend_synchronize(backend);
+    shortlist.release();
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
 // ─── 2DSD Unit Test 5: P0 Fused Kernels (subops 40, 41, 42) ──────────────
 static bool test_2dsd_p0_fused_ops(ggml_backend_t backend) {
     // 1. Subop 40: 2DSD_MARKOV_TOPK_STEP (paired with subop 18) for both Q8_0 and F16 markov_w2
@@ -2622,9 +2718,9 @@ static bool test_2dsd_nongreedy_and_multislot_session() {
             const auto & lg = runner.last_readout_logits[(size_t) r_idx];
             out.logits.assign(lg.begin(), lg.end());
         };
-        hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int32_t greedy_tok) -> int32_t {
+        hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int /*pos*/) -> int32_t {
             if (payload.logits.size() == 8) return sample8(payload.logits.data(), rng, temp);
-            return greedy_tok;
+            return -1;
         };
 
         Inkling2TwoDSDConfig cfg;
@@ -2822,6 +2918,7 @@ int main(int argc, char ** argv) {
     ok &= test_2dsd_mask_embedding_pt();
     ok &= test_2dsd_executor();
     ok &= test_2dsd_p0_fused_ops(backend);
+    ok &= test_2dsd_shortlist_replay(backend);
     ok &= test_2dsd_multislot_tree_attn_rel(backend);
     ok &= test_2dsd_nongreedy_and_multislot_session();
 
