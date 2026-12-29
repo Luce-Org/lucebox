@@ -76,12 +76,18 @@ static void inkling2_clip_qr_rel_table(
         ggml_tensor * pos_buf, ggml_tensor * rel_bias, ggml_tensor * sink,
         int head_dim, int d_rel, int n_head,
         float q_thresh, float r_thresh, float eps, int log_floor, float log_alpha,
-        ggml_tensor ** out_q, ggml_tensor ** out_rt) {
+        ggml_tensor ** out_q, ggml_tensor ** out_rt,
+        ggml_tensor ** out_factors = nullptr, bool saturated = false) {
     const int64_t rel_extent = rel_bias->ne[1];
     const int64_t T = q_raw->ne[1];
     const int64_t q_elems  = (int64_t) head_dim * n_head * T;
-    const int64_t rt_elems = (rel_extent + 1) * n_head * T;
-    ggml_tensor * buf = ggml_new_tensor_1d(c, GGML_TYPE_F32, q_elems + rt_elems);
+    // Packed F32 layout is Q, optional full local table, then optional
+    // clipped R and negative sink planes. Only the last two cross the link
+    // for the remote bias calculation. Extent zero addresses just -sink.
+    GGML_ASSERT(!saturated || out_factors);
+    const int64_t rt_elems = saturated ? 0 : (rel_extent + 1) * n_head * T;
+    const int64_t factors = out_factors ? (d_rel + 1) * n_head * T : 0;
+    ggml_tensor * buf = ggml_new_tensor_1d(c, GGML_TYPE_F32, q_elems + rt_elems + factors);
     buf->op = GGML_OP_INKLING2_OP;
     buf->src[0] = q_raw;
     buf->src[1] = q_clip_w;
@@ -99,16 +105,19 @@ static void inkling2_clip_qr_rel_table(
     set_op_f32(buf, 6, eps);
     set_op_i32(buf, 7, log_floor);
     set_op_f32(buf, 8, log_alpha);
+    set_op_i32(buf, 9, saturated ? 2 : out_factors ? 1 : 0);
 
     *out_q = ggml_view_3d(
         c, buf, head_dim, n_head, T,
         (size_t) head_dim * sizeof(float),
         (size_t) head_dim * n_head * sizeof(float), 0);
-    *out_rt = ggml_view_3d(
-        c, buf, rel_extent + 1, n_head, T,
-        (size_t) (rel_extent + 1) * sizeof(float),
-        (size_t) (rel_extent + 1) * n_head * sizeof(float),
-        (size_t) q_elems * sizeof(float));
+    if (out_factors) {
+        *out_factors = ggml_view_1d(c, buf, factors, (q_elems + rt_elems) * sizeof(float));
+    }
+    const int64_t rows = saturated ? 1 : rel_extent + 1;
+    const int64_t offset = saturated ? q_elems + d_rel * n_head * T : q_elems;
+    *out_rt = ggml_view_3d(c, buf, rows, n_head, T, rows * sizeof(float),
+                           rows * n_head * sizeof(float), offset * sizeof(float));
 }
 
 // Fused K+V SConv + K-clip/V-RMSNorm + Direct KV Cache Write in 1 launch (subop 27, SWA layers)!
@@ -285,12 +294,14 @@ static bool build_inkling2_target_graph(
         bool verify,
         bool use_split,
         bool use_split_kv,
+        bool local_saturated,
         bool capture_taps) {
     free_inkling2_workspace(ws, target_backend, w.expert_backend);
     ws.n_tokens     = n_tokens;
     ws.verify       = verify;
     ws.split        = use_split;
     ws.split_kv     = use_split_kv;
+    ws.local_saturated = local_saturated;
     ws.capture_taps = capture_taps;
 
     const size_t max_nodes = 16384 + inkling2_lora_extra_nodes(w, w.n_passes);
@@ -310,6 +321,8 @@ static bool build_inkling2_target_graph(
     ggml_set_input(ws.inp_pos);
     ggml_set_input(ws.inp_meta);
     if (use_split_kv) {
+        ws.inp_pos_r = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(ws.inp_pos_r);
         ws.inp_meta_l = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4);
         ws.inp_meta_r = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4);
         ggml_set_input(ws.inp_meta_l);
@@ -507,33 +520,50 @@ static bool build_inkling2_target_graph(
         // Fused Q-clip + R-clip + inline relative-position table in ONE launch (-48 launches/step!)
         ggml_tensor * Q = nullptr;
         ggml_tensor * rel_table = nullptr;
+        const int gidx = w.slot_to_global_idx[il];
+        const bool remote = !L.is_swa && use_split_kv && gidx >= 0 && cache.remote_k[gidx];
+        auto * peer_bias = remote && w.expert_ctx && w.d_rel == 16
+            ? ggml_get_tensor(w.expert_ctx, L.attn_rel_bias->name) : nullptr;
+        ggml_tensor * factors = nullptr;
         inkling2_clip_qr_rel_table(
             c, Q_raw, L.attn_q_clip, R_raw, L.attn_rel_clip,
             L.is_swa ? nullptr : ws.inp_pos, L.attn_rel_bias, Sink,
             D, w.d_rel, Hq, w.qk_clip, w.rel_clip, w.rms_eps,
             L.is_swa ? 0 : w.log_scale_floor, L.is_swa ? 0.0f : w.log_scale_alpha,
-            &Q, &rel_table);
+            &Q, &rel_table, peer_bias ? &factors : nullptr, peer_bias && local_saturated);
 
         // K/V causal short conv + K-clip/V-RMSNorm + direct KV cache write + Inline Relative-Bias Attention
         const int swa = L.is_swa ? w.swa_window : 0;
-        const int gidx = w.slot_to_global_idx[il];
         ggml_tensor * attn_out = nullptr;
 
-        if (!L.is_swa && use_split_kv && gidx >= 0 && cache.remote_backend && cache.remote_k[gidx]) {
+        if (remote) {
             ggml_tensor * K_conv = ggml_inkling2_sconv(
                 c, K_raw, L.attn_k_conv, state_live, state_dst, k_dyn, 0, D, write_mode);
             ggml_tensor * V_conv = ggml_inkling2_sconv(
                 c, V_raw, L.attn_v_conv, state_live, state_dst, v_dyn, kv_sz, D, write_mode);
-            // Dual-GPU Split-KV Global Attention:
-            // Target holds [0, remote_split_pos) (with zero-sink); Remote holds [remote_split_pos, max_ctx).
+            // Finish the common prefix once before either partial. In
+            // particular, both writes consume the same causal convolutions.
+            ggml_build_forward_expand(gf, Q);
+            ggml_build_forward_expand(gf, K_conv);
+            ggml_build_forward_expand(gf, V_conv);
+            ggml_tensor * peer_table = rel_table;
+            if (peer_bias) {
+                peer_table = ggml_new_tensor_3d(c, GGML_TYPE_F32, w.rel_extent + 1, Hq, n_tokens);
+                peer_table->op = GGML_OP_INKLING2_OP;
+                peer_table->src[0] = factors;
+                peer_table->src[1] = peer_bias;
+                set_op_i32(peer_table, 0, 47);
+                ws.expert_nodes.push_back(peer_table);
+            }
             ggml_tensor * k_dep_r = ggml_inkling2_kv_write(
-                c, K_conv, cache.remote_k[gidx], ws.inp_pos, D, Hk, 0, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
+                c, K_conv, cache.remote_k[gidx], ws.inp_pos_r, D, Hk, 0, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
             ggml_tensor * v_dep_r = ggml_inkling2_kv_write(
-                c, V_conv, cache.remote_v[gidx], ws.inp_pos, D, Hk, 1, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
+                c, V_conv, cache.remote_v[gidx], ws.inp_pos_r, D, Hk, 1, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
             ggml_tensor * part_r = ggml_inkling2_attn_rel(
-                c, Q, cache.remote_k[gidx], cache.remote_v[gidx], rel_table, ws.inp_meta_r,
+                c, Q, cache.remote_k[gidx], cache.remote_v[gidx], peer_table, ws.inp_meta_r,
                 k_dep_r, v_dep_r, nullptr, 0, w.rel_extent, /*partial=*/1, /*include_sink=*/0);
             ws.expert_nodes.insert(ws.expert_nodes.end(), {k_dep_r, v_dep_r, part_r});
+            ggml_build_forward_expand(gf, part_r);
 
             ggml_tensor * k_dep_l = ggml_inkling2_kv_write(
                 c, K_conv, cache.k_cache[il], ws.inp_pos, D, Hk, 0, 0, w.qk_clip, w.rms_eps);
@@ -541,7 +571,9 @@ static bool build_inkling2_target_graph(
                 c, V_conv, cache.v_cache[il], ws.inp_pos, D, Hk, 1, 0, w.qk_clip, w.rms_eps);
             ggml_tensor * part_l = ggml_inkling2_attn_rel(
                 c, Q, cache.k_cache[il], cache.v_cache[il], rel_table, ws.inp_meta_l,
-                k_dep_l, v_dep_l, nullptr, 0, w.rel_extent, /*partial=*/1, /*include_sink=*/1);
+                k_dep_l, v_dep_l, nullptr, 0, peer_bias && local_saturated ? 0 : w.rel_extent,
+                /*partial=*/1, /*include_sink=*/1);
+            ggml_build_forward_expand(gf, part_l);
             attn_out = ggml_inkling2_attn_split_combine(c, part_l, part_r, Gate, D, Hq);
         } else if (L.is_swa && !k_dyn && !v_dyn && n_tokens <= 8) {
             // Fused K+V SConv + K-clip/V-RMSNorm + Direct KV Write in ONE launch (-40 launches/step!)
@@ -622,9 +654,10 @@ static bool build_inkling2_target_graph(
              std::atoi(std::getenv("LUCE_INKLING2_DYNAMIC_SPLIT")) != 0);
         const bool use_fused_router = (L.ffn_gate_inp_q8 != nullptr && n_tokens <= 16);
         const bool use_fused_router_split = use_fused_router && use_dyn_split && w.n_expert == 128 && w.n_expert_used == 8;
-        // Separate parallel-T moe_masked_sum (3.2 us) + sconv_add (3.4 us) beats serial-T fused kernel on T>1;
-        // fuse ONLY for T==1 AR where there is zero T-parallelism to lose (-48 launches/tok!).
-        const bool use_fused_moe_sconv = use_fused_router && n_tokens == 1 && w.n_expert_used <= 8;
+        // The linear verify kernel assigns a wave to each token. Keep the
+        // existing decode specialization and the separate LoRA/prefill paths.
+        const bool use_fused_moe_sconv = use_fused_router && w.n_expert_used <= 8 &&
+            (n_tokens == 1 || (n_tokens <= 8 && !lora && w.sconv_kernel == 4));
 
         ggml_tensor * sel  = nullptr;
         ggml_tensor * wsel = nullptr;
@@ -786,7 +819,9 @@ static bool build_inkling2_target_graph(
         ggml_backend_cuda_set_copy_tail(target_backend, true);
         ggml_backend_cuda_set_copy_tail(w.expert_backend, true);
         ggml_backend_sched_reset(ws.sched);
-        // Pin EVERY non-expert node & graph input strictly to target_backend, and ONLY ws.expert_nodes to
+        // Pin computation and inputs to their owners. Keep the two remote
+        // inputs peer-local to avoid a blocking cross-device INPUT copy.
+        // Pin non-expert nodes to target_backend, and ws.expert_nodes to
         // expert_backend! Left unpinned, ggml_backend_sched pulls adjacent target nodes (loop_ctrl_pre,
         // dynamic_split_lut, hot_act, etc.) onto expert_backend and ping-pongs tensors across PCIe!
         {
@@ -796,13 +831,17 @@ static bool build_inkling2_target_graph(
                 for (ggml_tensor * src : node->src) {
                     for (ggml_tensor * t = src; t; t = t->view_src) {
                         if ((t->flags & GGML_TENSOR_FLAG_INPUT) && !t->buffer) {
-                            ggml_backend_sched_set_tensor_backend(ws.sched, t, target_backend);
+                            const bool peer_input = t == ws.inp_pos_r || t == ws.inp_meta_r;
+                            ggml_backend_sched_set_tensor_backend(ws.sched, t, peer_input ? w.expert_backend : target_backend);
                         }
                     }
                 }
                 const bool is_view = node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
                                      node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
                                      node->op == GGML_OP_TRANSPOSE;
+                if (node->op == GGML_OP_INKLING2_OP && node->op_params[0] == GGML_INKLING2_ATTN_SPLIT_COMBINE) {
+                    ggml_backend_sched_add_late_cross_input_split_node(ws.sched, node);
+                }
                 if (on_expert.count(node)) {
                     ggml_backend_sched_set_tensor_backend(ws.sched, node, w.expert_backend);
                 } else if (!is_view && ggml_backend_supports_op(target_backend, node)) {
@@ -859,6 +898,12 @@ Inkling2ForwardOut inkling2_forward(
     const bool use_split_kv = (cache.remote_backend != nullptr && cache.remote_split_pos > 0 &&
                                kv_len > cache.remote_split_pos);
 
+    if (use_split_kv && (!cache.split_cpu || cache.remote_backend != w.expert_backend)) return out;
+
+    // Even the first query and the newest local key must hit the
+    // clamped last entry. Rollback across this boundary changes layout.
+    const bool local_saturated = use_split_kv && pos0 - (cache.remote_split_pos - 1) >= w.rel_extent;
+
     // Choose single-GPU vs Dual-GPU split:
     //   - T=1 decode: single-GPU on R9700 (zero PCIe hops) unless LUCE_INKLING2_SPLIT_T1=1
     //   - When target holds all 128 experts in VRAM, bandwidth-bound decode/verify (T <= 16)
@@ -884,9 +929,9 @@ Inkling2ForwardOut inkling2_forward(
 
     if (!ws->built || ws->n_tokens != n_tokens || ws->verify != verify ||
         ws->split != use_split || ws->split_kv != use_split_kv ||
-        ws->capture_taps != can_capture) {
+        ws->local_saturated != local_saturated || ws->capture_taps != can_capture) {
         if (!build_inkling2_target_graph(
-                target_backend, w, cache, *ws, n_tokens, verify, use_split, use_split_kv, can_capture)) {
+                target_backend, w, cache, *ws, n_tokens, verify, use_split, use_split_kv, local_saturated, can_capture)) {
             return out;
         }
     }
@@ -904,10 +949,12 @@ Inkling2ForwardOut inkling2_forward(
             int32_t meta_l[4] = { pos0, kv_len, 0, std::min(kv_len, cache.remote_split_pos) };
             ggml_backend_tensor_set(ws->inp_meta_l, meta_l, 0, sizeof(meta_l));
         }
-        if (ws->inp_meta_r) {
-            int32_t meta_r[4] = { pos0, kv_len, cache.remote_split_pos, kv_len };
-            ggml_backend_tensor_set(ws->inp_meta_r, meta_r, 0, sizeof(meta_r));
-        }
+        int32_t meta_r[4] = { pos0, kv_len, cache.remote_split_pos, kv_len };
+        auto & stage = cache.remote_inputs;
+        stage.reserve(cache.remote_backend, pos.size() * sizeof(int32_t) + 64 + sizeof(meta_r));
+        stage.reset();
+        stage.set(cache.remote_backend, ws->inp_pos_r, pos.data(), 0, pos.size() * sizeof(int32_t));
+        stage.set(cache.remote_backend, ws->inp_meta_r, meta_r, 0, sizeof(meta_r));
     }
 
     ggml_status st = GGML_STATUS_SUCCESS;
@@ -918,9 +965,8 @@ Inkling2ForwardOut inkling2_forward(
             // Keep Strix Halo awake between verify steps (~4 ms draft window) so layers 0..2 don't wake cold!
             ggml_backend_cuda_hold(w.expert_backend, 8000);
         }
-        if (st == GGML_STATUS_SUCCESS) {
-            ggml_backend_sched_synchronize(ws->sched);
-        }
+        // Also drain on failure before pinned input storage can be reused.
+        ggml_backend_sched_synchronize(ws->sched);
     } else {
         ScopedCudaGraphOverrides disable_temp(/*disable_graphs=*/ws == &temp_ws);
         st = ggml_backend_graph_compute(target_backend, ws->gf);

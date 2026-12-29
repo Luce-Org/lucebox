@@ -798,7 +798,12 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+// Optional backend extension. A scheduler may end the opportunity to append
+// copies to a producer without entering its stream or recording a new event.
+using ggml_backend_graph_compute_early_t = ggml_status (*)(ggml_backend_t, ggml_cgraph *);
+
 struct ggml_backend_sched_split {
+    ggml_backend_graph_compute_early_t compute_early;
     int backend_id;
     int i_start;
     int i_end;
@@ -1602,6 +1607,48 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_end = graph->n_nodes;
         sched->n_splits = i_split + 1;
+    }
+
+    // A copy is enqueued on its source stream when we reach its consumer.
+    // If another device has independent work first, submit the producer now,
+    // leaving the copy (and all destination lifetime checks) at the join.
+    // Stop looking at the next submission to the same backend, which itself
+    // settles any pending launch. Compute this once, outside the replay loop.
+    int next_copy[GGML_SCHED_MAX_BACKENDS];
+    std::fill_n(next_copy, sched->n_backends, -1);
+    for (int i = sched->n_splits - 1; i >= 0; --i) {
+        auto & split = sched->splits[i];
+        const int b = split.backend_id;
+        split.compute_early = nullptr;
+        // A later weight upload or an input from an older split on this
+        // backend is not evidence that the current split is its producer.
+        bool late_return = false;
+        if (next_copy[b] > i + 1) {
+            const auto & consumer = sched->splits[next_copy[b]];
+            for (int j = 0; j < consumer.n_inputs && !late_return; ++j) {
+                auto * src = consumer.inputs[j];
+                if ((src->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(src) != b) {
+                    continue;
+                }
+                // A result may itself be in-place, or the copied tensor
+                // may be a slice of the result.
+                late_return = std::any_of(graph->nodes + split.i_start, graph->nodes + split.i_end,
+                    [src](const ggml_tensor * node) { return node == src || node == src->view_src; });
+            }
+        }
+        if (late_return) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (reg) {
+                split.compute_early = (ggml_backend_graph_compute_early_t)
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_compute_early");
+            }
+        }
+        next_copy[b] = -1;
+        for (int j = 0; j < split.n_inputs; ++j) {
+            // Even a blocking user input ends the independent interval.
+            next_copy[tensor_backend_id(split.inputs[j])] = i;
+        }
     }
 
     // Resolve every deferred peer copy after split boundaries are final. A
@@ -2645,7 +2692,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             const auto submit_start = sched->profile.active
                 ? ggml_backend_sched_profile_clock::now()
                 : ggml_backend_sched_profile_clock::time_point{};
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            enum ggml_status ec = split->compute_early
+                ? split->compute_early(split_backend, &split->graph)
+                : ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (sched->profile.active) {
                 sched->profile.compute_submit_us +=
                     ggml_backend_sched_elapsed_us(

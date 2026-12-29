@@ -10813,7 +10813,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
 #if defined(GGML_USE_HIP)
-            if (graph->tail_seen && !graph->has_lutvq &&
+            if (!graph->early_submit && graph->tail_seen && !graph->has_lutvq &&
                 graph->pool_reclaim_gen == cuda_ctx->pool_reclaim_generation()) {
                 // End capture immediately with a patchable empty tail so NO stream
                 // capture stays open across return of graph_compute (prevents any
@@ -10827,8 +10827,15 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 graph_evaluated_or_captured = true;
                 continue;
             }
+            // A previous tail launch may still be queued. Its executable
+            // cannot be updated in place to the plain graph topology.
+            if (graph->tail_node && graph->instance) {
+                cuda_ctx->tail_retired.push_back(graph->instance);
+                graph->instance = nullptr;
+            }
 #endif
             graph->tail_node = nullptr;
+            graph->tail_n = -1;
             if (graph->graph != nullptr) {
                 CUDA_CHECK(cudaGraphDestroy(graph->graph));
                 graph->graph = nullptr;
@@ -10850,6 +10857,7 @@ static bool ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 #if defined(GGML_USE_HIP)
+        GGML_ASSERT(!graph->early_submit || (!cuda_ctx->tail_deferred && !graph->tail_node));
         if (cuda_ctx->tail_deferred) {
             return true;
         }
@@ -11219,7 +11227,9 @@ extern "C" size_t ggml_backend_cuda_release_device(ggml_backend_t backend) {
     return freed;
 }
 
-static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(
+        ggml_backend_t backend, ggml_cgraph * cgraph, bool early_submit) {
+    GGML_UNUSED(early_submit);
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
 #if defined(GGML_USE_HIP)
@@ -11511,10 +11521,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif // USE_CUDA_GRAPH
 
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
-    if (use_cuda_graph && !cuda_graph_update_required) {
-        // A graph seen before a tail-sized flush is captured again, this time with the tail.
-        ggml_cuda_graph * g = cuda_ctx->cuda_graph(graph_key);
-        if (g->tail_seen && g->tail_node == nullptr && !g->has_lutvq) {
+    if (use_cuda_graph) {
+        // Capture policy is part of executable identity even on a UID hit.
+        // Never replay or patch an old copy tail for an independent producer.
+        // The normal launch path retains the generation and LUT-VQ checks.
+        // Turning off copy_tail stops learning new tails. An existing
+        // tail can still be active and must also be excluded here.
+        const bool early = early_submit && !graph->has_lutvq &&
+                           (cuda_ctx->copy_tail || graph->tail_seen || graph->tail_node);
+        if (graph->early_submit != early || (early && graph->tail_node)) {
+            graph->early_submit = early;
+            cuda_graph_update_required = true;
+        }
+        if (!early && graph->tail_seen && !graph->tail_node && !graph->has_lutvq) {
             cuda_graph_update_required = true;
         }
     }
@@ -11571,7 +11590,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         continue;
     }
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
-    cuda_ctx->tail_clean_key = (use_cuda_graph && cuda_ctx->copy_tail && !cuda_ctx->cuda_graph(graph_key)->has_lutvq)
+    cuda_ctx->tail_clean_key = (use_cuda_graph && cuda_ctx->copy_tail && !graph->early_submit && !graph->has_lutvq)
         ? graph_key : nullptr;
 #endif
     break;
@@ -11579,6 +11598,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     return GGML_STATUS_SUCCESS;
 }
+
+static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    return ggml_backend_cuda_graph_compute_impl(backend, cgraph, false);
+}
+
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+static enum ggml_status ggml_backend_cuda_graph_compute_early(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    // A wrapper backend may advertise the same device registry.
+    if (backend->iface.graph_compute != ggml_backend_cuda_graph_compute) {
+        return ggml_backend_graph_compute_async(backend, cgraph);
+    }
+    return ggml_backend_cuda_graph_compute_impl(backend, cgraph, true);
+}
+#endif
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
@@ -13184,6 +13217,11 @@ static size_t ggml_backend_hip_vision_rotary_f32_launches(ggml_backend_t backend
 #endif
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+    if (strcmp(name, "ggml_backend_graph_compute_early") == 0) {
+        return (void *) ggml_backend_cuda_graph_compute_early;
+    }
+#endif
 #if defined(GGML_HIP_DS4V_VISION)
     if (strcmp(name,"ggml_backend_hip_vision_bias_bf16_workspace")==0) return (void *)ggml_backend_hip_vision_bias_bf16_workspace;
     if (strcmp(name,"ggml_backend_hip_vision_bias_bf16_launches")==0) return (void *)ggml_backend_hip_vision_bias_bf16_launches;

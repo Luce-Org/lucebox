@@ -41,7 +41,9 @@ void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
     ws.inp_pos = nullptr;
     ws.inp_meta = nullptr;
     ws.inp_meta_l = nullptr;
+    ws.inp_pos_r = nullptr;
     ws.inp_meta_r = nullptr;
+    ws.local_saturated = false;
     ws.logits = nullptr;
     ws.greedy = nullptr;
     ws.taps_out = nullptr;
@@ -652,6 +654,7 @@ bool rebase_inkling2_draft_window(Inkling2Cache & cache,
 void free_inkling2_cache(Inkling2Cache & cache) {
     free_inkling2_workspace(cache.decode_ws, cache.target_backend, cache.expert_backend);
     for (auto & ws : cache.verify_ws) free_inkling2_workspace(ws, cache.target_backend, cache.expert_backend);
+    cache.remote_inputs.release();
     free_dspark_workspace(cache.dspark_ws, cache.target_backend);
     free_tree_cache(cache.tree, cache.target_backend, cache.expert_backend);
     cache.target_backend = nullptr;

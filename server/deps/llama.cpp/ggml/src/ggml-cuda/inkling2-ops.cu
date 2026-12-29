@@ -4074,6 +4074,18 @@ static __global__ void inkling2_sconv_kv_write_kv_kernel(
     }
 }
 
+// Enforce a single rounded product without spilling to scratch. HIP's
+// __fmul_rn can be a plain x*y that still contracts into the following add.
+static __device__ __forceinline__ float inkling2_rounded_mul(float x, float y) {
+#if defined(GGML_USE_HIP)
+    float product = x * y;
+    asm("" : "+v"(product));
+    return product;
+#else
+    return __fmul_rn(x, y);
+#endif
+}
+
 // ─── 28. Fused MoE Masked Sum (+ Peer Join) + FFN Post-Conv + Residual Add (1 Launch!) ─
 template <bool PEER_F16, bool FAST_T1 = false>
 static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
@@ -4082,8 +4094,8 @@ static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
         const int32_t * __restrict__ mask_sel, // [K, T]
         const void    * __restrict__ peer_sum, // nullptr or [H, T]
         const float   * __restrict__ w_static, // [4, H]
-        const float   * __restrict__ state_in,
-        float         * __restrict__ state_out,
+        const float   * state_in,
+        float         * state_out,
         const float   * __restrict__ addend,   size_t add_stride, // [H, T]
         float         * __restrict__ dst,      // [H, T]
         int H, int K, int T, int wsel_ld, int msel_ld,
@@ -4125,57 +4137,70 @@ static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
         return;
     }
 
-    __shared__ float   s_w[8][8];
-    __shared__ int32_t s_m[8][8];
-    const int tid = threadIdx.x;
-    const int tk_tot = T * K;
-    if (tid < tk_tot) {
-        const int t = tid / K;
-        const int k = tid - t * K;
-        s_w[t][k] = wsel[(size_t) t * wsel_ld + k];
-        s_m[t][k] = mask_sel[(size_t) t * msel_ld + k];
+    // One logical wave per token. Save precisely the F32 value that the
+    // separate masked sum would have stored, including the peer term last.
+    // The first three rows hold history. All lanes must reach the barrier,
+    // even on the last, partial channel tile.
+    extern __shared__ float history[][32];
+    const int lane = threadIdx.x;
+    const int t = threadIdx.y;
+    const int c = blockIdx.x * 32 + lane;
+    const int sc = state_chan_offset + c;
+    if (t == 0 && c < H) {
+        const float * st = state_in + (size_t) sc * 3;
+        history[0][lane] = st[0];
+        history[1][lane] = st[1];
+        history[2][lane] = st[2];
     }
+    const float weight = lane < K ? wsel[(size_t) t * wsel_ld + lane] : 0.0f;
+    const int mask = lane < K ? mask_sel[(size_t) t * msel_ld + lane] : -1;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float wk = i2_shfl(weight, k);
+        const int mk = i2_shfl(mask, k);
+        if (c < H && k < K && mk >= 0) {
+            sum += wk * down[((size_t) t * K + k) * H + c];
+        }
+    }
+    const size_t idx = (size_t) t * H + c;
+    if (peer_sum && c < H) {
+        if constexpr (PEER_F16) {
+            sum += __half2float(reinterpret_cast<const half *>(peer_sum)[idx]);
+        } else {
+            sum += reinterpret_cast<const float *>(peer_sum)[idx];
+        }
+    }
+    history[t + 3][lane] = sum;
     __syncthreads();
-
-    const int c = blockIdx.x * blockDim.x + tid;
     if (c >= H) return;
 
-    const int sc = state_chan_offset + c;
-    const float * st_in = state_in + (size_t) sc * 3;
-    float h0 = st_in[0], h1 = st_in[1], h2 = st_in[2];
+    const float h0 = history[t][lane];
+    const float h1 = history[t + 1][lane];
+    const float h2 = history[t + 2][lane];
+    const float cur = history[t + 3][lane];
     const float * wc = w_static + (size_t) c * 4;
-    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
-    const float scale = rsqrtf(5.0f);
+    // Match inkling2_sconv_kernel's rounding points. Its loop rounds
+    // tap 0 first under HIP and tap 1 first under NVCC. Both round the
+    // scale before the optional residual, which is unconditional here.
+#if defined(GGML_USE_HIP)
+    const float acc = inkling2_rounded_mul(wc[0], h0) + wc[1] * h1 + wc[2] * h2 + wc[3] * cur;
+#else
+    const float acc = wc[0] * h0 + inkling2_rounded_mul(wc[1], h1) + wc[2] * h2 + wc[3] * cur;
+#endif
+    const float residual = addend[(size_t) t * add_stride + c];
+    // T=1 with a strided addend used the old fused residual too.
+    dst[idx] = T == 1 ? fmaf(cur + acc, rsqrtf(5.0f), residual)
+                      : inkling2_rounded_mul(cur + acc, rsqrtf(5.0f)) + residual;
 
-    for (int t = 0; t < T; ++t) {
-        float cur = 0.0f;
-        const float * dp = down + (size_t) t * K * H + c;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            if (k < K && s_m[t][k] >= 0) {
-                cur += s_w[t][k] * dp[(size_t) k * H];
-            }
-        }
-        if (peer_sum) {
-            const size_t pidx = (size_t) t * H + c;
-            if constexpr (PEER_F16) {
-                cur += __half2float(reinterpret_cast<const half *>(peer_sum)[pidx]);
-            } else {
-                cur += reinterpret_cast<const float *>(peer_sum)[pidx];
-            }
-        }
-        const float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
-        dst[(size_t) t * H + c] = (cur + acc) * scale + addend[(size_t) t * add_stride + c];
-        h0 = h1; h1 = h2; h2 = cur;
-        if (write_mode == 2 && state_out) {
-            float * sr = state_out + ((size_t) t * state_stride + sc) * 3;
-            sr[0] = h0; sr[1] = h1; sr[2] = h2;
-        }
-    }
-
-    if (write_mode == 1 && state_out) {
-        float * so = state_out + (size_t) sc * 3;
-        so[0] = h0; so[1] = h1; so[2] = h2;
+    // Mode 1 can alias state_in. Only the last wave commits, after every
+    // history load. Mode 2 commits every possible accepted prefix.
+    if (state_out && (write_mode == 2 || (write_mode == 1 && t == T - 1))) {
+        const int slot = write_mode == 2 ? t : 0;
+        float * so = state_out + ((size_t) slot * state_stride + sc) * 3;
+        so[0] = h1;
+        so[1] = h2;
+        so[2] = cur;
     }
 }
 
@@ -4259,10 +4284,37 @@ static __global__ void inkling2_dspark_build_masks_kernel(
     }
 }
 
+// Both owners use the same parenthesization and F32 inputs, including
+// the subtraction for remote keys (only the extra softmax sink is local).
+static __device__ __forceinline__ float inkling2_rel_dot16(
+        float4 b0, float4 b1, float4 b2, float4 b3,
+        float4 r0, float4 r1, float4 r2, float4 r3) {
+    return b0.x * r0.x + b0.y * r0.y + b0.z * r0.z + b0.w * r0.w
+         + b1.x * r1.x + b1.y * r1.y + b1.z * r1.z + b1.w * r1.w
+         + b2.x * r2.x + b2.y * r2.y + b2.z * r2.z + b2.w * r2.w
+         + b3.x * r3.x + b3.y * r3.y + b3.z * r3.z + b3.w * r3.w;
+}
+
+// The peer receives two contiguous planes, R[rows][16] and -sink[rows].
+// No projection, normalization or position-dependent scaling is repeated.
+static __global__ void inkling2_expand_rel_factors_kernel(
+        const float * factors, const float4 * bias, float * dst, int extent, int rows) {
+    const int row = blockIdx.x;
+    const int d = blockIdx.y * blockDim.x + threadIdx.x;
+    const float neg_sink = factors[(size_t) rows * 16 + row];
+    float * table = dst + (size_t) row * (extent + 1);
+    if (d == 0) table[extent] = neg_sink;
+    if (d >= extent) return;
+    const float4 * r = reinterpret_cast<const float4 *>(factors) + (size_t) row * 4;
+    const float4 * b = bias + (size_t) d * 4;
+    const float dot = inkling2_rel_dot16(b[0], b[1], b[2], b[3], r[0], r[1], r[2], r[3]);
+    table[d] = dot - (-neg_sink);
+}
+
 // ─── 31. Fused Q-Clip + R-Clip + Relative-Position Table (Eliminates 48 Launches/Step!) ─
 // Warp 0 clips R into s_r[0..d_rel-1] while Warp 1 clips Q (128 elems -> 4/lane) IN PARALLEL!
 // Then all 256 threads compute the vectorized float4 rel_table.
-// Output layout (flat F32): [Q: 128*Hq*T] followed by [rel_table: (rel_extent+1)*Hq*T].
+// Output layout (flat F32) is Q, optional local table, optional remote factors.
 static __global__ void inkling2_clip_qr_rel_table_kernel(
         const float   * __restrict__ q_raw, size_t q_stride,
         const float   * __restrict__ q_clip_w, // nullptr or [128, Hq]
@@ -4272,7 +4324,8 @@ static __global__ void inkling2_clip_qr_rel_table_kernel(
         const float   * __restrict__ rel_bias, // [d_rel, rel_extent]
         const float   * __restrict__ sink, size_t sink_stride,
         float         * __restrict__ dst_q,    // [128, Hq, T]
-        float         * __restrict__ dst_rt,   // [rel_extent+1, Hq, T]
+        float         * __restrict__ dst_rt,   // [rel_extent+1, Hq, T] or null after saturation
+        float         * __restrict__ factors,
         int head_dim, int d_rel, int rel_extent, int n_head,
         float q_thresh, float r_thresh, float eps, int log_floor, float log_alpha) {
     const int h      = blockIdx.x;
@@ -4326,6 +4379,12 @@ static __global__ void inkling2_clip_qr_rel_table_kernel(
     const int d0    = split * chunk;
     const int d1    = min(rel_extent, d0 + chunk);
     const float s_val = sink[(size_t) t * sink_stride + h];
+    if (factors && split == 0) {
+        const size_t row = (size_t) t * n_head + h;
+        if (tid < 16) factors[row * 16 + tid] = s_r[tid];
+        if (tid == 0) factors[(size_t) gridDim.y * n_head * 16 + row] = -s_val;
+    }
+    if (!dst_rt) return;
     float * op = dst_rt + ((size_t) t * n_head + h) * (rel_extent + 1);
     if (d_rel == 16) {
         const float4 r0 = reinterpret_cast<const float4 *>(s_r)[0];
@@ -4336,10 +4395,7 @@ static __global__ void inkling2_clip_qr_rel_table_kernel(
         for (int dist = d0 + tid; dist < d1; dist += blockDim.x) {
             const float4 * b = rb4 + (size_t) dist * 4;
             const float4 b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
-            const float dot = b0.x * r0.x + b0.y * r0.y + b0.z * r0.z + b0.w * r0.w
-                            + b1.x * r1.x + b1.y * r1.y + b1.z * r1.z + b1.w * r1.w
-                            + b2.x * r2.x + b2.y * r2.y + b2.z * r2.z + b2.w * r2.w
-                            + b3.x * r3.x + b3.y * r3.y + b3.z * r3.z + b3.w * r3.w;
+            const float dot = inkling2_rel_dot16(b0, b1, b2, b3, r0, r1, r2, r3);
             op[dist] = dot - s_val;
         }
     } else {
@@ -4366,7 +4422,8 @@ static __global__ void inkling2_clip_qr_rel_table_prefill_kernel(
         const float   * __restrict__ rel_bias, // [16, rel_extent]
         const float   * __restrict__ sink, size_t sink_stride,
         float         * __restrict__ dst_q,    // [128, Hq, T]
-        float         * __restrict__ dst_rt,   // [rel_extent+1, Hq, T]
+        float         * __restrict__ dst_rt,   // [rel_extent+1, Hq, T] or null after saturation
+        float         * __restrict__ factors,
         int head_dim, int rel_extent, int n_head, int n_tokens,
         float q_thresh, float r_thresh, float eps, int log_floor, float log_alpha) {
     const int h    = blockIdx.x;
@@ -4422,6 +4479,12 @@ static __global__ void inkling2_clip_qr_rel_table_prefill_kernel(
     }
     __syncthreads();
 
+    if (factors && warp < n_t) {
+        const size_t row = (size_t) (t0 + warp) * n_head + h;
+        if (lane < 16) factors[row * 16 + lane] = s_r[warp][lane];
+        if (lane == 0) factors[(size_t) n_tokens * n_head * 16 + row] = -s_sink[warp];
+    }
+    if (!dst_rt) return;
     float4 r0[4], r1[4], r2[4], r3[4];
     float sv[4];
     #pragma unroll
@@ -4443,10 +4506,7 @@ static __global__ void inkling2_clip_qr_rel_table_prefill_kernel(
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
             if (w < n_t) {
-                const float dot = b0.x * r0[w].x + b0.y * r0[w].y + b0.z * r0[w].z + b0.w * r0[w].w
-                                + b1.x * r1[w].x + b1.y * r1[w].y + b1.z * r1[w].z + b1.w * r1[w].w
-                                + b2.x * r2[w].x + b2.y * r2[w].y + b2.z * r2[w].z + b2.w * r2[w].w
-                                + b3.x * r3[w].x + b3.y * r3[w].y + b3.z * r3[w].z + b3.w * r3[w].w;
+                const float dot = inkling2_rel_dot16(b0, b1, b2, b3, r0[w], r1[w], r2[w], r3[w]);
                 rt_base_h[(size_t) w * rt_step + dist] = dot - sv[w];
             }
         }
@@ -5472,8 +5532,9 @@ static void launch_moe_masked_sum_sconv_add(
     const int H = (int) down->ne[0];
     const int K = (int) down->ne[1];
     const int T = FAST_T1 ? 1 : (int) down->ne[2];
-    const int bsz = FAST_T1 ? 32 : 64;
-    inkling2_moe_masked_sum_sconv_add_kernel<PEER_F16, FAST_T1><<<(H + bsz - 1) / bsz, bsz, 0, stream>>>(
+    GGML_ASSERT(T >= 1 && T <= 8 && K >= 1 && K <= 8);
+    const size_t shared = FAST_T1 ? 0 : (T + 3) * 32 * sizeof(float);
+    inkling2_moe_masked_sum_sconv_add_kernel<PEER_F16, FAST_T1><<<(H + 31) / 32, dim3(32, T), shared, stream>>>(
         (const float *) down->data, (const float *) wsel->data, (const int32_t *) mask_sel->data,
         peer_sum ? peer_sum->data : nullptr, (const float *) w_static->data, (const float *) state_in->data,
         state_out ? (float *) state_out->data : nullptr,
@@ -6396,7 +6457,17 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const int n_tokens   = (int) q_raw->ne[1];
             float * dst_q  = (float *) dst->data;
             float * dst_rt = dst_q + (size_t) head_dim * n_head * n_tokens;
-            const int z_splits = (n_tokens <= 2 && rel_extent >= 512) ? ((rel_extent >= 1024) ? 3 : 2) : 1;
+            const int layout = ggml_get_op_params_i32(dst, 9);
+            float * factors = nullptr;
+            if (layout) {
+                GGML_ASSERT((layout == 1 || layout == 2) && d_rel == 16);
+                const size_t rows = (size_t) n_tokens * n_head;
+                const size_t local = layout == 1 ? rows * (rel_extent + 1) : 0;
+                GGML_ASSERT(ggml_nelements(dst) == (int64_t) (rows * (head_dim + 17) + local));
+                factors = dst_rt + local;
+                if (layout == 2) dst_rt = nullptr;
+            }
+            const int z_splits = (dst_rt && n_tokens <= 2 && rel_extent >= 512) ? ((rel_extent >= 1024) ? 3 : 2) : 1;
             if (n_tokens >= 64 && d_rel == 16 && z_splits == 1 && (((uintptr_t) rel_bias->data) & 15) == 0) {
                 dim3 grid(n_head, (n_tokens + 3) / 4, 1);
                 dim3 block(WARP_SIZE, 4, 1);
@@ -6408,7 +6479,7 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     pos_buf ? (const int32_t *) pos_buf->data : nullptr,
                     (const float *) rel_bias->data,
                     (const float *) sink->data, sink->nb[1] / sizeof(float),
-                    dst_q, dst_rt,
+                    dst_q, dst_rt, factors,
                     head_dim, rel_extent, n_head, n_tokens,
                     q_thresh, r_thresh, eps, log_floor, log_a);
             } else {
@@ -6422,10 +6493,23 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     pos_buf ? (const int32_t *) pos_buf->data : nullptr,
                     (const float *) rel_bias->data,
                     (const float *) sink->data, sink->nb[1] / sizeof(float),
-                    dst_q, dst_rt,
+                    dst_q, dst_rt, factors,
                     head_dim, d_rel, rel_extent, n_head,
                     q_thresh, r_thresh, eps, log_floor, log_a);
             }
+            break;
+        }
+        case 47: { // Rebuild global Split-KV bias on the remote owner.
+            const auto * factors = dst->src[0];
+            const auto * bias = dst->src[1];
+            const int extent = (int) bias->ne[1];
+            const int rows = (int) (dst->ne[1] * dst->ne[2]);
+            GGML_ASSERT(bias->type == GGML_TYPE_F32 && bias->ne[0] == 16 && extent > 0);
+            GGML_ASSERT(dst->ne[0] == extent + 1 && ggml_nelements(factors) == (int64_t) rows * 17);
+            const dim3 grid(rows, (extent + 255) / 256);
+            inkling2_expand_rel_factors_kernel<<<grid, 256, 0, stream>>>(
+                (const float *) factors->data, (const float4 *) bias->data,
+                (float *) dst->data, extent, rows);
             break;
         }
         case 32: { // EXACT_GPU_TOP_CANDS (for ultra-fast non-greedy sampling!)
