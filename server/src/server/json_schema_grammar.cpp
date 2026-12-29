@@ -1007,10 +1007,10 @@ public:
                         }
                         _refs[ref] = target;
                     }
-                } else {
-                    for (auto & kv : n.items()) {
-                        visit_refs(kv.value());
-                    }
+                }
+                // Also next to a $ref: a recursive model keeps its $defs there.
+                for (auto & kv : n.items()) {
+                    visit_refs(kv.value());
                 }
             }
         };
