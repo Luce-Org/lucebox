@@ -32557,6 +32557,34 @@ TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
     verify_drop_layout(/*paged_layout=*/false);
     verify_drop_layout(/*paged_layout=*/true);
 
+    // Pooled (KVFlash-archived) Muse snapshot must reject drop_muse_glimmer_snapshot_kv
+    // and free_muse_glimmer_snapshot must clear kvflash_snap.
+    {
+        const int n_tensors = w.n_layer * 2 + 1;
+        ggml_init_params ip{ggml_tensor_overhead() * (size_t) (n_tensors + 4) + 4096, nullptr, true};
+        ggml_context * ctx = ggml_init(ip);
+        MuseGlimmerSnapshot snap;
+        snap.cur_pos = 12;
+        snap.swa_rows = 4;
+        snap.paged_layout = true;
+        snap.k_snap.assign(4, nullptr);
+        snap.v_snap.assign(4, nullptr);
+        for (int il = 0; il < 4; ++il) {
+            snap.k_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, 4, w.n_head_kv);
+            snap.v_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, 4, w.n_head_kv);
+        }
+        snap.meta_snap = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kMuseSnapMetaElems);
+        snap.ctx = ctx;
+        snap.buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        TEST_ASSERT(snap.buf != nullptr);
+        snap.kvflash_snap.tokens = 12;
+        snap.kvflash_snap.chunks.emplace_back();
+        TEST_ASSERT(snap.kvflash_snap.valid());
+        TEST_ASSERT(!drop_muse_glimmer_snapshot_kv(snap, w));
+        free_muse_glimmer_snapshot(snap);
+        TEST_ASSERT(!snap.kvflash_snap.valid());
+    }
+
     ggml_backend_free(cpu);
 }
 

@@ -924,9 +924,19 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
             const uint64_t slots = opts.paged_attention
                 ? (uint64_t) std::max(1, opts.max_concurrency)
                 : 1ull;
-            const uint64_t full_toks = (opts.paged_attention && opts.kv_pool_tokens > 0)
+            uint64_t full_toks = (opts.paged_attention && opts.kv_pool_tokens > 0)
                 ? opts.kv_pool_tokens
                 : (uint64_t) max_ctx;
+            if (opts.paged_attention && opts.kvflash_pool != 0) {
+                const int per_slot = muse_effective_kvflash_pool(
+                    max_ctx, opts.kvflash_pool < 0 ? 1 : opts.kvflash_pool);
+                if (per_slot > 0) {
+                    const uint64_t needed = sat_mul_u64(slots, (uint64_t) per_slot);
+                    full_toks = opts.kv_pool_tokens > 0
+                        ? std::min(opts.kv_pool_tokens, needed)
+                        : needed;
+                }
+            }
             const uint64_t full_bytes = sat_mul_u64(sat_mul_u64(n_full, full_row), full_toks);
             const uint64_t swa_bytes = sat_mul_u64(
                 sat_mul_u64(sat_mul_u64(n_swa, swa_row), swa_cap), slots);

@@ -5,8 +5,11 @@
 #include "muse_glimmer_backend.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/ddtree.h"
+#include "common/kvflash_pager.h"
+#include "common/kvflash_prefill_reselect.h"
 #include "common/muse_kv_compact_cuda.h"
 #include "common/paged_attention_config.h"
+#include "common/platform_env.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "common/step_graph.h"
@@ -78,7 +81,7 @@ struct MuseGlimmerBatchEngine::PagedStepGraph {
     ggml_cgraph * gf = nullptr;
     ggml_tensor * inp = nullptr, * positions = nullptr;
     ggml_tensor * full_write_rows = nullptr, * swa_write_rows = nullptr;
-    ggml_tensor * active_slots = nullptr, * query_positions = nullptr;
+    ggml_tensor * active_slots = nullptr, * query_positions = nullptr, * full_query_positions = nullptr;
     ggml_tensor * parent_ids = nullptr, * tree_sizes = nullptr;
     ggml_tensor * feat_idxs = nullptr, * gather_idxs = nullptr;
     ggml_tensor * logits = nullptr, * argmax_t = nullptr;
@@ -118,14 +121,43 @@ struct MuseGlimmerBatchEngine::PagedStepGraph {
 
 MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
         MuseGlimmerBackend & backend, PagedKvPool & pool, int max_ctx,
-        std::vector<PagedKvTensor> offload_tensors, bool target_is_uma)
+        std::vector<PagedKvTensor> offload_tensors, bool target_is_uma,
+        int kvflash_per_slot_tokens)
     : b_(backend), pool_(pool), slots_(pool, max_ctx),
-      offload_(slots_, pool, backend.backend_, std::move(offload_tensors)) {
+      offload_(slots_, pool, backend.backend_, offload_tensors) {
     const int n_slots = slots_.slot_count();
     const auto & pc = b_.paged_cache_;
     max_blocks_per_seq_ = pc.max_blocks_per_seq;
     host_full_bt_.assign((size_t)max_blocks_per_seq_ * (size_t)n_slots, -1);
     host_kv_lens_.assign((size_t)n_slots, 0);
+    host_full_kv_lens_.assign((size_t)n_slots, 0);
+    if (kvflash_per_slot_tokens > 0) {
+        slots_.set_max_resident_tokens(kvflash_per_slot_tokens);
+        KvSlotResidency::Config kcfg;
+        kcfg.per_slot_tokens = kvflash_per_slot_tokens;
+        kcfg.chunk_tokens = KvFlashConfig{}.chunk_tokens;
+        kcfg.preamble_reserve_tokens = b_.kvflash_preamble_reserve_;
+        // Total recall capacity is independent of LUCE_KVFLASH_SELECT_UNIT
+        // and bounded by pool size; per-slot effective preamble pins are
+        // enforced dynamically by kvflash_recall_gate().
+        kcfg.recall_chunks = muse_kvflash_recall_chunks(
+            kvflash_per_slot_tokens, b_.kvflash_recall_blocks_,
+            kcfg.chunk_tokens, kKvFlashRecallUnit);
+        kcfg.tail_window_chunks = 4;
+        kcfg.max_k2_device_bytes = 0;  // TF-Rewind deferred for Muse Glimmer (F16 default full KV)
+        kcfg.max_host_bytes = kvflash_resolve_host_cap_bytes("[muse-glimmer][kvflash]");
+        kcfg.snapshot_host_reserve_bytes = kvflash_snapshot_host_reserve_bytes(kcfg.max_host_bytes);
+        kvflash_ = std::make_unique<KvSlotResidency>(
+            pool, backend.backend_, std::move(offload_tensors), kcfg);
+        kvflash_uploaded_epoch_.assign((size_t)n_slots, 0);
+        kvflash_res_tokens_.assign((size_t)n_slots, 0);
+        kvflash_slot_r_.assign((size_t)n_slots, -1);
+        kvflash_terminal_cut_.assign((size_t)n_slots, 0);
+        kvflash_recalled_.assign((size_t)n_slots, 0);
+        kvflash_precomputed_scores_.resize((size_t)n_slots);
+        kvflash_scorer_.resize(n_slots);
+        kvflash_start_scorer_thread();
+    }
     slot_images_.resize((size_t)n_slots);
     slot_has_images_.assign((size_t)n_slots, 0);
     slot_suffix_.resize((size_t)n_slots);
@@ -158,6 +190,7 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
 }
 
 MuseGlimmerBatchEngine::~MuseGlimmerBatchEngine() {
+    kvflash_stop_scorer_thread();
     unpin_all_gpu_prefixes();
     release_draft_graphs();
     release_target_graphs();
@@ -220,14 +253,19 @@ bool MuseGlimmerBatchEngine::release_device_state(std::string & error) {
         ggml_backend_synchronize(b_.draft_backend_);
     }
     unpin_all_gpu_prefixes();
+    kvflash_stop_scorer_thread();
     release_target_graphs();
     release_draft_graphs();
-    offload_.detach_tensors();
+    if (!detach_offload_tensors()) {
+        error = "muse-glimmer: KVFlash GPU drain failed during release_device_state";
+        return false;
+    }
     full_planes_.clear();
     swa_planes_.clear();
     full_plane_rb_ = 0;
     swa_plane_rb_ = 0;
     std::fill(host_kv_lens_.begin(), host_kv_lens_.end(), 0);
+    std::fill(host_full_kv_lens_.begin(), host_full_kv_lens_.end(), 0);
     std::fill(host_full_bt_.begin(), host_full_bt_.end(), -1);
     for (int s = 0; s < slots_.slot_count(); ++s) {
         slot_images_[(size_t)s] = SlotImages{};
@@ -250,9 +288,13 @@ bool MuseGlimmerBatchEngine::reinstate_device_state(std::string & error) {
         return false;
     }
     rebuild_kv_planes();
-    offload_.rebind_tensors(b_.backend_, b_.build_paged_offload_tensors());
+    rebind_offload_tensors(b_.backend_, b_.build_paged_offload_tensors());
     std::fill(host_kv_lens_.begin(), host_kv_lens_.end(), 0);
+    std::fill(host_full_kv_lens_.begin(), host_full_kv_lens_.end(), 0);
     std::fill(host_full_bt_.begin(), host_full_bt_.end(), -1);
+    if (kvflash_) {
+        kvflash_start_scorer_thread();
+    }
     if (spec_enabled()) {
         if (!init_spec_device_state()) {
             error = "muse-glimmer: failed to embed draft mask token on reinstate";
@@ -348,12 +390,137 @@ void MuseGlimmerBatchEngine::reset_slot_state(int slot) {
     if (slot_draft_kv_[(size_t)slot]) draft_kv_reset(*slot_draft_kv_[(size_t)slot]);
     slot_suffix_[(size_t)slot].reset();
     host_kv_lens_[(size_t)slot] = 0;
+    host_full_kv_lens_[(size_t)slot] = 0;
+    if (kvflash_) {
+        kvflash_->clear(slot);
+        kvflash_uploaded_epoch_[(size_t)slot] = 0;
+        kvflash_res_tokens_[(size_t)slot] = 0;
+        kvflash_slot_r_[(size_t)slot] = -1;
+        kvflash_terminal_cut_[(size_t)slot] = 0;
+        kvflash_recalled_[(size_t)slot] = 0;
+        kvflash_precomputed_scores_[(size_t)slot].clear();
+        kvflash_scorer_.clear_slot(slot);
+    }
     std::fill_n(host_full_bt_.data() + (size_t)slot * (size_t)max_blocks_per_seq_, max_blocks_per_seq_, -1);
     restored_kv_checkpoint_[(size_t)slot] = -1;
     restored_kv_tokens_[(size_t)slot] = 0;
     restored_kv_generation_[(size_t)slot] = 0;
     slot_feature_valid_from_[(size_t)slot] = 0;
     slots_.slot(slot).pending_capture = {};
+}
+
+void MuseGlimmerBatchEngine::kvflash_start_scorer_thread() {
+    if (!kvflash_ || kvflash_scorer_.enabled()) return;
+    if (b_.kvflash_prefill_reselect_ != 5 || b_.kvflash_drafter_path_.empty() ||
+        b_.kvflash_drafter_gpu() == b_.cfg_.device.gpu) {
+        return;
+    }
+    kvflash_scorer_.start([this](const std::vector<int32_t> & prompt, int chunk_tokens,
+                                 std::vector<float> & scores, double & ms, int & segs) {
+        return b_.kvflash_score_pflash2(prompt, chunk_tokens, scores, ms, segs);
+    });
+}
+
+void MuseGlimmerBatchEngine::kvflash_stop_scorer_thread() {
+    kvflash_scorer_.stop();
+}
+
+void MuseGlimmerBatchEngine::kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt) {
+    if (!kvflash_) return;
+    kvflash_scorer_.enqueue(slot, kvflash_->chunk_tokens(), prompt);
+}
+
+bool MuseGlimmerBatchEngine::kvflash_score_pending(int slot) {
+    return kvflash_scorer_.pending(slot);
+}
+
+bool MuseGlimmerBatchEngine::kvflash_take_score(
+        int slot, std::vector<float> & out_scores, double & out_ms, int & out_segs) {
+    return kvflash_scorer_.take(slot, out_scores, out_ms, out_segs);
+}
+
+void MuseGlimmerBatchEngine::kvflash_arm_mode5_slot(
+        int slot, const std::vector<int32_t> & prompt,
+        int res_tokens, int min_r_pos,
+        const std::vector<float> * pflash_scores) {
+    kvflash_uploaded_epoch_[(size_t)slot] = 0;
+    kvflash_res_tokens_[(size_t)slot] = res_tokens;
+    host_full_kv_lens_[(size_t)slot] = res_tokens;
+    kvflash_recalled_[(size_t)slot] = 0;
+    kvflash_slot_r_[(size_t)slot] = -1;
+    kvflash_terminal_cut_[(size_t)slot] = (int)prompt.size();
+    if (pflash_scores && !pflash_scores->empty()) {
+        kvflash_precomputed_scores_[(size_t)slot] = *pflash_scores;
+    } else {
+        kvflash_precomputed_scores_[(size_t)slot].clear();
+    }
+    const bool have_coop = !kvflash_precomputed_scores_[(size_t)slot].empty();
+    if (b_.kvflash_prefill_reselect_ == 5 &&
+        (have_coop || !b_.kvflash_drafter_path_.empty()) &&
+        kvflash_->config().recall_chunks > 0 && (int)prompt.size() > min_r_pos) {
+        int pre_end = 0, r_raw = -1, terminal_cut = (int)prompt.size();
+        b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw, &terminal_cut);
+        kvflash_terminal_cut_[(size_t)slot] = terminal_cut;
+        const int ct = kvflash_->chunk_tokens();
+        const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
+        const int max_turn = kvflash_max_turn_tokens(
+            ct, kvflash_->budget_chunks(), pin_res, kvflash_->config().recall_chunks);
+        const int end_tok = (int)prompt.size();
+        int r_pos = r_raw >= 0 ? r_raw : 0;
+        if (max_turn > 0 && end_tok - r_pos > max_turn) r_pos = end_tok - max_turn;
+        if (r_pos > 0 && r_pos < end_tok) {
+            r_pos = std::max(r_pos, min_r_pos);
+            kvflash_slot_r_[(size_t)slot] = r_pos;
+            const KvFlashRecallGate gate = kvflash_recall_gate(
+                /*turn_found=*/true, r_pos, end_tok, ct,
+                kvflash_->budget_chunks(), pin_res, kvflash_->config().recall_chunks);
+            if (!have_coop && gate.skip == KvFlashRecallSkip::None && kvflash_scorer_.enabled()) {
+                kvflash_enqueue_score(slot, prompt);
+            }
+        }
+    }
+}
+
+void MuseGlimmerBatchEngine::kvflash_init_slot(
+        int slot, const std::vector<int32_t> & prompt, int shared_tokens,
+        const std::vector<float> * pflash_scores) {
+    if (!kvflash_) return;
+    int pre_end = 0, r_raw = -1;
+    if (kvflash_->config().preamble_reserve_tokens > 0) {
+        b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw);
+    }
+    kvflash_->init_slot(slot, slots_.slot(slot).handle, pre_end, shared_tokens);
+    kvflash_arm_mode5_slot(slot, prompt, shared_tokens, shared_tokens, pflash_scores);
+    if (shared_tokens > 0) {
+        int res = 0, pre = 0;
+        (void)kvflash_sync_slot_table(slot, shared_tokens, -1, res, pre);
+    }
+}
+
+bool MuseGlimmerBatchEngine::kvflash_sync_slot_table(
+        int slot, int cur_pos, int chunk_start_pos,
+        int & out_res_tokens, int & out_prefix_res_tokens) {
+    if (!kvflash_) {
+        out_res_tokens = cur_pos;
+        out_prefix_res_tokens = chunk_start_pos >= 0 ? chunk_start_pos : cur_pos;
+        return true;
+    }
+    if (!kvflash_->build_active_block_table(
+            slot, cur_pos, kvflash_active_blocks_,
+            out_res_tokens, out_prefix_res_tokens, chunk_start_pos)) {
+        return false;
+    }
+    const uint64_t ep = kvflash_->epoch(slot);
+    if (ep != kvflash_uploaded_epoch_[(size_t)slot]) {
+        if (!upload_block_table(slot, 0, kvflash_active_blocks_.data(),
+                                (int)kvflash_active_blocks_.size())) {
+            return false;
+        }
+        kvflash_uploaded_epoch_[(size_t)slot] = ep;
+    }
+    kvflash_res_tokens_[(size_t)slot] = out_res_tokens;
+    host_full_kv_lens_[(size_t)slot] = out_res_tokens;
+    return true;
 }
 
 bool MuseGlimmerBatchEngine::upload_block_table(int slot, int first_block, const int32_t * blocks, int count) {
@@ -439,7 +606,12 @@ bool MuseGlimmerBatchEngine::prefix_checkpoint_restorable(PrefixStoreRef ref) co
     const int index = checkpoint_index(ref);
     if (index < 0) return false;
     const MuseGlimmerSnapshot & snap = b_.snapshots_[index];
-    return snap.ctx && snap.buf && snap.paged_layout && snap.cur_pos == ref.tokens;
+    if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.cur_pos != ref.tokens) return false;
+    if (kvflash_ && !snap.kvflash_snap.valid() && snap.cur_pos > kvflash_->config().per_slot_tokens) {
+        return false;
+    }
+    if (!kvflash_ && snap.kvflash_snap.valid()) return false;
+    return true;
 }
 
 void MuseGlimmerBatchEngine::unpin_gpu_prefix(int index) {
@@ -460,6 +632,7 @@ const MuseGlimmerBatchEngine::GpuPinnedPrefix * MuseGlimmerBatchEngine::live_gpu
     if (pin.blocks.empty() || pin.tokens <= 0) return nullptr;
     const MuseGlimmerSnapshot & snap = b_.snapshots_[index];
     if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.state_only ||
+        snap.kvflash_snap.valid() ||
         pin.snapshot_generation != snap.generation) {
         unpin_gpu_prefix(index);
         return nullptr;
@@ -473,7 +646,8 @@ bool MuseGlimmerBatchEngine::pin_gpu_prefix(int index, int slot, int tokens) {
         return false;  // Never pin disk staging slot 63.
     }
     const MuseGlimmerSnapshot & snap = b_.snapshots_[index];
-    if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.state_only) return false;
+    if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.state_only ||
+        snap.kvflash_snap.valid()) return false;
     unpin_gpu_prefix(index);
     const uint32_t full_blocks = static_cast<uint32_t>(std::max(0, tokens)) / pool_.block_size();
     if (full_blocks == 0) return false;
@@ -577,6 +751,7 @@ const MuseGlimmerSnapshot * MuseGlimmerBatchEngine::active_restored_base_snap(
     }
     const MuseGlimmerSnapshot & snap = b_.snapshots_[anc];
     if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.state_only ||
+        snap.kvflash_snap.valid() ||
         snap.generation != anc_gen || snap.cur_pos <= 0 || snap.cur_pos > anc_tok) {
         return nullptr;
     }
@@ -594,15 +769,30 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
     }
     const int bs = static_cast<int>(pool_.block_size());
     const int pool_blocks = static_cast<int>(pool_.physical_block_count());
-    PagedKvSequenceSnapshot seq;
-    if (pool_.sequence(slots_.slot(slot).handle, seq) != PagedKvStatus::Ok) return false;
     const int n_blocks = (cur_pos + bs - 1) / bs;
-    if (n_blocks > max_blocks_per_seq_ || static_cast<int>(seq.block_table.size()) < n_blocks) {
+    if (n_blocks > max_blocks_per_seq_) return false;
+    PagedKvSequenceSnapshot seq;
+    if (pool_.sequence(slots_.slot(slot).handle, seq) != PagedKvStatus::Ok ||
+        static_cast<int>(seq.block_table.size()) < n_blocks) {
         return false;
     }
-    for (int lb = 0; lb < n_blocks; ++lb) {
-        if (seq.block_table[static_cast<size_t>(lb)] >= static_cast<uint32_t>(pool_blocks)) {
-            return false;
+    // Determine sparsity from the actual pool sequence, never from host_full_bt_
+    // (which holds a compact resident table when KVFlash is active).
+    bool use_kvflash_snap = kvflash_ && cur_pos > kvflash_->config().per_slot_tokens;
+    if (kvflash_ && !use_kvflash_snap) {
+        for (int lb = 0; lb < n_blocks; ++lb) {
+            if (seq.block_table[static_cast<size_t>(lb)] == PagedKvPool::kEvictedBlock) {
+                use_kvflash_snap = true;
+                break;
+            }
+        }
+    }
+    if (!use_kvflash_snap) {
+        for (int lb = 0; lb < n_blocks; ++lb) {
+            const uint32_t pb = seq.block_table[static_cast<size_t>(lb)];
+            if (pb == PagedKvPool::kEvictedBlock || static_cast<int>(pb) >= pool_blocks) {
+                return false;
+            }
         }
     }
 
@@ -614,6 +804,11 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
         : std::min(cur_pos, pc.swa_ring_tokens);
 
     MuseGlimmerSnapshot tmp;
+    struct SnapGuard {
+        MuseGlimmerSnapshot & s;
+        bool armed = true;
+        ~SnapGuard() { if (armed) free_muse_glimmer_snapshot(s); }
+    } guard{tmp};
     ggml_init_params ip{};
     ip.mem_size = ggml_tensor_overhead() * static_cast<size_t>(n_layer * 2 + 10) + 4096;
     ip.no_alloc = true;
@@ -623,6 +818,7 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
     tmp.v_snap.assign(static_cast<size_t>(n_layer), nullptr);
     for (int il = 0; il < n_layer; ++il) {
         const bool is_swa = (il < static_cast<int>(b_.w_.layers.size())) ? b_.w_.layers[il].is_swa : (il % 4 != 3);
+        if (use_kvflash_snap && !is_swa) continue;
         const int rows = std::max(1, is_swa ? swa_rows : cur_pos);
         tmp.k_snap[il] = ggml_new_tensor_3d(tmp.ctx, pc.k[il]->type, D, rows, Hk);
         tmp.v_snap[il] = ggml_new_tensor_3d(tmp.ctx, pc.v[il]->type, D, rows, Hk);
@@ -641,9 +837,20 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
     }
     ggml_backend_buffer_clear(tmp.buf, 0);
 
+    // Capture the KVFlash archive BEFORE touching any incumbent snapshot or pin.
+    if (use_kvflash_snap) {
+        std::string kerr;
+        if (!kvflash_->capture_snapshot(slot, cur_pos, tmp.kvflash_snap, kerr)) {
+            free_muse_glimmer_snapshot(tmp);
+            return false;
+        }
+    }
+
     const bool host_dst = ggml_backend_buffer_is_host(tmp.buf);
-    const bool valid_base = host_dst && base_snap && base_snap->ctx && base_snap->buf &&
+    const bool valid_base = !use_kvflash_snap && host_dst && base_snap &&
+        base_snap->ctx && base_snap->buf &&
         base_snap->paged_layout && !base_snap->state_only &&
+        !base_snap->kvflash_snap.valid() &&
         ggml_backend_buffer_is_host(base_snap->buf) &&
         base_snap->cur_pos > 0 && base_snap->cur_pos <= cur_pos &&
         static_cast<int>(base_snap->k_snap.size()) == n_layer &&
@@ -677,6 +884,8 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
                         done += seg;
                     }
                 }
+            } else if (use_kvflash_snap) {
+                continue;
             } else {
                 int anc_rows = 0;
                 if (valid_base && base_snap->k_snap[il] && base_snap->v_snap[il] &&
@@ -713,8 +922,9 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
                             int run_rows = std::min(bs - off_in_blk, cur_pos - pos);
                             while (pos + run_rows < cur_pos) {
                                 const int next_lb = (pos + run_rows) / bs;
-                                if (static_cast<int>(seq.block_table[static_cast<size_t>(next_lb)]) != prev_phys + 1) break;
-                                prev_phys = static_cast<int>(seq.block_table[static_cast<size_t>(next_lb)]);
+                                const int next_phys = static_cast<int>(seq.block_table[static_cast<size_t>(next_lb)]);
+                                if (next_phys != prev_phys + 1) break;
+                                prev_phys = next_phys;
                                 run_rows += std::min(bs, cur_pos - (pos + run_rows));
                             }
                             xfer.d2h(pc.k[il], dev_h_k + static_cast<size_t>(run_start_row) * rb_k,
@@ -739,6 +949,7 @@ bool MuseGlimmerBatchEngine::save_paged_snapshot(
     tmp.feat_rows = 0;
     tmp.paged_layout = true;
     tmp.state_only = false;
+    guard.armed = false;
     out = std::move(tmp);
     return true;
 }
@@ -774,9 +985,13 @@ bool MuseGlimmerBatchEngine::restore_paged_snapshot(
         return false;
     }
 
+    const bool is_sparse = snap.kvflash_snap.valid();
+    if (!is_sparse && full_src.kvflash_snap.valid()) return false;
     const int32_t * bt = host_full_bt_.data() + static_cast<size_t>(slot) * static_cast<size_t>(max_blocks_per_seq_);
-    const int skip_tokens = std::min(cur_pos, static_cast<int>(shared_prefix_blocks * static_cast<uint32_t>(bs)));
-    if (skip_tokens < cur_pos) {
+    const int skip_tokens = is_sparse
+        ? cur_pos
+        : std::min(cur_pos, static_cast<int>(shared_prefix_blocks * static_cast<uint32_t>(bs)));
+    if (!is_sparse && skip_tokens < cur_pos) {
         const int first_lb = skip_tokens / bs;
         const int last_lb = (cur_pos - 1) / bs;
         if (last_lb >= max_blocks_per_seq_) return false;
@@ -787,6 +1002,7 @@ bool MuseGlimmerBatchEngine::restore_paged_snapshot(
 
     for (int il = 0; il < n_layer; ++il) {
         const bool is_swa = (il < static_cast<int>(b_.w_.layers.size())) ? b_.w_.layers[il].is_swa : (il % 4 != 3);
+        if (is_sparse && !is_swa) continue;
         const MuseGlimmerSnapshot & src = is_swa ? snap : full_src;
         const int need_rows = is_swa ? swa_rows : cur_pos;
         if (!src.k_snap[il] || !src.v_snap[il] ||
@@ -916,9 +1132,14 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
         return res;
     };
 
+    const std::vector<float> * coop_scores =
+        (plan && !plan->pflash_chunk_scores.empty()) ? &plan->pflash_chunk_scores : nullptr;
     if (!has_valid_restore) {
         AdmitResult res = admit_cold();
         if (res.status != AdmitResult::Status::admitted) return res;
+        if (kvflash_) {
+            kvflash_init_slot(res.slot, prompt, 0, coop_scores);
+        }
         if (img_payload && img_handle) {
             std::string err = "image encoding failed";
             if (!attach_images(res.slot, 0, err)) {
@@ -969,6 +1190,7 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
                               ksnap.tokens.begin()))
                 : (!img_payload || (first_img > 0 && plan->restore.tokens <= first_img));
             if (ksnap.ctx && ksnap.buf && ksnap.paged_layout && !ksnap.state_only &&
+                !ksnap.kvflash_snap.valid() &&
                 ksnap.cur_pos >= plan->restore.tokens &&
                 ksnap.cur_pos == plan->restore_kv.tokens &&
                 ktokens_ok) {
@@ -976,12 +1198,16 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
             }
         }
     }
-    const bool can_restore = matches && (!snap->state_only || kv_from != nullptr);
+    const bool is_archived_restore = matches && snap->kvflash_snap.valid();
+    const bool can_restore = matches &&
+        (!snap->state_only || kv_from != nullptr) &&
+        (!is_archived_restore || kvflash_ != nullptr) &&
+        (!kvflash_ || is_archived_restore || plan->restore.tokens <= kvflash_->config().per_slot_tokens);
 
     int pin_src_idx = -1;
     uint32_t pre_shared_blocks = 0;
     const uint32_t block_sz = pool_.block_size();
-    if (can_restore) {
+    if (can_restore && !is_archived_restore) {
         const uint32_t full_blocks = static_cast<uint32_t>(plan->restore.tokens) / block_sz;
         if (full_blocks > 0) {
             const GpuPinnedPrefix * p = live_gpu_prefix(restore_index);
@@ -1021,7 +1247,31 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
     const auto t0 = std::chrono::steady_clock::now();
     bool restored = false;
     uint32_t shared_blocks_used = 0;
-    if (can_restore) {
+    if (can_restore && is_archived_restore) {
+        int pre_end = 0, r_raw = -1;
+        if (kvflash_->config().preamble_reserve_tokens > 0) {
+            b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw);
+        }
+        std::vector<uint8_t> blk_mask, chk_mask;
+        kvflash_->build_restore_resident_mask(snap->kvflash_snap, pre_end, blk_mask, chk_mask);
+        std::vector<uint32_t> block_table;
+        bool seeded_ok = slots_.seed_evicted_prefix(slot, plan->restore.tokens, blk_mask, block_table);
+        while (!seeded_ok && evict_one_gpu_prefix()) {
+            seeded_ok = slots_.seed_evicted_prefix(slot, plan->restore.tokens, blk_mask, block_table);
+        }
+        std::string kerr;
+        restored = seeded_ok &&
+            kvflash_->restore_snapshot(
+                slot, slots_.slot(slot).handle, snap->kvflash_snap, pre_end,
+                chk_mask, block_table, kerr) &&
+            restore_paged_snapshot(slot, *snap, nullptr, 0);
+        if (restored) {
+            host_kv_lens_[(size_t)slot] = plan->restore.tokens;
+            kvflash_arm_mode5_slot(slot, prompt, 0, plan->restore.tokens, coop_scores);
+            int res_tok = 0, pre_tok = 0;
+            restored = kvflash_sync_slot_table(slot, plan->restore.tokens, -1, res_tok, pre_tok);
+        }
+    } else if (can_restore) {
         BatchSlotManager::PrefillChunk seeded;
         if (pin_src_idx >= 0 && pre_shared_blocks > 0) {
             GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(pin_src_idx)];
@@ -1057,14 +1307,19 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
     if (restored) {
         host_kv_lens_[(size_t)slot] = plan->restore.tokens;
         slot_feature_valid_from_[(size_t)slot] = plan->restore.tokens;
+        if (kvflash_ && !is_archived_restore) {
+            kvflash_init_slot(slot, prompt, plan->restore.tokens, coop_scores);
+        }
         if (shared_blocks_used == 0 &&
             restore_index != ModelBackend::kMaxSlots - 1 &&
-            !snap->state_only) {
+            !snap->state_only &&
+            !is_archived_restore) {
             (void)pin_gpu_prefix(restore_index, slot, plan->restore.tokens);
         }
         const int kv_src_idx = (snap->state_only && kv_index >= 0) ? kv_index : restore_index;
         if (kv_src_idx >= 0 && kv_src_idx != ModelBackend::kMaxSlots - 1 &&
             !b_.snapshots_[kv_src_idx].state_only &&
+            !b_.snapshots_[kv_src_idx].kvflash_snap.valid() &&
             b_.snapshots_[kv_src_idx].ctx) {
             restored_kv_checkpoint_[(size_t)slot] = kv_src_idx;
             restored_kv_tokens_[(size_t)slot] = plan->restore.tokens;
@@ -1090,6 +1345,9 @@ BatchEngine::AdmitResult MuseGlimmerBatchEngine::admit_impl(
     if (res.status != AdmitResult::Status::admitted) return res;
 
     const int restored_tokens = res.prefix_store.restored.valid() ? res.prefix_store.restored.tokens : 0;
+    if (kvflash_ && restored_tokens == 0) {
+        kvflash_init_slot(res.slot, prompt, 0, coop_scores);
+    }
     if (img_payload && img_handle) {
         std::string err = "image encoding failed";
         if (!attach_images(res.slot, restored_tokens, err)) {
@@ -1125,6 +1383,23 @@ bool MuseGlimmerBatchEngine::arm_followup_capture(
         ticket.checkpoint.tokens <= seq.cur_pos ||
         ticket.checkpoint.tokens > seq.prompt_len) {
         return false;
+    }
+    // Exclude non-causal mid-tail checkpoints strictly before the prompt's
+    // terminal chat boundary whose KV rows depend on Mode 5 scores.
+    if (kvflash_ && b_.kvflash_prefill_reselect_ == 5) {
+        const int r_pos = kvflash_slot_r_[(size_t)slot];
+        const int terminal_cut = kvflash_terminal_cut_[(size_t)slot] > 0
+            ? kvflash_terminal_cut_[(size_t)slot]
+            : seq.prompt_len;
+        if (muse_kvflash_midtail_capture_excluded(
+                ticket.checkpoint.tokens, r_pos, terminal_cut)) {
+            const KvFlashRecallGate gate = kvflash_recall_gate(
+                /*turn_found=*/true, r_pos, seq.prompt_len,
+                kvflash_->chunk_tokens(), kvflash_->budget_chunks(),
+                kvflash_->effective_pin_reserve_chunks(slot),
+                kvflash_->config().recall_chunks);
+            if (gate.skip == KvFlashRecallSkip::None) return false;
+        }
     }
     slots_.slot(slot).pending_capture = ticket;
     return true;
@@ -1234,20 +1509,23 @@ PrefixStoreEvent MuseGlimmerBatchEngine::capture_slot_prefix(
     free_muse_glimmer_snapshot(candidate);
 
     on_snapshot_changed(cp_idx);
-    (void)pin_gpu_prefix(cp_idx, slot, tokens);
-    if (cp_idx != ModelBackend::kMaxSlots - 1) {
+    const bool saved_sparse = b_.snapshots_[cp_idx].kvflash_snap.valid();
+    if (!saved_sparse && cp_idx != ModelBackend::kMaxSlots - 1) {
+        (void)pin_gpu_prefix(cp_idx, slot, tokens);
         restored_kv_checkpoint_[(size_t)slot] = cp_idx;
         restored_kv_tokens_[(size_t)slot] = tokens;
         restored_kv_generation_[(size_t)slot] = b_.snapshots_[cp_idx].generation;
     }
 
     event.status = PrefixStoreEvent::Status::saved;
+    event.sparse = saved_sparse;
     event.elapsed_us = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0).count());
     event.bytes = (b_.snapshots_[cp_idx].buf
         ? ggml_backend_buffer_get_size(b_.snapshots_[cp_idx].buf) : 0) +
-        b_.snapshots_[cp_idx].tokens.capacity() * sizeof(int32_t);
+        b_.snapshots_[cp_idx].tokens.capacity() * sizeof(int32_t) +
+        (saved_sparse ? b_.snapshots_[cp_idx].kvflash_snap.total_bytes() : 0);
     std::fprintf(stderr,
         "[parallel-pc] muse saved checkpoint=%llu seq_slot=%d tokens=%d bytes=%zu time_ms=%.1f\n",
         (unsigned long long)ticket.checkpoint.id, slot, tokens, event.bytes,
@@ -1260,6 +1538,7 @@ bool MuseGlimmerBatchEngine::drop_prefix_kv(PrefixStoreRef ref) {
     if (index < 0) return false;
     const MuseGlimmerSnapshot & snap = b_.snapshots_[index];
     if (!snap.ctx || !snap.buf || !snap.paged_layout || snap.state_only ||
+        snap.kvflash_snap.valid() ||
         snap.cur_pos != ref.tokens) {
         return false;
     }
@@ -1323,6 +1602,9 @@ bool MuseGlimmerBatchEngine::restore_kv(int slot, std::string & error) {
         }
         if (!ok) return false;
         reset_slot_state(slot);
+        if (kvflash_) {
+            kvflash_init_slot(slot, slots_.slot(slot).sample_history, 0);
+        }
         return true;
     }
     std::vector<int32_t> blocks;
@@ -1384,6 +1666,11 @@ MuseGlimmerBatchEngine::PagedStepGraph * MuseGlimmerBatchEngine::acquire_paged_g
     static const bool reverse_capture = std::getenv("LUCE_MUSE_CAPTURE_REVERSE") != nullptr;
 
     const int launch_kv = muse_paged_kv_bucket(max_kv_len, pc.max_ctx);
+    const int full_launch_kv = kvflash_
+        ? muse_paged_kv_bucket(
+              std::min(max_kv_len, kvflash_->config().per_slot_tokens + (tree_mode ? tree_width : 0)),
+              pc.max_ctx)
+        : launch_kv;
     const bool want_capture = capture && pc.target_feat_all && pc.n_capture_layers > 0;
 
     PagedStepGraph * sg = nullptr;
@@ -1430,6 +1717,9 @@ MuseGlimmerBatchEngine::PagedStepGraph * MuseGlimmerBatchEngine::acquire_paged_g
             built->tree_sizes = make_in(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tree_seqs), "paged_tree_sizes");
         } else {
             built->query_positions = make_in(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens), "paged_qpos");
+            if (kvflash_) {
+                built->full_query_positions = make_in(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens), "paged_full_qpos");
+            }
         }
         if (want_capture) built->feat_idxs = make_in(ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens), "paged_feat_idxs");
         if (out_mode == PagedOutMode::GatherArgmax || out_mode == PagedOutMode::GatherLogits)
@@ -1462,15 +1752,19 @@ MuseGlimmerBatchEngine::PagedStepGraph * MuseGlimmerBatchEngine::acquire_paged_g
 
             ggml_tensor * Qfa = ggml_permute(ctx, p.Q, 0, 2, 1, 3);
             ggml_tensor * bt = L.is_swa ? pc.swa_block_table : pc.full_block_table;
+            ggml_tensor * seq_lens = L.is_swa ? pc.kv_seq_lens : pc.full_kv_seq_lens;
+            ggml_tensor * qpos = (L.is_swa || !built->full_query_positions)
+                ? built->query_positions : built->full_query_positions;
+            const int layer_launch_kv = L.is_swa ? launch_kv : full_launch_kv;
             ggml_tensor * attn = tree_mode
-                ? ggml_paged_attn_ext_tree(ctx, Qfa, pc.k[il], pc.v[il], bt, pc.kv_seq_lens,
-                                           built->active_slots, nullptr, kq_scale, PAGED_BLOCK_SIZE, launch_kv,
+                ? ggml_paged_attn_ext_tree(ctx, Qfa, pc.k[il], pc.v[il], bt, seq_lens,
+                                           built->active_slots, nullptr, kq_scale, PAGED_BLOCK_SIZE, layer_launch_kv,
                                            built->parent_ids, built->tree_sizes,
                                            L.is_swa ? pc.swa_tree_scratch_base : pc.full_tree_scratch_base,
                                            pc.tree_scratch_stride)
-                : ggml_paged_attn_ext(ctx, Qfa, pc.k[il], pc.v[il], bt, pc.kv_seq_lens,
-                                      built->active_slots, built->query_positions,
-                                      kq_scale, PAGED_BLOCK_SIZE, launch_kv);
+                : ggml_paged_attn_ext(ctx, Qfa, pc.k[il], pc.v[il], bt, seq_lens,
+                                      built->active_slots, qpos,
+                                      kq_scale, PAGED_BLOCK_SIZE, layer_launch_kv);
             if (L.is_swa) ggml_paged_attn_set_swa_window(attn, w.swa_window);
             if (n_tokens > 1) attn = ggml_cont(ctx, ggml_permute(ctx, attn, 0, 2, 1, 3));
             cur = mg_finish_attn_and_ffn(ctx, b_.backend_, w, L, cur,
@@ -1512,10 +1806,14 @@ bool MuseGlimmerBatchEngine::compute_paged_graph(
         const int32_t * tree_sizes, size_t n_tree_sizes) {
     ggml_backend_tensor_set(b_.paged_cache_.kv_seq_lens, host_kv_lens_.data(), 0,
                             sizeof(int32_t) * host_kv_lens_.size());
+    if (b_.paged_cache_.full_kv_seq_lens != b_.paged_cache_.kv_seq_lens) {
+        ggml_backend_tensor_set(b_.paged_cache_.full_kv_seq_lens, host_full_kv_lens_.data(), 0,
+                                sizeof(int32_t) * host_full_kv_lens_.size());
+    }
     const size_t need = sizeof(float) * step_embeds_.size()
                       + sizeof(int32_t) * (step_positions_.size() + step_active_slots_.size() +
-                                           step_query_positions_.size() + step_gather_rows_.size() +
-                                           n_parent_ids + n_tree_sizes)
+                                           step_query_positions_.size() + step_full_query_positions_.size() +
+                                           step_gather_rows_.size() + n_parent_ids + n_tree_sizes)
                       + sizeof(int64_t) * (step_full_write_rows_.size() + step_swa_write_rows_.size() +
                                            step_feat_write_rows_.size()) + 4096;
     step_io_stage_.reserve(b_.backend_, need);
@@ -1526,6 +1824,7 @@ bool MuseGlimmerBatchEngine::compute_paged_graph(
     step_io_stage_.set(b_.backend_, sg->swa_write_rows, step_swa_write_rows_.data(), 0, sizeof(int64_t) * step_swa_write_rows_.size());
     step_io_stage_.set(b_.backend_, sg->active_slots, step_active_slots_.data(), 0, sizeof(int32_t) * step_active_slots_.size());
     if (sg->query_positions) step_io_stage_.set(b_.backend_, sg->query_positions, step_query_positions_.data(), 0, sizeof(int32_t) * step_query_positions_.size());
+    if (sg->full_query_positions) step_io_stage_.set(b_.backend_, sg->full_query_positions, step_full_query_positions_.data(), 0, sizeof(int32_t) * step_full_query_positions_.size());
     if (sg->parent_ids && parent_ids) step_io_stage_.set(b_.backend_, sg->parent_ids, parent_ids, 0, sizeof(int32_t) * n_parent_ids);
     if (sg->tree_sizes && tree_sizes) step_io_stage_.set(b_.backend_, sg->tree_sizes, tree_sizes, 0, sizeof(int32_t) * n_tree_sizes);
     if (sg->feat_idxs) step_io_stage_.set(b_.backend_, sg->feat_idxs, step_feat_write_rows_.data(), 0, sizeof(int64_t) * step_feat_write_rows_.size());
@@ -1577,6 +1876,11 @@ BatchEngine::StepResult MuseGlimmerBatchEngine::step(const StepPlan & plan) {
         result.error = err; result.state_clean = true; return result;
     }
     if (plan.decode.empty() && plan.prefills.empty()) return result;
+    if (kvflash_ && !kvflash_->k2_ws_healthy()) {
+        result.error = "kvflash GPU transfer workspace poisoned";
+        result.state_clean = false;
+        return result;
+    }
 
     if (plan.prefills.empty() && !plan.decode.empty() && spec_enabled()) {
         static const bool tree_on = [] { const char * e = std::getenv("LUCE_MUSE_TREE"); return !(e && e[0] == '0' && e[1] == '\0'); }();
@@ -1594,20 +1898,41 @@ BatchEngine::StepResult MuseGlimmerBatchEngine::step(const StepPlan & plan) {
 // ── Ragged prefill + AR decode ──────────────────────────────────────────
 
 bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult & result) {
+    if (kvflash_ && !kvflash_->k2_ws_healthy()) {
+        result.error = "kvflash GPU transfer workspace poisoned";
+        result.state_clean = false;
+        return false;
+    }
     const auto & pc = b_.paged_cache_;
     const int hidden = b_.w_.n_embd, vocab = b_.w_.n_vocab, n_cap = pc.n_capture_layers;
     const bool want_capture = spec_enabled();
-    auto restore_lens = [&]() { for (int s = 0; s < slots_.slot_count(); ++s) host_kv_lens_[(size_t)s] = slots_.slot(s).cur_pos; };
+    auto restore_lens = [&]() {
+        for (int s = 0; s < slots_.slot_count(); ++s) {
+            host_kv_lens_[(size_t)s] = slots_.slot(s).cur_pos;
+            host_full_kv_lens_[(size_t)s] = kvflash_ ? kvflash_res_tokens_[(size_t)s] : slots_.slot(s).cur_pos;
+        }
+    };
 
     struct PrefillEntry { int slot, pos0, chunk, gather_idx; bool commit; PrefixCaptureTicket capture; };
     struct DecodeEntry  { int slot, gather_idx; };
+    struct KvfRollback  { int slot, prev_pos, prev_res_tokens; };
     std::vector<PrefillEntry> prefills;
     std::vector<DecodeEntry> decodes;
-    BatchSlotManager::StagedAppends staged(slots_, staged_decode_scratch_, staged_prefill_scratch_,
-                                           plan.decode.size(), plan.prefills.size());
+    std::vector<int> deferred_prefill_slots;
+    std::vector<KvfRollback> kvf_rollback;
+
+    auto emit_deferred = [&]() {
+        for (int dslot : deferred_prefill_slots) {
+            PrefillOutput po;
+            po.slot = dslot;
+            po.status = PrefillOutput::Status::advanced;
+            result.prefills.push_back(std::move(po));
+        }
+    };
 
     int total_prefill = 0;
-    for (const PrefillSlice & ps : plan.prefills) {
+    for (size_t pi = 0; pi < plan.prefills.size(); ++pi) {
+        const PrefillSlice & ps = plan.prefills[pi];
         const BatchSlot & s = slots_.slot(ps.slot);
         int remaining = s.prompt_len - s.cur_pos;
         if (s.pending_capture.valid() &&
@@ -1615,8 +1940,121 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
             s.pending_capture.checkpoint.tokens - s.cur_pos < remaining) {
             remaining = s.pending_capture.checkpoint.tokens - s.cur_pos;
         }
-        const int chunk = std::min(ps.max_tokens, remaining);
-        if (chunk <= 0) { result.error = "prefill slice has zero remaining tokens"; result.state_clean = true; return false; }
+        int chunk = std::min(ps.max_tokens, remaining);
+        if (kvflash_) {
+            const int r_pos = kvflash_slot_r_[(size_t)ps.slot];
+            if (!kvflash_recalled_[(size_t)ps.slot] && r_pos > 0 && s.cur_pos < r_pos) {
+                chunk = std::min(chunk, r_pos - s.cur_pos);
+            } else if (!kvflash_recalled_[(size_t)ps.slot] && r_pos > 0 && s.cur_pos == r_pos) {
+                const int ct = kvflash_->chunk_tokens();
+                const KvFlashRecallGate gate = kvflash_recall_gate(
+                    /*turn_found=*/true, r_pos, s.prompt_len, ct,
+                    kvflash_->budget_chunks(),
+                    kvflash_->effective_pin_reserve_chunks(ps.slot),
+                    kvflash_->config().recall_chunks);
+                const bool have_coop = !kvflash_precomputed_scores_[(size_t)ps.slot].empty();
+                const bool allow_defer = !plan.decode.empty() || !prefills.empty() ||
+                                         (pi + 1 < plan.prefills.size());
+                if (!have_coop && gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5 &&
+                    kvflash_scorer_.enabled() && allow_defer && kvflash_score_pending(ps.slot)) {
+                    deferred_prefill_slots.push_back(ps.slot);
+                    continue; // yield while async scorer finishes
+                }
+                kvflash_recalled_[(size_t)ps.slot] = 1;
+                if (gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5) {
+                    std::vector<float> scores;
+                    double ms = 0.0;
+                    int segs = 0;
+                    bool have_scores = false;
+                    if (have_coop) {
+                        scores = std::move(kvflash_precomputed_scores_[(size_t)ps.slot]);
+                        kvflash_precomputed_scores_[(size_t)ps.slot].clear();
+                        segs = (int)scores.size();
+                        have_scores = !scores.empty();
+                    } else {
+                        have_scores = kvflash_scorer_.enabled()
+                            ? kvflash_take_score(ps.slot, scores, ms, segs)
+                            : b_.kvflash_score_pflash2(s.sample_history, ct, scores, ms, segs);
+                    }
+                    if (have_scores) {
+                        if (slot_has_images_[(size_t)ps.slot] && slot_images_[(size_t)ps.slot].rows.prompt) {
+                            for (const MuseGlimmerImageSlot & islot : slot_images_[(size_t)ps.slot].rows.prompt->slots) {
+                                const int c0 = islot.begin / ct;
+                                const int c1 = (islot.begin + islot.tokens() - 1) / ct;
+                                for (int c = std::max(0, c0); c <= c1 && c < (int)scores.size(); ++c) {
+                                    scores[(size_t)c] = std::max(scores[(size_t)c], 1e6f);
+                                }
+                            }
+                        }
+                        std::vector<int> picked;
+                        std::string rerr;
+                        bool recalled_ok = kvflash_->apply_recall(
+                            ps.slot, r_pos, s.prompt_len, scores,
+                            b_.kvflash_select_unit_, &picked, rerr);
+                        while (!recalled_ok && kvflash_->k2_ws_healthy() && evict_one_gpu_prefix()) {
+                            recalled_ok = kvflash_->apply_recall(
+                                ps.slot, r_pos, s.prompt_len, scores,
+                                b_.kvflash_select_unit_, &picked, rerr);
+                        }
+                        if (!recalled_ok) {
+                            if (!kvflash_->k2_ws_healthy()) {
+                                result.prefills.clear();
+                                result.decode.clear();
+                                result.error = "kvflash recall failed (GPU workspace poisoned): " + rerr;
+                                result.state_clean = false;
+                                return false;
+                            }
+                            PrefillOutput po; po.slot = ps.slot; po.status = PrefillOutput::Status::failed;
+                            po.error = "kvflash recall failed: " + rerr;
+                            result.prefills.push_back(std::move(po));
+                            continue;
+                        }
+                        std::fprintf(stderr,
+                            "[muse-glimmer][kvflash] slot=%d mode=%s R=%d end=%d segs=%d picked=%zu (score=%.1fms, res=%d/%d)\n",
+                            ps.slot, have_coop ? "5-coop" : "5", r_pos, s.prompt_len, segs, picked.size(), ms,
+                            kvflash_->resident_chunks(ps.slot), kvflash_->budget_chunks());
+                    }
+                }
+            }
+            const int ct = kvflash_->chunk_tokens();
+            const int prot_prefix = std::max(1, kvflash_->pinned_chunks(ps.slot));
+            const int partial_chunk = (s.cur_pos % ct != 0) ? 1 : 0;
+            const int rem_in_cur = partial_chunk ? (ct - (s.cur_pos % ct)) : 0;
+            const int max_new_chunks = std::max(
+                0, kvflash_->budget_chunks() - prot_prefix -
+                   kvflash_->config().tail_window_chunks - partial_chunk);
+            const int max_evict_tok = std::max(1, rem_in_cur + max_new_chunks * ct);
+            chunk = std::min(chunk, max_evict_tok);
+        }
+        if (chunk <= 0) {
+            result.prefills.clear();
+            result.decode.clear();
+            result.error = "prefill slice has zero remaining tokens";
+            result.state_clean = true;
+            return false;
+        }
+        if (kvflash_) {
+            std::string kerr;
+            bool cap_ok = kvflash_->ensure_capacity(ps.slot, s.cur_pos, chunk, kerr);
+            while (!cap_ok && kvflash_->k2_ws_healthy() && evict_one_gpu_prefix()) {
+                cap_ok = kvflash_->ensure_capacity(ps.slot, s.cur_pos, chunk, kerr);
+            }
+            if (!cap_ok) {
+                if (!kvflash_->k2_ws_healthy()) {
+                    result.prefills.clear();
+                    result.decode.clear();
+                    result.error = kerr.empty() ? "kvflash prefill residency failed" : kerr;
+                    result.state_clean = false;
+                    return false;
+                }
+                PrefillOutput po;
+                po.slot = ps.slot;
+                po.status = PrefillOutput::Status::failed;
+                po.error = kerr.empty() ? "kvflash prefill ensure_capacity failed" : kerr;
+                result.prefills.push_back(std::move(po));
+                continue;
+            }
+        }
         const PrefixCaptureTicket cap =
             (s.pending_capture.valid() && s.cur_pos + chunk == s.pending_capture.checkpoint.tokens)
                 ? s.pending_capture : PrefixCaptureTicket{};
@@ -1624,7 +2062,45 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
         total_prefill += chunk;
     }
 
-    const int n_decode = (int)plan.decode.size();
+    std::vector<StepInput> active_decodes;
+    active_decodes.reserve(plan.decode.size());
+    for (const StepInput & in : plan.decode) {
+        if (kvflash_) {
+            const BatchSlot & s_dec = slots_.slot(in.slot);
+            const int prompt_end = s_dec.original_prompt_len > 0
+                ? s_dec.original_prompt_len
+                : s_dec.prompt_len;
+            std::string kerr;
+            bool cap_ok = kvflash_->ensure_capacity(in.slot, s_dec.cur_pos, 1, kerr, prompt_end);
+            while (!cap_ok && kvflash_->k2_ws_healthy() && evict_one_gpu_prefix()) {
+                cap_ok = kvflash_->ensure_capacity(in.slot, s_dec.cur_pos, 1, kerr, prompt_end);
+            }
+            if (!cap_ok) {
+                if (!kvflash_->k2_ws_healthy()) {
+                    result.prefills.clear();
+                    result.decode.clear();
+                    result.error = kerr.empty() ? "kvflash decode residency failed" : kerr;
+                    result.state_clean = false;
+                    return false;
+                }
+                DecodeOutput dout;
+                dout.slot = in.slot;
+                dout.failed = true;
+                dout.error = kerr.empty() ? "kvflash decode ensure_capacity failed" : kerr;
+                result.decode.push_back(std::move(dout));
+                continue;
+            }
+        }
+        active_decodes.push_back(in);
+    }
+
+    const int n_decode = (int)active_decodes.size();
+    if (total_prefill == 0 && n_decode == 0) {
+        emit_deferred();
+        return true;
+    }
+    BatchSlotManager::StagedAppends staged(slots_, staged_decode_scratch_, staged_prefill_scratch_,
+                                           active_decodes.size(), prefills.size());
     const int n_tokens = total_prefill + ((n_decode > 0 && total_prefill == 0) ? chain_decode_bucket_width(n_decode) : n_decode);
 
     step_embeds_.assign((size_t)n_tokens * (size_t)hidden, 0.0f);
@@ -1634,15 +2110,30 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
     step_feat_write_rows_.assign((size_t)n_tokens, (int64_t)pc.feat_scratch_row * std::max(1, n_cap));
     step_active_slots_.assign((size_t)n_tokens, -1);
     step_query_positions_.assign((size_t)n_tokens, -1);
+    if (kvflash_) step_full_query_positions_.assign((size_t)n_tokens, -1);
+    else step_full_query_positions_.clear();
     step_gather_rows_.clear();
 
     const std::vector<int32_t> orig_kv_lens = host_kv_lens_;
     int row = 0, max_kv_len = 1;
     bool any_sampled = false;
     auto fail_clean = [&](const char * msg) {
+        bool recovered = true;
+        if (kvflash_) {
+            for (auto it = kvf_rollback.rbegin(); it != kvf_rollback.rend(); ++it) {
+                if (!kvflash_->truncate(it->slot, it->prev_pos, /*truncate_pool=*/false)) {
+                    recovered = false;
+                }
+                kvflash_res_tokens_[(size_t)it->slot] = it->prev_res_tokens;
+                kvflash_uploaded_epoch_[(size_t)it->slot] = 0;
+            }
+        }
         host_kv_lens_ = orig_kv_lens;
+        restore_lens();
+        result.prefills.clear();
+        result.decode.clear();
         result.error = msg;
-        result.state_clean = true;
+        result.state_clean = recovered;
         return false;
     };
 
@@ -1654,9 +2145,16 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
         if (!app_ok)
             return fail_clean("paged KV prefill append failed");
         staged.prefill(pe.slot, pe.chunk);
-        if (!prefill_blocks_scratch_.empty() &&
-            !upload_block_table(pe.slot, first_blk, prefill_blocks_scratch_.data(), (int)prefill_blocks_scratch_.size()))
+        int res_toks = pe.pos0 + pe.chunk, pre_res_toks = pe.pos0;
+        if (kvflash_) {
+            kvf_rollback.push_back({pe.slot, pe.pos0, kvflash_res_tokens_[(size_t)pe.slot]});
+            kvflash_->on_tokens_written(pe.slot, pe.pos0, pe.pos0 + pe.chunk);
+            if (!kvflash_sync_slot_table(pe.slot, pe.pos0 + pe.chunk, pe.pos0, res_toks, pre_res_toks))
+                return fail_clean("kvflash block-table sync failed");
+        } else if (!prefill_blocks_scratch_.empty() &&
+            !upload_block_table(pe.slot, first_blk, prefill_blocks_scratch_.data(), (int)prefill_blocks_scratch_.size())) {
             return fail_clean("full block-table delta upload failed");
+        }
         const BatchSlot & s = slots_.slot(pe.slot);
         if (!embed_tokens_for_slot(pe.slot, s.sample_history.data() + pe.pos0, pe.pos0, pe.chunk,
                                    step_embeds_.data() + (size_t)row * (size_t)hidden))
@@ -1669,8 +2167,10 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
             if (want_capture) step_feat_write_rows_[(size_t)(row + i)] = ((int64_t)pe.slot * pc.feat_cap + (pos % pc.feat_cap)) * n_cap;
             step_active_slots_[(size_t)(row + i)] = pe.slot;
             step_query_positions_[(size_t)(row + i)] = pos;
+            if (kvflash_) step_full_query_positions_[(size_t)(row + i)] = pre_res_toks + i;
         }
         host_kv_lens_[(size_t)pe.slot] = pe.pos0 + pe.chunk;
+        host_full_kv_lens_[(size_t)pe.slot] = res_toks;
         max_kv_len = std::max(max_kv_len, pe.pos0 + pe.chunk);
         if (pe.commit) {
             pe.gather_idx = (int)step_gather_rows_.size();
@@ -1680,15 +2180,22 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
         row += pe.chunk;
     }
 
-    for (const StepInput & in : plan.decode) {
+    for (const StepInput & in : active_decodes) {
         auto app = slots_.append_token(in.slot, in.token);
         while (!app.ok && app.busy && evict_one_gpu_prefix()) {
             app = slots_.append_token(in.slot, in.token);
         }
         if (!app.ok) return fail_clean(app.busy ? "paged KV pool exhausted during decode" : "decode token append failed");
         staged.decode(in.slot);
-        if (app.new_block >= 0 && !upload_block_table(in.slot, app.new_block_index, &app.new_block, 1))
+        int res_toks = app.position + 1, pre_res_toks = app.position;
+        if (kvflash_) {
+            kvf_rollback.push_back({in.slot, app.position, kvflash_res_tokens_[(size_t)in.slot]});
+            kvflash_->on_tokens_written(in.slot, app.position, app.position + 1);
+            if (!kvflash_sync_slot_table(in.slot, app.position + 1, -1, res_toks, pre_res_toks))
+                return fail_clean("kvflash decode block-table sync failed");
+        } else if (app.new_block >= 0 && !upload_block_table(in.slot, app.new_block_index, &app.new_block, 1)) {
             return fail_clean("decode block-table delta upload failed");
+        }
         if (!embed_tokens_for_slot(in.slot, &in.token, app.position, 1, step_embeds_.data() + (size_t)row * (size_t)hidden))
             return fail_clean("decode token embedding failed");
         step_positions_[(size_t)row] = app.position;
@@ -1697,7 +2204,9 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
         if (want_capture) step_feat_write_rows_[(size_t)row] = ((int64_t)in.slot * pc.feat_cap + (app.position % pc.feat_cap)) * n_cap;
         step_active_slots_[(size_t)row] = in.slot;
         step_query_positions_[(size_t)row] = app.position;
+        if (kvflash_) step_full_query_positions_[(size_t)row] = res_toks - 1;
         host_kv_lens_[(size_t)in.slot] = app.position + 1;
+        host_full_kv_lens_[(size_t)in.slot] = res_toks;
         max_kv_len = std::max(max_kv_len, app.position + 1);
         decodes.push_back({in.slot, (int)step_gather_rows_.size()});
         step_gather_rows_.push_back(row);
@@ -1752,6 +2261,7 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
         if (dout.token < 0 || dout.token >= vocab) { dout.failed = true; dout.token = -1; dout.error = "invalid sampled token"; }
         result.decode.push_back(std::move(dout));
     }
+    emit_deferred();
     return true;
 }
 
@@ -1768,6 +2278,7 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     const int max_budget = std::min({solo_tree_budget(), b_.cfg_.device.max_ctx - s.cur_pos - 1, pc.tree_scratch_stride - 1});
     if (s.cur_pos <= slot_feature_valid_from_[(size_t)slot] ||
         s.cur_pos <= 0 || max_budget < 1 || q_len < 2) return false;
+    if (kvflash_ && kvflash_->would_evict(slot, s.cur_pos, 1 + max_budget)) return false;
     DraftKvState * dk = ensure_slot_draft_kv(slot);
     if (!dk) return false;
 
@@ -1840,6 +2351,13 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
                                               true, true, tree_width, 1);
     if (!sg) return false;
     host_kv_lens_[(size_t)slot] = base_pos;
+    if (kvflash_) {
+        int res_toks = 0, pre_toks = 0;
+        if (!kvflash_sync_slot_table(slot, base_pos, -1, res_toks, pre_toks)) return false;
+        host_full_kv_lens_[(size_t)slot] = res_toks;
+    } else {
+        host_full_kv_lens_[(size_t)slot] = base_pos;
+    }
     if (!compute_paged_graph(sg, tree_width, 32, parent_ids.data(), parent_ids.size(), &tree_sz, 1)) {
         result.error = "solo tree verify compute failed"; result.state_clean = false; return false;
     }
@@ -1890,7 +2408,7 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
         if (accepted >= 1) bonus_tok = sampled ? acc_toks[(size_t)accepted] : step_argmax_[(size_t)acc_nodes[(size_t)(accepted - 1)]];
     }
     if (!app.ok) { result.error = "paged pool exhausted promoting solo tree"; result.state_clean = true; return false; }
-    if (!app.new_blocks.empty() && !upload_block_table(slot, app.first_new_block, app.new_blocks.data(), (int)app.new_blocks.size())) {
+    if (!kvflash_ && !app.new_blocks.empty() && !upload_block_table(slot, app.first_new_block, app.new_blocks.data(), (int)app.new_blocks.size())) {
         slots_.rollback_step(slot); result.error = "solo tree block-table upload failed"; result.state_clean = true; return false;
     }
 
@@ -1909,6 +2427,13 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     }
     slots_.commit_step(slot);
     host_kv_lens_[(size_t)slot] = s.cur_pos;
+    if (kvflash_) {
+        kvflash_->on_tokens_written(slot, base_pos, s.cur_pos);
+        int res_toks = 0, pre_toks = 0;
+        (void)kvflash_sync_slot_table(slot, s.cur_pos, -1, res_toks, pre_toks);
+    } else {
+        host_full_kv_lens_[(size_t)slot] = s.cur_pos;
+    }
 
     DecodeOutput dout; dout.slot = slot; dout.token = bonus_tok;
     dout.spec_offered = tree_width; dout.spec_accepted = accepted;
@@ -1947,6 +2472,13 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
     int W = batched_chain_width(n_elig);
     for (const auto & el : elig) W = std::min(W, b_.cfg_.device.max_ctx - slots_.slot(el.slot).cur_pos);
     if (W < 2) return false;
+    if (kvflash_) {
+        for (int ts = 0; ts < B; ++ts) {
+            const auto & in = plan.decode[(size_t)ts];
+            const int need = elig_map[(size_t)ts] >= 0 ? W : 1;
+            if (kvflash_->would_evict(in.slot, slots_.slot(in.slot).cur_pos, need)) return false;
+        }
+    }
 
     // 1. Batched draft pass (padded to bucket width with cap=1 dummy states)
     const int draft_bucket = chain_draft_bucket_width(n_elig), dummy_count = draft_bucket - n_elig, a_step = dw.block_size;
@@ -2013,6 +2545,13 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
         const BatchSlot & s = slots_.slot(in.slot);
         const int base_pos = s.cur_pos, row0 = ts * W, ei = elig_map[(size_t)ts];
         host_kv_lens_[(size_t)in.slot] = base_pos;
+        if (kvflash_) {
+            int res_toks = 0, pre_toks = 0;
+            if (!kvflash_sync_slot_table(in.slot, base_pos, -1, res_toks, pre_toks)) return false;
+            host_full_kv_lens_[(size_t)in.slot] = res_toks;
+        } else {
+            host_full_kv_lens_[(size_t)in.slot] = base_pos;
+        }
         max_kv_len = std::max(max_kv_len, base_pos + W);
         if (s.sampler.needs_logit_processing()) any_sampled = true;
         if (ei >= 0) {
@@ -2099,7 +2638,7 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
         }
         if (!app.ok) { result.error = "paged pool exhausted promoting batched chain"; result.state_clean = true; return false; }
         staged.decode(in.slot);
-        if (!app.new_blocks.empty() && !upload_block_table(in.slot, app.first_new_block, app.new_blocks.data(), (int)app.new_blocks.size())) {
+        if (!kvflash_ && !app.new_blocks.empty() && !upload_block_table(in.slot, app.first_new_block, app.new_blocks.data(), (int)app.new_blocks.size())) {
             result.error = "batched chain block-table upload failed"; result.state_clean = true; return false;
         }
         for (int k = 0; k < lo.accepted; ++k) {
@@ -2120,6 +2659,13 @@ bool MuseGlimmerBatchEngine::run_batched_chain_step(const StepPlan & plan, StepR
         const auto & lo = outs[(size_t)ts];
         slots_.commit_step(lo.slot);
         host_kv_lens_[(size_t)lo.slot] = slots_.slot(lo.slot).cur_pos;
+        if (kvflash_) {
+            kvflash_->on_tokens_written(lo.slot, lo.base_pos, slots_.slot(lo.slot).cur_pos);
+            int res_toks = 0, pre_toks = 0;
+            (void)kvflash_sync_slot_table(lo.slot, slots_.slot(lo.slot).cur_pos, -1, res_toks, pre_toks);
+        } else {
+            host_full_kv_lens_[(size_t)lo.slot] = slots_.slot(lo.slot).cur_pos;
+        }
         DecodeOutput dout; dout.slot = lo.slot; dout.token = lo.bonus;
         dout.spec_offered = lo.offered; dout.spec_accepted = lo.offered > 0 ? lo.accepted : 0;
         if (lo.accepted > 1) dout.committed_tokens.assign(lo.toks.begin() + 1, lo.toks.begin() + lo.accepted);
