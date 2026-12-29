@@ -260,7 +260,7 @@ struct Builder {
 
     bool layer_uses_expert_device(const NemoChonkLayer & L, int il) const {
         if (!w.expert_backend) return false;
-        if (T > 1 &&
+        if (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
             L.ffn_up_exps_prefill_expert != nullptr && L.ffn_down_exps_prefill_expert != nullptr) return true;
         if (L.ffn_up_exps_expert != nullptr && L.ffn_down_exps_expert != nullptr) return true;
         if (il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]) return true;
@@ -270,7 +270,7 @@ struct Builder {
     MoeLaunch launch_moe_routed(ggml_tensor * routed, const NemoChonkLayer & L, int il) {
         const int n_used = w.n_expert_used;
         const int dim = w.moe_latent_size;
-        const bool use_prefill_tp = (T > 1 &&
+        const bool use_prefill_tp = (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
                                      L.ffn_up_exps_prefill_target != nullptr &&
                                      L.ffn_down_exps_prefill_target != nullptr &&
                                      L.ffn_up_exps_prefill_expert != nullptr &&
@@ -1014,6 +1014,9 @@ constexpr int kStableKindMtpKv = 17;
 constexpr int kStableKindMtpChain = 18;
 constexpr int kStableKindMtpDraftTop = 19;
 constexpr int kStableKindVerify2 = 20;
+constexpr int kStableKindMtpDraftShort = 21;
+constexpr int kStableKindMtpDraftTopShort = 22;
+constexpr int kStableKindMtpChainShort = 23;
 
 NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kind, int a, int b,
                                                  ggml_backend_t target_backend,
@@ -2295,9 +2298,15 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     const NemoChonkLayer & L = M.layer;
     const bool dbg = nemochonk_mtp_debug_enabled();
     const bool want_top = (top_k > 0 && top_k < w.n_vocab && out_top_ids != nullptr && out_top_vals != nullptr);
+    const bool use_short = cache.draft_short_active && cache.draft_short_w != nullptr &&
+        !dbg && out_logits_opt == nullptr &&
+        (!want_top || top_k < (int) cache.draft_short_l2g.size());
 
+    const int draft_kind = want_top
+        ? (use_short ? kStableKindMtpDraftTopShort : kStableKindMtpDraftTop)
+        : (use_short ? kStableKindMtpDraftShort : kStableKindMtpDraft);
     NemochonkCache::StableCtx * se = acquire_stable_entry(
-        cache, want_top ? kStableKindMtpDraftTop : kStableKindMtpDraft,
+        cache, draft_kind,
         want_top ? top_k : 1, kv_pad, target_backend, expert_backend);
     if (!se) return false;
     bool reuse = false;
@@ -2378,9 +2387,10 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     }
     ggml_set_name(normed, "mtp_hidden");
     ggml_set_output(normed);
-    logits = ggml_mul_mat(ctx, M.draft_output ? M.draft_output : w.output, normed);
+    ggml_tensor * draft_head_w = use_short ? cache.draft_short_w : (M.draft_output ? M.draft_output : w.output);
+    logits = ggml_mul_mat(ctx, draft_head_w, normed);
     ggml_set_name(logits, "mtp_logits");
-    ggml_set_output(logits);
+    if (!use_short) ggml_set_output(logits);
     best = ggml_argmax(ctx, logits);
     ggml_tensor * best_f = ggml_cast(ctx, best, GGML_TYPE_F32);
     out_pack = ggml_concat(ctx, normed, best_f, 0);
@@ -2515,7 +2525,16 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     }
     out_hidden.resize((size_t) w.n_embd);
     std::memcpy(out_hidden.data(), pack.data(), sizeof(float) * (size_t) w.n_embd);
-    out_best = (int32_t) std::llround(pack[(size_t) w.n_embd]);
+    int32_t raw_best = (int32_t) std::llround(pack[(size_t) w.n_embd]);
+    if (use_short) {
+        if (raw_best < 0 || raw_best >= (int32_t) cache.draft_short_l2g.size()) {
+            set_last_error("nemochonk: shortlist draft best id out of range");
+            return false;
+        }
+        out_best = cache.draft_short_l2g[(size_t) raw_best];
+    } else {
+        out_best = raw_best;
+    }
     if (want_top) {
         out_top_ids->resize((size_t) top_k);
         out_top_vals->resize((size_t) top_k);
@@ -2523,6 +2542,17 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
         else ggml_backend_tensor_get(top_ids, out_top_ids->data(), 0, top_id_bytes);
         if (pinned_top_vals) std::memcpy(out_top_vals->data(), pinned_top_vals, top_val_bytes);
         else ggml_backend_tensor_get(top_vals, out_top_vals->data(), 0, top_val_bytes);
+        if (use_short) {
+            const int32_t map_n = (int32_t) cache.draft_short_l2g.size();
+            for (int ti = 0; ti < top_k; ++ti) {
+                const int32_t lid = (*out_top_ids)[(size_t) ti];
+                if (lid < 0 || lid >= map_n) {
+                    set_last_error("nemochonk: shortlist draft top-k id out of range");
+                    return false;
+                }
+                (*out_top_ids)[(size_t) ti] = cache.draft_short_l2g[(size_t) lid];
+            }
+        }
     }
     if (out_logits_opt) {
         out_logits_opt->resize((size_t) w.n_vocab);
@@ -2561,8 +2591,12 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
     const NemoChonkMtpWeights & M = w.mtp;
     const NemoChonkLayer & L = M.layer;
 
+    const bool use_short = cache.draft_short_active &&
+        cache.draft_short_w != nullptr && cache.draft_short_map != nullptr;
+
     NemochonkCache::StableCtx * se = acquire_stable_entry(
-        cache, kStableKindMtpChain, k, kv_pad, target_backend, expert_backend);
+        cache, use_short ? kStableKindMtpChainShort : kStableKindMtpChain,
+        k, kv_pad, target_backend, expert_backend);
     if (!se) return false;
     ggml_context * ctx = se->ctx;
     ggml_cgraph * gf = nullptr;
@@ -2586,7 +2620,9 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
         const size_t embd_b = (size_t) w.n_embd * sizeof(float);
         ggml_tensor * cur_embed = ggml_view_2d(ctx, in_all, w.n_embd, 1, embd_b, 0);
         ggml_tensor * cur_hidden = ggml_view_2d(ctx, in_all, w.n_embd, 1, embd_b, embd_b);
-        ggml_tensor * draft_out_w = M.draft_output ? M.draft_output : w.output;
+        ggml_tensor * draft_out_w = use_short
+            ? cache.draft_short_w
+            : (M.draft_output ? M.draft_output : w.output);
 
         ggml_tensor * bests[NEMOCHONK_MTP_MAX_DEPTH] = {};
         for (int step = 0; step < k; ++step) {
@@ -2620,7 +2656,11 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
             normed = ggml_mul(ctx, normed, M.shared_head_norm);
 
             ggml_tensor * logits = ggml_mul_mat(ctx, draft_out_w, normed);
-            bests[step] = ggml_argmax(ctx, logits);
+            ggml_tensor * best_step = ggml_argmax(ctx, logits);
+            if (use_short) {
+                best_step = ggml_reshape_1d(ctx, ggml_get_rows(ctx, cache.draft_short_map, best_step), 1);
+            }
+            bests[step] = best_step;
             if (step + 1 < k) {
                 cur_embed = ggml_get_rows(ctx, w.tok_embd_gpu, bests[step]);
                 cur_hidden = normed;
