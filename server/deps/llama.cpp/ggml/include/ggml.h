@@ -3900,6 +3900,17 @@ extern "C" {
             struct ggml_tensor * tensor,
             bool                 skip_intermediate);
 
+    // Optional structural sparsity metadata for chain-mode GDN:
+    // - active_v (1..S_v): rows [active_v, S_v) carry identically zero V and
+    //   zero recurrent state, so backends may skip computing them.
+    // - readout_stride (> 1): only steps where (t + 1) % readout_stride == 0
+    //   read Q and emit consumed output rows; intermediate steps still update
+    //   recurrent state identically.
+    GGML_API void ggml_gated_delta_net_set_sparse_layout(
+            struct ggml_tensor * tensor,
+            int32_t              active_v,
+            int32_t              readout_stride);
+
     // CUDA/HIP fixed-chain replay log in compact F32 [J,H,T,B] layout:
     // scalar gate J=2*S_v+1 stores [g | k | delta], while KDA J=3*S_v
     // stores [g[S_v] | k | delta]. Delta is captured after the
