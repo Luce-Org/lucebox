@@ -3514,6 +3514,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                                    src0->view_src;
 
     const int64_t ncols_dst = is_mul_mat_id ? dst->ne[2] : src1->ne[1];
+    const int64_t max_mmid_cols =
+        (is_mul_mat_id && src0->type == GGML_TYPE_Q2_K &&
+         GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc))
+            ? MMVQ_MAX_GROUPED_MOE_BATCH_SIZE : MMVQ_MAX_MOE_BATCH_SIZE;
     // MXFP8 and registry-backed mix/LUT-VQ formats have no generic MMVQ kernel.
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_MXFP8 &&
                              src0->type != GGML_TYPE_LUCE_LUTVQ &&
@@ -3522,7 +3526,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              !bad_padding_clear &&
                              src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 &&
-                             ncols_dst <= (is_mul_mat_id ? MMVQ_MAX_MOE_BATCH_SIZE : MMVQ_MAX_BATCH_SIZE);
+                             ncols_dst <= (is_mul_mat_id ? max_mmid_cols : MMVQ_MAX_BATCH_SIZE);
 #ifdef ROCMFP2_AFFINE
     // The affine MMVQ dot includes the offset correction in vecdotq.cuh.
     // Keep the conservative dequantize fallback unless explicitly enabled.
@@ -3543,7 +3547,14 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
     if (is_mul_mat_id) {
         const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-        if (dst->ne[2] > mmvq_mmid_max) {
+        const ggml_tensor * ids = tensor->src[2];
+        const bool sparse_q2k_mmvq =
+            ids != nullptr && GGML_CUDA_CC_IS_RDNA4(cc) &&
+            src0->type == GGML_TYPE_Q2_K &&
+            src0->ne[2] >= 64 && dst->ne[2] <= MMVQ_MAX_GROUPED_MOE_BATCH_SIZE &&
+            (dst->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE || ggml_cuda_mmvq_mmid_grouped_for(tensor, cc)) &&
+            (int64_t) dst->ne[2] * ids->ne[0] < src0->ne[2];
+        if (dst->ne[2] > mmvq_mmid_max && !sparse_q2k_mmvq) {
             return false;
         }
     }
@@ -3885,7 +3896,15 @@ static bool ggml_cuda_try_fuse_mul_mat_glu(
             ggml_cuda_mixed_mmq_enabled(up, true) &&
             ggml_cuda_mixed_mmq_enabled(gate, true);
 #endif
-        if ((default_ds4_mix_gate_up_mmq ||
+        // Sparse K-quant MoE (e.g. Q2_K with >= 64 experts and < 1 route/expert)
+        // runs 4-6x faster via tiled MMVQ than MMQ on RDNA4 while keeping HIP graphs active.
+        const bool sparse_q2k_mmvq =
+            ids != nullptr && GGML_CUDA_CC_IS_RDNA4(cc) &&
+            up->src[0]->type == GGML_TYPE_Q2_K && gate->src[0]->type == GGML_TYPE_Q2_K &&
+            up->src[0]->ne[2] >= 64 && ncols <= MMVQ_MAX_GROUPED_MOE_BATCH_SIZE &&
+            (ncols <= MMVQ_MAX_MOE_BATCH_SIZE || ggml_cuda_mmvq_mmid_grouped_for(up, cc)) &&
+            (int64_t) ncols * ids->ne[0] < up->src[0]->ne[2];
+        if (!sparse_q2k_mmvq && (default_ds4_mix_gate_up_mmq ||
              (ggml_cuda_should_use_mmq(
                   up, cc, ncols,
                   ids ? src0->ne[2] : /*n_experts=*/0) &&
@@ -4176,6 +4195,22 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         use_mul_mat_q           = use_mul_mat_q             && ggml_cuda_should_use_mmq(dst, cc, src1->ne[1], /*n_experts=*/0);
         use_mul_mat_f           = use_mul_mat_f             && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id=*/false);
         use_mul_mat_vec_f       = use_mul_mat_vec_f         && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, src1->ne[1]);
+#if defined(GGML_USE_HIP)
+        if (!use_mul_mat_vec_f &&
+            src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            dst->op_params[0] == GGML_PREC_F32 &&
+            !ggml_cuda_mmvq_batch_invariant() &&
+            (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && warp_size == 32 &&
+            src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            src0->nb[0] == sizeof(half) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+            src0->ne[0] >= 256 && (src0->ne[0] % 8) == 0 &&
+            src1->ne[1] > 5 && src1->ne[1] <= 64 &&
+            (src0->nb[1] % 16) == 0 && (src1->nb[1] % 16) == 0 &&
+            (((uintptr_t) src0->data) % 16) == 0 && (((uintptr_t) src1->data) % 16) == 0) {
+            use_mul_mat_vec_f = true;
+        }
+#endif
         any_gpus_with_slow_fp16 = any_gpus_with_slow_fp16   || !fast_fp16_hardware_available(cc);
         if (use_mul_mat_vec_q && use_mul_mat_q && ggml_cuda_mul_mat_prefers_mmq(src0, src1, cc)) {
             use_mul_mat_vec_q = false;
@@ -4409,12 +4444,22 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (ne2 <= MMVQ_MAX_MOE_BATCH_SIZE) {
+        if (ne2 <= MMVQ_MAX_GROUPED_MOE_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
+                // Sparse Q2_K MoE (< 1 route/expert) on RDNA4 prefers expert-batched grouped MMVQ
+                // over MMQ (supports up to MMVQ_MAX_GROUPED_MOE_BATCH_SIZE tokens while keeping HIP graphs active).
+                const bool sparse_q2k_mmvq =
+                    GGML_CUDA_CC_IS_RDNA4(cc) && src0->type == GGML_TYPE_Q2_K &&
+                    ne02 >= 64 &&
+                    (ne2 <= MMVQ_MAX_MOE_BATCH_SIZE || ggml_cuda_mmvq_mmid_grouped_for(dst, cc)) &&
+                    (int64_t) ne2 * ids->ne[0] < ne02;
                 // Batch-invariant mode (DS4.1 verification) keeps every small batch on MMVQ, whose per-token
                 // single-column path reproduces decode exactly; MMQ would reduce in another order. Types with no
                 // MMVQ case at all (mmvq_mmid_max == 0, the mix formats) keep their own dispatch below.
-                if (ne2 <= mmvq_mmid_max || (ggml_cuda_mmvq_batch_invariant_enabled && mmvq_mmid_max > 0)) {
+                if (sparse_q2k_mmvq ||
+                    (ne2 <= MMVQ_MAX_MOE_BATCH_SIZE &&
+                     (ne2 <= mmvq_mmid_max ||
+                      (ggml_cuda_mmvq_batch_invariant_enabled && mmvq_mmid_max > 0)))) {
                     log_dispatch("mmvq");
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
                     return;
@@ -6580,9 +6625,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             // Mirror ggml_cuda_mul_mat_id: the MMVQ and MMQ mul_mat_id paths
             // are stream-sync-free and safe to capture; only the sort-based
             // fallback requires a stream synchronize.
+            const bool sparse_q2k_mmvq_ok =
+                GGML_CUDA_CC_IS_RDNA4(cc) && node->src[0]->type == GGML_TYPE_Q2_K &&
+                node->src[0]->ne[2] >= 64 && node->ne[2] <= MMVQ_MAX_GROUPED_MOE_BATCH_SIZE &&
+                (node->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE || ggml_cuda_mmvq_mmid_grouped_for(node, cc)) &&
+                (int64_t) node->ne[2] * node->src[2]->ne[0] < node->src[0]->ne[2];
             const bool mmid_mmvq_ok = ggml_is_quantized(node->src[0]->type) &&
-                node->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE &&
-                node->ne[2] <= mmvq_mmid_max;
+                (sparse_q2k_mmvq_ok ||
+                 (node->ne[2] <= MMVQ_MAX_MOE_BATCH_SIZE && node->ne[2] <= mmvq_mmid_max));
             const bool mmid_mmq_ok = ggml_is_quantized(node->src[0]->type) &&
                 ggml_cuda_should_use_mmq(node, cc,
                                          node->src[1]->ne[2], node->src[0]->ne[2]);
@@ -6606,8 +6656,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             const bool is_mmid_lutvq = node->src[0]->type == GGML_TYPE_LUCE_LUTVQ;
             const bool mmid_lutvq_ok =
                 is_mmid_lutvq &&
-                node->src[1]->ne[2] <= LUTVQ_GRAPH_MAX_TOKENS &&
-                ggml_cuda_lutvq_supports_op(ggml_cuda_get_device(), node);
+                ggml_cuda_lutvq_graph_compatible(ggml_cuda_get_device(), node);
             if (mmid_telemetry) {
                 std::fprintf(stderr,
                     "[dflash-mmid] event=graph name=%s type=%s ne11=%lld width=%lld "
@@ -8774,13 +8823,13 @@ static int ggml_cuda_try_ds4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_c
     // mm: the F16 fn product MMVF would run with half accumulation.
     if (fn->type != GGML_TYPE_F16 || mm->src[1] != n1 || mm->type != GGML_TYPE_F32 ||
         fn->ne[0] != ncols_hc || fn->ne[1] != mix_dim || fn->ne[2] != 1 || fn->ne[3] != 1 ||
-        mm->ne[1] != T || T > MMVF_MAX_BATCH_SIZE || !ggml_is_contiguous(mm) ||
+        mm->ne[1] != T || T < 1 || T > 64 || !ggml_is_contiguous(mm) ||
         ggml_backend_buft_is_cuda_split(fn->buffer->buft) || ggml_mul_mat_is_grouped_src(mm)) return -1;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_should_use_mmvf(fn->type, cc, fn->ne, fn->nb, T) ||
         !fast_fp16_available(cc) || ggml_prec(mm->op_params[0]) != GGML_PREC_DEFAULT) return -1;
     const int mmv_block = ggml_cuda_mmvf_block_size(ctx.device, ncols_hc, mix_dim, T, /*f16_half_acc=*/true);
-    if (!ggml_cuda_ds4_hc_boundary_supported(n_hc, n_embd, mmv_block)) return -1;
+    if (T > ggml_cuda_ds4_hc_boundary_max_tokens(ctx.device, n_hc, n_embd, mmv_block)) return -1;
     // pre reads mm (directly or through one reshape).
     const ggml_tensor * mix = pre->src[0];
     if (mix != mm) {
@@ -8823,9 +8872,11 @@ static int ggml_cuda_try_ds4_hc_boundary(ggml_backend_cuda_context & ctx, ggml_c
     memcpy(&eps_hc, n1->op_params, sizeof(float));
     memcpy(&eps_out, n2->op_params, sizeof(float));
     // out feeds the next sub-block's quantized projections: hand MMVQ its
-    // q8_1 form, written by the same launch, under MMVQ's memo key.
+    // q8_1 form, written by the same launch, under MMVQ's memo key (only
+    // consumed when T <= MMVQ_MAX_BATCH_SIZE).
     void * q8_out = nullptr;
-    if (ggml_cuda_luce_q8_memo_on() && ctx.stream_context().concurrent_events.empty() &&
+    if (T <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_luce_q8_memo_on() &&
+        ctx.stream_context().concurrent_events.empty() &&
         n_embd % MATRIX_ROW_PADDING == 0 && out->buffer != nullptr) {
         ggml_backend_cuda_context::luce_q8_memo_entry ent;
         ent.src1_node = (const void *) out;

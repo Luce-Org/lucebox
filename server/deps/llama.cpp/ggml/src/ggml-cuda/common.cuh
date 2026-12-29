@@ -1619,13 +1619,13 @@ struct ggml_backend_cuda_context {
         static const size_t cap = [] {
             const char * raw = getenv("GGML_CUDA_GRAPH_MAX_KEYS");
             if (raw == nullptr || *raw == '\0') {
-                return (size_t) 4096;
+                return (size_t) 8192;
             }
             char * end = nullptr;
             errno = 0;
             const long requested = strtol(raw, &end, 10);
             if (end == raw || *end != '\0' || requested < 0 || errno == ERANGE) {
-                return (size_t) 4096;     // malformed, negative or out of range: keep the default cap
+                return (size_t) 8192;     // malformed, negative or out of range: keep the default cap
             }
             return (size_t) requested;    // an exact 0 disables the cap
         }();

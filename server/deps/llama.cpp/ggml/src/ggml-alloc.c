@@ -396,14 +396,17 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
 
 struct vbuffer {
     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+    bool external;
 };
 
 static void ggml_vbuffer_free(struct vbuffer * buf) {
     if (buf == NULL) {
         return;
     }
-    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
-        ggml_backend_buffer_free(buf->chunks[i]);
+    if (!buf->external) {
+        for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
+            ggml_backend_buffer_free(buf->chunks[i]);
+        }
     }
     free(buf);
 }
@@ -445,6 +448,9 @@ static void ggml_vbuffer_tensor_alloc(struct vbuffer * buf, struct ggml_tensor *
 }
 
 static void ggml_vbuffer_reset(struct vbuffer * buf) {
+    if (buf->external) {
+        return;
+    }
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[i]; ++i) {
         ggml_backend_buffer_reset(buf->chunks[i]);
     }
@@ -481,6 +487,7 @@ struct node_alloc {
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
+    ggml_backend_buffer_t * external_buffers; // [n_buffers] non-owning shared buffers
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
@@ -506,6 +513,9 @@ static ggml_gallocr_t ggml_gallocr_new_n_impl(
 
     galloc->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
     GGML_ASSERT(galloc->buffers != NULL);
+
+    galloc->external_buffers = calloc(n_bufs, sizeof(ggml_backend_buffer_t));
+    GGML_ASSERT(galloc->external_buffers != NULL);
 
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
@@ -589,6 +599,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->hash_values);
     free(galloc->bufts);
     free(galloc->buffers);
+    free(galloc->external_buffers);
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
@@ -920,11 +931,43 @@ static bool ggml_gallocr_reserve_n_impl(
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
+        bool aliased = false;
         for (int j = 0; j < i; j++) {
             if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
                 galloc->buffers[i] = galloc->buffers[j];
+                aliased = true;
                 break;
             }
+        }
+        if (aliased) {
+            continue;
+        }
+
+        if (galloc->external_buffers != NULL && galloc->external_buffers[i] != NULL) {
+            if (no_alloc) {
+                continue;
+            }
+            if (galloc->buf_tallocs[i]->n_chunks > 1) {
+                return false;
+            }
+            const size_t req_size = galloc->buf_tallocs[i]->n_chunks > 0
+                ? ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], 0) : 0;
+            const size_t ext_size = ggml_backend_buffer_get_size(galloc->external_buffers[i]);
+            if (req_size > ext_size) {
+                return false;
+            }
+            if (galloc->buffers[i] == NULL || !galloc->buffers[i]->external ||
+                galloc->buffers[i]->chunks[0] != galloc->external_buffers[i]) {
+                ggml_vbuffer_free(galloc->buffers[i]);
+                struct vbuffer * vb = (struct vbuffer *) calloc(1, sizeof(struct vbuffer));
+                if (vb == NULL) {
+                    return false;
+                }
+                vb->chunks[0] = galloc->external_buffers[i];
+                vb->external = true;
+                galloc->buffers[i] = vb;
+            }
+            continue;
         }
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
@@ -1144,6 +1187,36 @@ int ggml_gallocr_get_buffer_n_chunks(ggml_gallocr_t galloc, int buffer_id) {
         ++n_chunks;
     }
     return n_chunks;
+}
+
+void ggml_gallocr_set_external_buffer(ggml_gallocr_t galloc, int buffer_id, ggml_backend_buffer_t buf) {
+    GGML_ASSERT(galloc != NULL && buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    galloc->external_buffers[buffer_id] = buf;
+    if (galloc->buffers[buffer_id] != NULL) {
+        bool shared_internally = false;
+        for (int j = 0; j < galloc->n_buffers; j++) {
+            if (j != buffer_id && galloc->buffers[j] == galloc->buffers[buffer_id]) {
+                shared_internally = true;
+                break;
+            }
+        }
+        if (!shared_internally) {
+            ggml_vbuffer_free(galloc->buffers[buffer_id]);
+        }
+        galloc->buffers[buffer_id] = NULL;
+    }
+}
+
+size_t ggml_gallocr_get_required_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(galloc != NULL && buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    if (galloc->buf_tallocs == NULL || galloc->buf_tallocs[buffer_id] == NULL) {
+        return 0;
+    }
+    size_t total = 0;
+    for (int c = 0; c < galloc->buf_tallocs[buffer_id]->n_chunks; c++) {
+        total += galloc->buf_tallocs[buffer_id]->chunks[c]->max_size;
+    }
+    return total;
 }
 
 // utils
