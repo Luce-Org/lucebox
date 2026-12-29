@@ -252,7 +252,7 @@ void SseEmitter::set_chat_codec(const ChatCodec * codec) {
 }
 
 void SseEmitter::set_gemma_tool_calls(bool on, bool forced) {
-    gemma_tool_calls_ = on && tool_calls_allowed_ && has_request_tools(tools_);
+    gemma_tool_calls_ = on && has_request_tools(tools_);
     gemma_call_forced_ = forced;
 }
 

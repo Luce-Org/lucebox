@@ -13030,7 +13030,9 @@ TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
              {"stray tokens", "The token <|tool_call> opens a <|\"|>call<|\"|><tool_call|>.<turn|>", 0, {},
               "The token  opens a call.", ""},
              {"no tools", "A " + call + "B<turn|>", kNoTools, {}, "A call:bash{command:ls}B", ""},
-             {"tool_choice none", "A " + call + "B<turn|>", kNoCalls, {}, "A call:bash{command:ls}B", ""},
+             // tool_choice "none": a call that is made anyway is dropped, a quoted one is text.
+             {"not allowed", "A " + call + end, kNoCalls, {}, "A ", ""},
+             {"not allowed, but quoted", "A " + call + "B<turn|>", kNoCalls, {}, "A " + call + "B", ""},
              // At a \x01 the reply spells a marker with other tokens.
              {"spelled out, then a call", "It reads <|tool\x01_call>call:bash{command:x}<tool\x01_call|>. " + call + end, 0,
               {"ls"}, "It reads <|tool_call>call:bash{command:x}<tool_call|>. ", ""},

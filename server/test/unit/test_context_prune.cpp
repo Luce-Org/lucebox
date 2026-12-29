@@ -270,8 +270,11 @@ TEST_CASE(ContextPruneFixture, replayed_gemma_turn_loses_its_thinking) {
     const std::string call = "<|tool_call>call:run{cmd:<|\"|>echo '<channel|>'<|\"|>}<tool_call|>";
     CHECK_EQUAL("Now: " + call, stripped("<|channel>thought\nQwen writes </think>.\n<channel|>Now: " + call));
     CHECK_EQUAL("Now: " + call, stripped("Now: " + call));
+    // An answer that quotes a tag keeps its beginning.
     const std::string qwen_call = "<tool_call>{\"cmd\":\"ls\"}</tool_call>";
-    CHECK_EQUAL(qwen_call, stripped("Gemma writes <channel|>.\n</think>\n\n" + qwen_call));
+    CHECK_EQUAL("Not <channel|>: " + call, stripped("<|channel>thought\nA.\n<channel|>Not <channel|>: " + call));
+    CHECK_EQUAL("Not </think>: " + call, stripped("<|channel>thought\nA.\n<channel|>Not </think>: " + call));
+    CHECK_EQUAL("Not <channel|>: " + qwen_call, stripped("A.\n</think>\n\nNot <channel|>: " + qwen_call));
 }
 
 TEST_CASE(ContextPruneFixture, stage2b_marker_is_invariant_across_stage2a_epoch) {
