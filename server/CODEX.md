@@ -111,6 +111,20 @@ The server maps reasoning effort to Qwen's thinking mode:
 codex -c 'model_reasoning_effort="medium"' exec "Refactor this module"
 ```
 
+### MCP servers and sub-agents
+
+The MCP servers in `~/.codex/config.toml` and Codex's sub-agents work with every
+model:
+
+```toml
+[mcp_servers.tickets]
+command = "python3"
+args = ["/path/to/tickets.py"]
+```
+
+Codex sends the tools of each in a namespace. See
+[Tool namespaces](docs/API.md#tool-namespaces) for the names the model gets.
+
 ## 5. Troubleshooting
 
 ### "provider name must not be empty"

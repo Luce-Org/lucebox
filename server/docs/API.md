@@ -349,6 +349,27 @@ turn. Tool memory replays the original generated turn once when available;
 otherwise the server keeps the prose and structured calls together for the
 model's chat template to render in its native format.
 
+### Tool namespaces
+
+`tools` may group functions in a namespace, as Codex does with the tools of each
+MCP server and with those for its sub-agents:
+
+```json
+{"type": "namespace", "name": "mcp__tickets", "description": "Look a ticket up before you answer.",
+ "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}
+```
+
+The model gets each function under one name: `mcp__tickets__lookup`, or
+`mcp__tickets.lookup` on Muse, whose template has a form for namespaces. On the
+other models the namespace's description goes ahead of its first function's. A
+`function_call` item names the function as the client declared it:
+
+```json
+{"type": "function_call", "name": "lookup", "namespace": "mcp__tickets", "arguments": "{}"}
+```
+
+Send the item back in `input` with both fields.
+
 ---
 
 ## Sampling Chain
