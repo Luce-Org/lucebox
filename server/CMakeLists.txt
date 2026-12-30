@@ -1179,7 +1179,9 @@ if(LUCE_TESTS)
         else()
             find_package(CUDAToolkit REQUIRED)
             set_target_properties(test_paged_attn_lanes PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
-            target_link_libraries(test_paged_attn_lanes PRIVATE CUDA::cudart)
+            target_link_libraries(test_paged_attn_lanes PRIVATE
+                ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         endif()
         target_include_directories(test_paged_attn_lanes PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
@@ -1769,7 +1771,9 @@ if(LUCE_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
-        target_link_libraries(test_turbo_wht_warp PRIVATE CUDA::cudart)
+        target_link_libraries(test_turbo_wht_warp PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+            CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         list(APPEND _raw_unit_test_targets test_turbo_wht_warp)
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
@@ -1972,7 +1976,8 @@ if(LUCE_TESTS)
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
             find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_rocmfp3_mix_registry PRIVATE CUDA::cudart)
+            target_link_libraries(test_rocmfp3_mix_registry PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_rocmfp3_mix_registry PRIVATE hip::host)
         endif()
@@ -2056,7 +2061,8 @@ if(LUCE_TESTS)
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
             find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
         endif()
