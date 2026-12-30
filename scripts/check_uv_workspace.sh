@@ -7,6 +7,18 @@ cd "$ROOT"
 uv lock --check
 
 read -r -a EXTRA_SYNC_ARGS <<< "${UV_WORKSPACE_SYNC_ARGS:---no-install-package torch}"
+
+# `uv sync --no-install-package <pkg>` skips <pkg> itself but still installs its
+# transitive dependencies (e.g. ~3.1 GB of torch's CUDA/triton wheels). Derive
+# packages reachable only through excluded packages from uv.lock so CPU workspace
+# checks skip unused GPU wheels without duplicating the lockfile in ci.yml.
+if command -v python3 >/dev/null 2>&1; then
+  extra_exclusions="$(python3 scripts/uv_lock_exclusions.py "${EXTRA_SYNC_ARGS[@]}")"
+  while IFS= read -r pkg; do
+    [[ -n "$pkg" ]] && EXTRA_SYNC_ARGS+=(--no-install-package "$pkg")
+  done <<< "$extra_exclusions"
+fi
+
 uv sync --frozen "${EXTRA_SYNC_ARGS[@]}"
 
 uv run --frozen --no-sync python - <<'PY'

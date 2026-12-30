@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && format('pr-latest-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
 jobs:
   env-flag-policy:
     name: Env flag policy
