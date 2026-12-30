@@ -146,6 +146,8 @@ struct ChatCodecInput {
     // Tool definitions in the client's key order, any API's shape; null or
     // empty for none.
     const nlohmann::ordered_json * tools = nullptr;
+    // The namespaces of the functions in `tools`; null for none.
+    const ToolNamespaces * namespaces = nullptr;
     bool add_generation_prompt = true;
     bool enable_thinking = false;
     std::string reasoning_effort;  // Lucebox's normalized effort; empty: the template's default
@@ -164,6 +166,9 @@ public:
     virtual const std::string & id() const = 0;
     // Between the text parts of a message whose content is an array.
     virtual const char * text_part_separator() const { return ""; }
+    // What the template puts between a tool's namespace and its name; null when
+    // it has no form for namespaces (ChatCodecInput::namespaces).
+    virtual const char * tool_namespace_separator() const { return nullptr; }
     // How a tool call opens in the template's format: what a grammar that
     // forces a call (tool_choice "required") lets the reply start with.
     virtual std::vector<std::string> tool_call_openers() const = 0;

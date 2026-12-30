@@ -690,7 +690,7 @@ json build_responses_api_response(
     if (output.empty()) {
         output = responses_output_items(
             req.response_id + "_msg", emitter.accumulated_text(), emitter.tool_calls(),
-            emitter.reasoning_text(), emitter.reasoning_item_id());
+            emitter.reasoning_text(), emitter.reasoning_item_id(), req.tool_namespaces);
     }
 
     const int prompt_tokens = usage_prompt_tokens(req);

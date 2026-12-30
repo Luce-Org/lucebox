@@ -30,6 +30,7 @@
 #include <mutex>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #if defined(_WIN32)
 #if !defined(NOMINMAX)
@@ -285,6 +286,82 @@ bool is_tool_allowed(const json & tools, const std::string & name) {
 
 static bool tool_allowed(const json & tools, const std::string & name) {
     return is_tool_allowed(tools, name);
+}
+
+template <typename Json>
+Json ToolNamespaces::declare(const Json & tools) {
+    if (!tools.is_array()) return tools;
+    const auto is_namespace = [](const Json & tool) {
+        return tool_json_string(tool, "type") == "namespace";
+    };
+    std::set<std::string> taken;
+    for (const auto & tool : tools) {
+        if (!is_namespace(tool)) taken.insert(tool_definition_name(tool));
+    }
+    functions_.clear();
+    Json out = Json::array();
+    for (const auto & tool : tools) {
+        if (!is_namespace(tool)) {
+            out.push_back(tool);
+            continue;
+        }
+        const std::string ns = tool_json_string(tool, "name");
+        const std::string description = tool_json_string(tool, "description");
+        // Codex has the instructions of an MCP server here and nowhere else.
+        // Without a place of their own they go ahead of the first function's.
+        std::string intro;
+        if (!native_ && !description.empty()) intro = "About all " + ns + " tools: " + description;
+        for (Json member : sanitize_tool_definitions(tool.value("tools", Json()))) {
+            if (is_namespace(member)) continue;
+            Json & function = member.contains("function") ? member["function"] : member;
+            const std::string name = tool_json_string(function, "name");
+            const std::string joined = join(ns, name);
+            std::string declared = joined;
+            for (int n = 2; !taken.insert(declared).second; ++n) {
+                declared = joined + "_" + std::to_string(n);
+            }
+            function["name"] = declared;
+            if (!intro.empty()) {
+                const std::string own = tool_json_string(function, "description");
+                function["description"] = own.empty() ? intro : intro + "\n\n" + own;
+                intro.clear();
+            }
+            functions_[declared] = {ns, name, description};
+            out.push_back(std::move(member));
+        }
+    }
+    return out;
+}
+
+template json ToolNamespaces::declare(const json & tools);
+template nlohmann::ordered_json ToolNamespaces::declare(const nlohmann::ordered_json & tools);
+
+const ToolNamespaces::Function * ToolNamespaces::find(const std::string & name) const {
+    const auto it = functions_.find(name);
+    return it == functions_.end() ? nullptr : &it->second;
+}
+
+void ToolNamespaces::join_call_names(json & messages) const {
+    if (!messages.is_array()) return;
+    for (auto & item : messages) {
+        const std::string ns = tool_json_string(item, "namespace");
+        if (ns.empty() || tool_json_string(item, "type") != "function_call") continue;
+        const std::string name = tool_json_string(item, "name");
+        const auto it = std::find_if(functions_.begin(), functions_.end(), [&](const auto & entry) {
+            return entry.second.ns == ns && entry.second.name == name;
+        });
+        // A function that is no longer declared keeps the name it would have.
+        item["name"] = it == functions_.end() ? join(ns, name) : it->first;
+        item.erase("namespace");
+    }
+}
+
+std::string ToolNamespaces::join(const std::string & ns, const std::string & name) const {
+    if (native_) return ns + separator_ + name;
+    // As Codex does where it needs one name. The namespace may end in the
+    // separator already.
+    return ns.substr(0, ns.find_last_not_of('_') + 1) + separator_ +
+           name.substr(std::min(name.find_first_not_of('_'), name.size()));
 }
 
 // Find parameter schema properties for a function.

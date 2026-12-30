@@ -18,6 +18,7 @@
 
 #include <nlohmann/json.hpp>
 #include <cstddef>
+#include <map>
 #include <string>
 #include <vector>
 #include <utility>
@@ -125,6 +126,42 @@ inline Json sanitize_tool_definitions(const Json & tools) {
     }
     return out;
 }
+
+// The functions a request declares in namespaces: {"type": "namespace", "name",
+// "description", "tools": [...]} in the Responses API. Codex sends the tools of
+// each MCP server that way, and those for its sub-agents. A model calls a
+// function by one name, so each is declared to it on its own, under a name that
+// joins the two; the client gets them back apart.
+class ToolNamespaces {
+public:
+    struct Function {
+        std::string ns, name;     // as the client declared them
+        std::string description;  // the namespace's
+    };
+
+    // `separator`: what the model's template puts between the two names, if it
+    // has a form for namespaces and shows their descriptions (Muse: "."). Null
+    // for the other templates.
+    explicit ToolNamespaces(const char * separator = nullptr)
+        : native_(separator != nullptr), separator_(separator ? separator : "__") {}
+
+    // `tools` with the functions of each namespace in its place.
+    template <typename Json> Json declare(const Json & tools);
+
+    // The function declared to the model as `name`; null for one outside of
+    // the namespaces.
+    const Function * find(const std::string & name) const;
+
+    // The calls in a Responses API history, named as the model made them.
+    void join_call_names(json & messages) const;
+
+private:
+    std::string join(const std::string & ns, const std::string & name) const;
+
+    bool native_;
+    std::string separator_;
+    std::map<std::string, Function> functions_;  // by the name the model knows
+};
 
 // The parameter schemas (`properties`) of declared tool `name`; {} if none.
 json tool_parameter_properties(const json & tools, const std::string & name);

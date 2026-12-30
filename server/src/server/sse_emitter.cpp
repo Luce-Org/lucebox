@@ -99,11 +99,24 @@ json build_timings_json(const GenTimings & t, int completion_tokens) {
     return out;
 }
 
+static json responses_call_item(const ToolCall & call, const char * status,
+                                const ToolNamespaces & namespaces) {
+    const auto * declared = namespaces.find(call.name);
+    json item = {
+        {"type", "function_call"}, {"id", call.id},
+        {"status", status}, {"call_id", call.id},
+        {"name", declared ? declared->name : call.name}, {"arguments", call.arguments}
+    };
+    if (declared) item["namespace"] = declared->ns;
+    return item;
+}
+
 json responses_output_items(const std::string & message_id,
                             const std::string & text,
                             const std::vector<ToolCall> & calls,
                             const std::string & reasoning,
-                            const std::string & reasoning_id) {
+                            const std::string & reasoning_id,
+                            const ToolNamespaces & namespaces) {
     json items = json::array();
     if (!reasoning.empty()) {
         const std::string rid = reasoning_id.empty() ? gen_prefixed_item_id("rs_") : reasoning_id;
@@ -124,13 +137,7 @@ json responses_output_items(const std::string & message_id,
             {"annotations", json::array()}
         }})}
     });
-    for (const auto & tc : calls) {
-        items.push_back({
-            {"type", "function_call"}, {"id", tc.id},
-            {"status", "completed"}, {"call_id", tc.id},
-            {"name", tc.name}, {"arguments", tc.arguments}
-        });
-    }
+    for (const auto & tc : calls) items.push_back(responses_call_item(tc, "completed", namespaces));
     return items;
 }
 
@@ -210,6 +217,11 @@ SseEmitter::SseEmitter(ApiFormat format,
     // Compute stop holdback: max length of any stop sequence
     for (const auto & s : stop_sequences_) {
         if (s.size() > stop_holdback_) stop_holdback_ = s.size();
+    }
+    if (tools_.is_array()) {
+        for (const auto & tool : tools_) {
+            max_header_ = std::max(max_header_, tool_definition_name(tool).size() + 16);
+        }
     }
 }
 
@@ -353,7 +365,7 @@ int SseEmitter::consume_inkling_protocol_token(
         // and <|content_invoke_tool_json|>) so it never leaks into content.
         if (!(raw_token.size() >= 2 && raw_token[0] == '<' && raw_token[1] == '|')) {
             inkling_header_name_ += piece_text;
-            if (inkling_header_name_.size() > 128) {
+            if (inkling_header_name_.size() > max_header_) {
                 // Safety fallback if the model went off-format without a content marker.
                 out_text = std::move(inkling_header_name_);
                 inkling_header_name_.clear();
@@ -476,7 +488,7 @@ int SseEmitter::consume_muse_envelope_token(
             return 1;
         }
         if (!is_special) muse_envelope_header_ += piece;
-        if (muse_envelope_header_.size() > 128) {
+        if (muse_envelope_header_.size() > max_header_) {
             // Safety fallback if the model went off-format without a
             // message/close marker: flush the header as text instead of
             // swallowing everything that follows.
@@ -1461,14 +1473,7 @@ void SseEmitter::emit_tool_call_start(std::vector<std::string> & out,
         inc_.resp_output_index = resp_output_index_++;
         out.push_back(format_responses_event("response.output_item.added", {
             {"output_index", inc_.resp_output_index},
-            {"item", {
-                {"type", "function_call"},
-                {"id", call_id},
-                {"status", "in_progress"},
-                {"call_id", call_id},
-                {"name", name},
-                {"arguments", ""}
-            }}
+            {"item", responses_call_item({call_id, name, ""}, "in_progress", tool_namespaces_)}
         }));
         break;
     default:
@@ -1519,20 +1524,14 @@ void SseEmitter::emit_tool_call_finish_events(std::vector<std::string> & out,
             json({{"type", "content_block_stop"}, {"index", block_index_}}).dump()));
         break;
     case ApiFormat::RESPONSES: {
+        json item = responses_call_item({call_id, name, arguments},
+                                        completed ? "completed" : "incomplete", tool_namespaces_);
         out.push_back(format_responses_event("response.function_call_arguments.done", {
             {"item_id", call_id},
             {"output_index", output_index},
             {"arguments", arguments},
-            {"name", name}
+            {"name", item["name"]}
         }));
-        json item = {
-            {"type", "function_call"},
-            {"id", call_id},
-            {"status", completed ? "completed" : "incomplete"},
-            {"call_id", call_id},
-            {"name", name},
-            {"arguments", arguments}
-        };
         out.push_back(format_responses_event("response.output_item.done", {
             {"output_index", output_index},
             {"item", item}

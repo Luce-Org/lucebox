@@ -75,7 +75,8 @@ nlohmann::json responses_output_items(const std::string & message_id,
                                       const std::string & text,
                                       const std::vector<ToolCall> & calls,
                                       const std::string & reasoning = "",
-                                      const std::string & reasoning_id = "");
+                                      const std::string & reasoning_id = "",
+                                      const ToolNamespaces & namespaces = ToolNamespaces());
 
 // Sets a Responses API response object's terminal status. A turn that hit
 // the output-token cap is "incomplete" with incomplete_details.reason
@@ -111,6 +112,10 @@ public:
     // emitter). Enable for that model family only; otherwise a plain reply
     // equal to a tool name must remain text.
     void set_bare_tool_name_call(bool on) { bare_tool_name_call_ = on; }
+
+    // A Responses client gets a call back by the namespace and the name it
+    // declared the function with.
+    void set_tool_namespaces(ToolNamespaces namespaces) { tool_namespaces_ = std::move(namespaces); }
 
     // Emit the initial SSE events (role delta, message_start, etc.)
     // Returns the formatted SSE strings to send.
@@ -352,6 +357,7 @@ private:
     std::string  model_name_;
     int          prompt_tokens_;
     json         tools_;
+    ToolNamespaces tool_namespaces_;
     std::optional<bool> openai_include_usage_;
     // False under tool_choice "none": tool syntax is still detected and
     // parsed against tools_, and the calls are dropped at finish.
@@ -377,6 +383,7 @@ private:
     std::string  muse_envelope_recipient_;
     std::string  muse_envelope_header_;
     int          muse_envelope_stage_ = 0;
+    size_t       max_header_ = 128;  // of Inkling and Muse, which may name a tool
     std::string  window_;           // holdback buffer
     // Incomplete trailing UTF-8 bytes from the previous token piece.
     // BPE tokens can split a multi-byte codepoint (emoji arrive as two
