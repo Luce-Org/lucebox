@@ -54,14 +54,23 @@ int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx
     int64_t max_pad = max_ctx_pad > 0 ? (int64_t) max_ctx_pad
                                        : (int64_t) (((ctx + 255) / 256) * 256);
     if (max_pad <= 0) max_pad = 256;
-    int64_t kv_bound = (int64_t) pos0 + std::max(1, want);
-    if (kv_bound > max_pad) kv_bound = max_pad;
-    kv_bound = ((kv_bound + 255) / 256) * 256;
-    if (kv_bound < 256) kv_bound = 256;
-    const int64_t max_tokens =
-        (int64_t) (budget / (bytes_per_kv_token * (size_t) kv_bound));
-    if (max_tokens <= 0) return 1;
-    return (int) std::min<int64_t>((int64_t) want, max_tokens);
+    // Find the largest feasible n <= want satisfying bytes_per_kv_token * kv_bound(pos0 + n) * n <= budget.
+    // Computing kv_bound from pos0 + want pessimistically shrank larger wants (e.g. 4096 -> 1536 < 2048).
+    auto fits = [&](int64_t n) -> bool {
+        int64_t kv_bound = (int64_t) pos0 + n;
+        if (kv_bound > max_pad) kv_bound = max_pad;
+        kv_bound = ((kv_bound + 255) / 256) * 256;
+        if (kv_bound < 256) kv_bound = 256;
+        return (size_t) n <= budget / (bytes_per_kv_token * (size_t) kv_bound);
+    };
+    if (fits(want)) return want;
+    int64_t lo = 1, hi = want;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return (int) lo;
 }
 
 namespace {
@@ -897,6 +906,9 @@ struct Builder {
         } else {
             gdn = ggml_gated_delta_net_inplace(c, q4, k4, v4, g4, b4, state4);
             ggml_gated_delta_net_set_skip_intermediate(gdn, true);
+            if (v < d || r > 1) {
+                ggml_gated_delta_net_set_sparse_layout(gdn, (int) v, (int) r);
+            }
         }
 
         if (L.fused_gdn && wg_proj) {

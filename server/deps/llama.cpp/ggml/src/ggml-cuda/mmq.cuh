@@ -1844,6 +1844,33 @@ static __device__ __forceinline__ void vec_dot_q8_0_q8_1_dp4a(
     }
 }
 
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+// Skip trailing WMMA/MFMA column fragments wholly past j_valid. Each kept
+// column runs the exact same K-loop, MMA sequence, and scale accumulation
+// (100% bit-exact). j_valid is block-uniform so the branch never diverges
+// and compile-time unrolling avoids extra VGPR pressure.
+template <int mmq_x, typename Fn>
+static __device__ __forceinline__ void mmq_dispatch_active_cols(const int j_valid, Fn && fn) {
+    if constexpr (mmq_x == 48) {
+        if (j_valid <= 16) { fn(std::integral_constant<int, 16>{}); return; }
+        if (j_valid <= 32) { fn(std::integral_constant<int, 32>{}); return; }
+    } else if constexpr (mmq_x == 64) {
+        if (j_valid <= 16) { fn(std::integral_constant<int, 16>{}); return; }
+        if (j_valid <= 32) { fn(std::integral_constant<int, 32>{}); return; }
+        if (j_valid <= 48) { fn(std::integral_constant<int, 48>{}); return; }
+    } else if constexpr (mmq_x == 80 || mmq_x == 96 || mmq_x == 112) {
+        if (j_valid <= 32) { fn(std::integral_constant<int, 32>{}); return; }
+        if (j_valid <= 64) { fn(std::integral_constant<int, 64>{}); return; }
+        if (j_valid <= mmq_x - 16) { fn(std::integral_constant<int, mmq_x - 16>{}); return; }
+    } else if constexpr (mmq_x == 128) {
+        if (j_valid <= 32) { fn(std::integral_constant<int, 32>{}); return; }
+        if (j_valid <= 64) { fn(std::integral_constant<int, 64>{}); return; }
+        if (j_valid <= 96) { fn(std::integral_constant<int, 96>{}); return; }
+    }
+    fn(std::integral_constant<int, mmq_x>{});
+}
+#endif
+
 // The body for the first mmq_x_active columns of an mmq_x
 // tile (the AMD MMA branch); sum keeps the mmq_x tile's layout.
 template <int mmq_x, int mmq_y, mmq_q8_1_ds_layout ds_layout, int mmq_x_active>
@@ -1854,19 +1881,9 @@ template <int mmq_x, int mmq_y, mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, [[maybe_unused]] const int j_valid) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    // A 48-wide (or wider) tile whose last column tile lies
-    // wholly past the call's columns (a 32-column verify) runs the body for
-    // one tile fewer; those columns only fed discarded outputs. Each kept
-    // output is computed exactly as in the full body, which runs unchanged
-    // otherwise. The branch is uniform: one column count per call.
-    constexpr int j_step = 16;
-    if constexpr (mmq_x >= 48 && mmq_x < 128) {  // 16-column tiles below 128
-        if (j_valid <= mmq_x - j_step) {
-            vec_dot_q8_0_q8_1_mma_cols<mmq_x, mmq_y, ds_layout, mmq_x - j_step>(x, y, sum, k00);
-            return;
-        }
-    }
-    vec_dot_q8_0_q8_1_mma_cols<mmq_x, mmq_y, ds_layout, mmq_x>(x, y, sum, k00);
+    mmq_dispatch_active_cols<mmq_x>(j_valid, [&](auto active_tag) {
+        vec_dot_q8_0_q8_1_mma_cols<mmq_x, mmq_y, ds_layout, decltype(active_tag)::value>(x, y, sum, k00);
+    });
 #else
     vec_dot_q8_0_q8_1_mma_cols<mmq_x, mmq_y, ds_layout, mmq_x>(x, y, sum, k00);
 #endif
@@ -2114,9 +2131,25 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_dp4a(
     }
 }
 
+template <int mmq_x, int mmq_y, int mmq_x_active>
+static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma_cols(
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+
 template <int mmq_x, int mmq_y>
 static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, [[maybe_unused]] const int j_valid) {
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    mmq_dispatch_active_cols<mmq_x>(j_valid, [&](auto active_tag) {
+        vec_dot_q8_1_q8_1_mma_cols<mmq_x, mmq_y, decltype(active_tag)::value>(x, y, sum, k00);
+    });
+#else
+    vec_dot_q8_1_q8_1_mma_cols<mmq_x, mmq_y, mmq_x>(x, y, sum, k00);
+#endif
+}
+
+template <int mmq_x, int mmq_y, int mmq_x_active>
+static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma_cols(
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  8, int, input_layout>        tile_A;
@@ -2146,7 +2179,7 @@ static __device__ __forceinline__ void vec_dot_q8_1_q8_1_mma(
         }
 
 #pragma unroll
-        for (int j0 = 0; j0 < mmq_x; j0 += ntx*tile_C::J) {
+        for (int j0 = 0; j0 < mmq_x_active; j0 += ntx*tile_C::J) {
             tile_B B;
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
@@ -2351,36 +2384,39 @@ static __device__ __forceinline__ void vec_dot_q8_0_16_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
-        const int k0 = k00 + k01;
+    mmq_dispatch_active_cols<mmq_x>(j_valid, [&](auto active_tag) {
+        constexpr int mmq_x_active = decltype(active_tag)::value;
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+            const int k0 = k00 + k01;
 
-        tile_A A[ntx];
-#pragma unroll
-        for (int n = 0; n < ntx; ++n) {
-            load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q3_K + k0, MMQ_MMA_TILE_X_K_Q3_K);
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < mmq_x; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
-
-            const int j = j0 + tile_C::get_j(0);
-            const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
-
+            tile_A A[ntx];
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n], B);
+                load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q3_K + k0, MMQ_MMA_TILE_X_K_Q3_K);
+            }
 
 #pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * x_df[i*MMQ_MMA_TILE_X_K_Q3_K + k0/4] * dB;
+            for (int j0 = 0; j0 < mmq_x_active; j0 += ntx*tile_C::J) {
+                tile_B B;
+                load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+
+                const int j = j0 + tile_C::get_j(0);
+                const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    tile_C C;
+                    mma(C, A[n], B);
+
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * x_df[i*MMQ_MMA_TILE_X_K_Q3_K + k0/4] * dB;
+                    }
                 }
             }
         }
-    }
+    });
 #elif defined(TURING_MMA_AVAILABLE)
 
     typedef tile<16, 4, int> tile_A;
@@ -2675,55 +2711,58 @@ static __device__ __forceinline__ void vec_dot_q2_K_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
-        const int k0 = k00 + k01;
+    mmq_dispatch_active_cols<mmq_x>(j_valid, [&](auto active_tag) {
+        constexpr int mmq_x_active = decltype(active_tag)::value;
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+            const int k0 = k00 + k01;
 
-        tile_A A[ntx];
-#pragma unroll
-        for (int n = 0; n < ntx; ++n) {
-            load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q2_K + k0, MMQ_MMA_TILE_X_K_Q2_K);
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < mmq_x; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
-
-            const int j = j0 + tile_C::get_j(0);
-            const float dB = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
-            const float sB = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
-                                              : (((k01/4)%2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
-                                                             : __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
-
-            tile_C Cm;
-            if (k01 >= MMQ_TILE_NE_K * 3/4) {
-                tile_A A1;
-#pragma unroll
-                for (int l = 0; l < tile_A::ne; ++l) {
-                    A1.x[l] = 0x01010101;
-                }
-                mma(Cm, A1, B);
-            }
-
+            tile_A A[ntx];
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C Cd;
-                mma(Cd, A[n], B);
+                load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q2_K + k0, MMQ_MMA_TILE_X_K_Q2_K);
+            }
 
 #pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const float2 dm = __half22float2(x_dm[i*MMQ_MMA_TILE_X_K_Q2_K + k0/4]);
-                    float tmp = Cd.x[l]*dm.x;
-                    if (k01 >= MMQ_TILE_NE_K * 3/4) {
-                        tmp -= Cm.x[l]*dm.y;
+            for (int j0 = 0; j0 < mmq_x_active; j0 += ntx*tile_C::J) {
+                tile_B B;
+                load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+
+                const int j = j0 + tile_C::get_j(0);
+                const float dB = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
+                const float sB = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
+                                                  : (((k01/4)%2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
+                                                                 : __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
+
+                tile_C Cm;
+                if (k01 >= MMQ_TILE_NE_K * 3/4) {
+                    tile_A A1;
+#pragma unroll
+                    for (int l = 0; l < tile_A::ne; ++l) {
+                        A1.x[l] = 0x01010101;
                     }
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp*dB;
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] -= dm.y*sB;
+                    mma(Cm, A1, B);
+                }
+
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    tile_C Cd;
+                    mma(Cd, A[n], B);
+
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                        const float2 dm = __half22float2(x_dm[i*MMQ_MMA_TILE_X_K_Q2_K + k0/4]);
+                        float tmp = Cd.x[l]*dm.x;
+                        if (k01 >= MMQ_TILE_NE_K * 3/4) {
+                            tmp -= Cm.x[l]*dm.y;
+                        }
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp*dB;
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] -= dm.y*sB;
+                    }
                 }
             }
         }
-    }
+    });
 #elif defined(TURING_MMA_AVAILABLE)
 
     typedef tile<16, 4, int> tile_A;
@@ -3514,37 +3553,41 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
-        const int k0 = k00 + k01;
+    auto run_q6k_cols = [&](auto active_tag) {
+        constexpr int mmq_x_active = decltype(active_tag)::value;
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+            const int k0 = k00 + k01;
 
-        tile_A A[ntx];
-#pragma unroll
-        for (int n = 0; n < ntx; ++n) {
-            load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q6_K + k0, MMQ_MMA_TILE_X_K_Q6_K);
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < mmq_x; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
-
-            const int j = j0 + tile_C::get_j(0);
-            const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
-
+            tile_A A[ntx];
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n], B);
+                load_generic(A[n], x_qs + (i0 + n*tile_A::I)*MMQ_MMA_TILE_X_K_Q6_K + k0, MMQ_MMA_TILE_X_K_Q6_K);
+            }
 
 #pragma unroll
-                for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const int8_t * sc = (const int8_t *) (x_sc + i*MMQ_MMA_TILE_X_K_Q6_K + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*MMQ_MMA_TILE_X_K_Q6_K] * dB;
+            for (int j0 = 0; j0 < mmq_x_active; j0 += ntx*tile_C::J) {
+                tile_B B;
+                load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+
+                const int j = j0 + tile_C::get_j(0);
+                const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    tile_C C;
+                    mma(C, A[n], B);
+
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                        const int8_t * sc = (const int8_t *) (x_sc + i*MMQ_MMA_TILE_X_K_Q6_K + k00/16);
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*MMQ_MMA_TILE_X_K_Q6_K] * dB;
+                    }
                 }
             }
         }
-    }
+    };
+    mmq_dispatch_active_cols<mmq_x>(j_valid, run_q6k_cols);
 #elif defined(TURING_MMA_AVAILABLE)
 
     typedef tile<16, 4, int> tile_A;
@@ -4665,19 +4708,9 @@ static __global__ void mul_mat_q(
 
     // Initialize the ids for writing back data with just the index.
     // For regular matrix multiplications this is never changed.
-    // For MoE the correct indices are loaded from ids_dst.
+    // For MoE the correct indices are loaded from ids_dst (skipping identity
+    // init and barrier on empty routed tiles below!).
     extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
-#pragma unroll
-    for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
-        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
-
-        if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
-            break;
-        }
-
-        ids_dst_shared[j] = j;
-    }
-    __syncthreads();
 
     // On non-CDNA AMD or old CUDA the performance with stream-k was worse, use conventional tiling instead:
 #if (defined(GGML_USE_HIP) && !defined(CDNA)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
@@ -4707,7 +4740,6 @@ static __global__ void mul_mat_q(
                 return;
             }
 
-            // __syncthreads(); // There is no previous tile that could cause a race condition.
 #pragma unroll
             for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
                 const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -4717,6 +4749,18 @@ static __global__ void mul_mat_q(
                 }
 
                 ids_dst_shared[j] = ids_dst[col_low + jt*mmq_x + j];
+            }
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
+                const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+
+                if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+                    break;
+                }
+
+                ids_dst_shared[j] = j;
             }
             __syncthreads();
         }
@@ -4737,6 +4781,18 @@ static __global__ void mul_mat_q(
         return;
     }
 #endif // (defined(GGML_USE_HIP) && !defined(CDNA4) && !defined(CDNA3)) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
+        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+
+        if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+            break;
+        }
+
+        ids_dst_shared[j] = j;
+    }
+    __syncthreads();
 
     constexpr int ITER_K          = get_iter_k(type);
     constexpr int blocks_per_iter = ITER_K / qk;
@@ -4934,7 +4990,8 @@ static __global__ void mul_mat_q_moe_persistent(
         const int stride_col_dst,
         const uint3 channel_ratio,
         const int stride_channel_x) {
-    if (mmq_x > get_mmq_x_max_device() ||
+    if (GGML_CUDA_MMQ_TILE_TWIN_NO_DEVICE ||
+        mmq_x > get_mmq_x_max_device() ||
         mmq_x % mmq_get_granularity_device(mmq_x) != 0) {
         NO_DEVICE_CODE;
         return;
@@ -5227,30 +5284,42 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
-#if defined(GGML_USE_HIP)
-    if constexpr (type == GGML_TYPE_Q2_0_ROCMFP2 ||
-                  type == GGML_TYPE_Q3_0_ROCMFPX ||
-                  type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-        const char * persistent_env =
-            std::getenv("GGML_CUDA_MMQ_MOE_PERSISTENT");
-        const bool persistent_enabled = persistent_env && *persistent_env &&
-            !(persistent_env[0] == '0' && persistent_env[1] == '\0');
-        // The compact queue amortizes its builder and bounded-worker launch at
-        // prefill widths. Below 256 source columns the ordinary grouped grid is
-        // already efficient, and is marginally faster for some formats.
-        if (persistent_enabled && args.ncols_max >= 256 && !args.use_stream_k &&
+#if defined(GGML_USE_HIP) && !defined(GGML_CUDA_MMQ_TILE_TWIN)
+    // Universal compact GPU task queue for sparse routed MoE on RDNA3.5/RDNA4:
+    // switches automatically for any quant format when >75% of the rectangular
+    // grid would be empty workgroups (still honors GGML_CUDA_MMQ_MOE_PERSISTENT=0).
+    if constexpr (mmq_x >= 16 && mmq_x % 16 == 0) {
+        const int64_t max_useful_tasks = std::min<int64_t>(
+            args.ncols_y, (int64_t) args.nchannels_y + args.ncols_y / mmq_x);
+        const int64_t rect_tasks = (int64_t) ntx * args.nchannels_y;
+        static const int persistent_env_mode = []() {
+            const char * e = std::getenv("GGML_CUDA_MMQ_MOE_PERSISTENT");
+            if (!e || !*e) return -1;
+            return (e[0] == '0' && e[1] == '\0') ? 0 : 1;
+        }();
+        const bool use_compact_queue =
+            persistent_env_mode != 0 &&
+            !args.use_stream_k &&
             args.ids_dst != nullptr && args.expert_bounds != nullptr &&
-            args.nsamples_y == 1 &&
-            cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
-            int blocks_per_cu = 32;
-            if (const char * raw =
-                    std::getenv("GGML_CUDA_MMQ_MOE_PERSISTENT_BLOCKS_PER_CU")) {
-                const int parsed = std::atoi(raw);
-                if (parsed >= 1 && parsed <= 32) {
-                    blocks_per_cu = parsed;
+            args.nsamples_y == 1 && args.ncols_max >= 128 &&
+            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)) &&
+            ((max_useful_tasks > 0 && rect_tasks > 4 * max_useful_tasks) ||
+             (persistent_env_mode == 1 && args.ncols_max >= 256 &&
+              cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151));
+        if (use_compact_queue) {
+            static const int blocks_per_cu = []() {
+                int v = 32;
+                if (const char * raw =
+                        std::getenv("GGML_CUDA_MMQ_MOE_PERSISTENT_BLOCKS_PER_CU")) {
+                    const int parsed = std::atoi(raw);
+                    if (parsed >= 1 && parsed <= 32) {
+                        v = parsed;
+                    }
                 }
-            }
-            ggml_cuda_pool_alloc<int2> tasks(ctx.pool(), args.ncols_y);
+                return v;
+            }();
+            const int task_cap = std::max(1, (int) max_useful_tasks);
+            ggml_cuda_pool_alloc<int2> tasks(ctx.pool(), task_cap);
             ggml_cuda_pool_alloc<int> task_count(ctx.pool(), 1);
             CUDA_CHECK(cudaMemsetAsync(
                 task_count.get(), 0, sizeof(int), stream));
@@ -5264,7 +5333,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                     args.nchannels_y);
 
             const int workers = std::max(
-                1, std::min((int) args.ncols_y, nsm*blocks_per_cu));
+                1, std::min(task_cap, nsm*blocks_per_cu));
             const dim3 persistent_grid(nty, workers, 1);
             CUDA_SET_SHARED_MEMORY_LIMIT(
                 (mul_mat_q_moe_persistent<type, mmq_x, false>),
@@ -5272,24 +5341,29 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             CUDA_SET_SHARED_MEMORY_LIMIT(
                 (mul_mat_q_moe_persistent<type, mmq_x, true>),
                 nbytes_shared);
-            if (args.nrows_x % mmq_y == 0) {
-                mul_mat_q_moe_persistent<type, mmq_x, false>
-                    <<<persistent_grid, block_dims, nbytes_shared, stream>>>(
-                        args.x, args.y, args.ids_dst, args.expert_bounds,
-                        args.mix_codebooks, args.mix_modes, args.dst,
-                        tasks.get(), task_count.get(),
-                        blocks_per_ne00_fd, args.nrows_x, args.stride_row_x,
-                        args.ncols_y, args.nrows_dst, channel_ratio_fd,
-                        args.stride_channel_x);
-            } else {
-                mul_mat_q_moe_persistent<type, mmq_x, true>
-                    <<<persistent_grid, block_dims, nbytes_shared, stream>>>(
-                        args.x, args.y, args.ids_dst, args.expert_bounds,
-                        args.mix_codebooks, args.mix_modes, args.dst,
-                        tasks.get(), task_count.get(),
-                        blocks_per_ne00_fd, args.nrows_x, args.stride_row_x,
-                        args.ncols_y, args.nrows_dst, channel_ratio_fd,
-                        args.stride_channel_x);
+            {
+                // Hold MIX registry lock strictly after pool allocs and release
+                // before pool destructors to preserve lock ordering.
+                mmq_mix_launch_guard<type> mix_guard(args.x);
+                if (args.nrows_x % mmq_y == 0) {
+                    mul_mat_q_moe_persistent<type, mmq_x, false>
+                        <<<persistent_grid, block_dims, nbytes_shared, stream>>>(
+                            args.x, args.y, args.ids_dst, args.expert_bounds,
+                            mix_guard.codebooks, mix_guard.modes, args.dst,
+                            tasks.get(), task_count.get(),
+                            blocks_per_ne00_fd, args.nrows_x, args.stride_row_x,
+                            args.ncols_y, args.nrows_dst, channel_ratio_fd,
+                            args.stride_channel_x);
+                } else {
+                    mul_mat_q_moe_persistent<type, mmq_x, true>
+                        <<<persistent_grid, block_dims, nbytes_shared, stream>>>(
+                            args.x, args.y, args.ids_dst, args.expert_bounds,
+                            mix_guard.codebooks, mix_guard.modes, args.dst,
+                            tasks.get(), task_count.get(),
+                            blocks_per_ne00_fd, args.nrows_x, args.stride_row_x,
+                            args.ncols_y, args.nrows_dst, channel_ratio_fd,
+                            args.stride_channel_x);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
             return;
@@ -5425,58 +5499,35 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         return (raw[0] == '0' && raw[1] == '\0') ? 0 : 1;
     }();
     int requested_mmq_x = 0;  // 0: automatic selection
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
-        if (GGML_CUDA_CC_IS_RDNA4(cc) && args.expert_bounds != nullptr &&
-            args.nchannels_x > 0 && args.ncols_max >= 64) {
-            const int64_t routes_per_expert =
-                (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
-            requested_mmq_x = (routes_per_expert <= 48) ? 48 : 64;
-        }
-    }
-    if (requested_mmq_x == 0 && adaptive_moe_x_mode != 0 &&
+    int64_t select_ncols = args.ncols_max;
+    bool routed_density_tile = false;
+    int64_t routes_per_expert = 0;
+    if (adaptive_moe_x_mode != 0 &&
         args.expert_bounds != nullptr && args.nchannels_x > 0) {
-        // Grouped MoE routes are sparse across experts. Sizing the X tile from
-        // the full token width makes almost every workgroup carry padding. Use
-        // the mean live-route density as a model-neutral trigger, then select
-        // the measured tile for each unpack format. The grid still spans
-        // ncols_max, so skewed experts remain fully covered.
-        const int64_t routes_per_expert =
+        routes_per_expert =
             (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
+        // Preserve qualified sparse decode/verify overrides on gfx1151/gfx1201.
         if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && routes_per_expert <= 16) {
             switch (type) {
                 case GGML_TYPE_Q2_0_ROCMFP2:      if (adaptive_moe_x_mode == 1) requested_mmq_x = 32; break;
                 case GGML_TYPE_Q3_0_ROCMFPX:      if (adaptive_moe_x_mode == 1) requested_mmq_x = 48; break;
                 case GGML_TYPE_Q4_0_ROCMFP4_FAST: if (adaptive_moe_x_mode == 1) requested_mmq_x = 16; break;
-                // Shipped MIX experts, on by default: 32 measured best on gfx1151
-                // for 50-140 token DS4 prefills (-10% at 53 and 121 tokens; 48/64
-                // pad, 16/24 slower), outputs identical; denser routes unchanged.
                 case GGML_TYPE_Q2_1_ROCMFP2_MIX:  requested_mmq_x = 32; break;
                 case GGML_TYPE_Q3_1_ROCMFP3_MIX:  requested_mmq_x = 32; break;
-                // Sparse IQ4_NL MoE (e.g. 128-expert Top-8 2DSD batches of 20..64 rows,
-                // ~1-4 routes/expert): mmq_x=32 doubles WMMA work and spills VGPRs under
-                // RDNA3 __launch_bounds__(256, 2) (+167 us/layer cliff on gfx1151).
-                // Keeping mmq_x=16 is bit-exact and eliminates the >16 row cliff.
                 case GGML_TYPE_IQ4_NL:            if (routes_per_expert <= 8) requested_mmq_x = 16; break;
                 default: break;
             }
         }
-        // On RDNA4 (gfx1201), sparse IQ4_NL MoE (<=8 routes/expert) also hits the slow
-        // mmq_x=32 tile of the q8_0 MMA path at row_b=20..32; mmq_x=16 is bit-exact and
-        // measured -9.6% to -10.0% faster on 12-layer Core at row_b=20..24.
         if (requested_mmq_x == 0 && type == GGML_TYPE_IQ4_NL &&
             GGML_CUDA_CC_IS_RDNA4(cc) && routes_per_expert <= 8) {
             requested_mmq_x = 16;
         }
-    }
-    if (requested_mmq_x == 0 &&
-        type == GGML_TYPE_IQ4_NL &&
-        GGML_CUDA_CC_IS_RDNA4(cc) &&
-        args.ids_dst != nullptr && args.expert_bounds != nullptr &&
-        args.nchannels_x > 0) {
-        const int64_t routes_per_expert =
-            (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
-        if (args.ncols_max > 64 && routes_per_expert <= 96) {
-            requested_mmq_x = 64;
+        // Unified geometry rule across all MMQ quant formats on RDNA3.5/RDNA4:
+        // size the tile from mean per-expert route density rather than full batch width.
+        if (requested_mmq_x == 0 && args.ids_dst != nullptr && args.ncols_max >= 64 &&
+            (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) {
+            select_ncols = std::max<int64_t>(1, routes_per_expert);
+            routed_density_tile = true;
         }
     }
     const auto supported_tile = [&](int mmq_x) {
@@ -5486,6 +5537,13 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
                 mmq_x, mmq_y, cc, warp_size, nwarps) <= smpbo;
     };
     const auto skip_automatic_tile = [&](int mmq_x) {
+        // Avoid pathological mmq_x==32 on RDNA routed prefill, and avoid mmq_x==16
+        // once mean routes > 8 (skewed experts reload weights twice; j_valid skips
+        // unused 16-col fragments inside wider tiles for free).
+        if (routed_density_tile &&
+            (mmq_x == 32 || (mmq_x == 16 && routes_per_expert > 8))) {
+            return true;
+        }
 #if defined(GGML_CUDA_MMQ_SMALL_TILE)
         // The 64-row/4-warp tile is pathological at mmq_x == 32 on gfx1201
         // (17408x5120 IQ4_XS: N=16 443 GB/s, N=24..32 180 GB/s, N=48 315 GB/s
@@ -5498,7 +5556,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         return false;
     };
     const int mmq_x_best = ggml_cuda_mmq_select_x(
-        args.ncols_max, mmq_x_max, requested_mmq_x,
+        select_ncols, mmq_x_max, requested_mmq_x,
         supported_tile, skip_automatic_tile);
 
     switch (mmq_x_best) {
@@ -5966,8 +6024,34 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 
 // -------------------------------------------------------------------------------------------------------------------------
 
+enum mmq_q8_1_act_op {
+    MMQ_Q8_1_ACT_NONE        = 0,
+    MMQ_Q8_1_ACT_RELU_SQR    = 1,
+    MMQ_Q8_1_ACT_SWIGLU      = 2,
+    MMQ_Q8_1_ACT_SWIGLU_DS4  = 3,
+    MMQ_Q8_1_ACT_GEGLU       = 4,
+    MMQ_Q8_1_ACT_GEGLU_ERF   = 5,
+    MMQ_Q8_1_ACT_GEGLU_QUICK = 6,
+    MMQ_Q8_1_ACT_REGLU       = 7,
+    MMQ_Q8_1_ACT_SITU        = 8,
+};
+
+struct mmq_q8_1_act_args {
+    mmq_q8_1_act_op op     = MMQ_Q8_1_ACT_NONE;
+    const float *   x_gate = nullptr; // optional override (e.g. swapped packed GLU)
+    const float *   x_up   = nullptr; // second operand (split or packed +K offset)
+    float           p0     = 0.0f;    // clamp (RELU_SQR/SWIGLU_DS4) or beta (SITU)
+    float           p1     = 0.0f;    // inv_beta (SITU)
+    float           p2     = 0.0f;    // lb (SITU)
+    float           p3     = 0.0f;    // inv_lb (SITU)
+};
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+
+void ggml_cuda_mul_mat_q_act(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const mmq_q8_1_act_args & act);
 
 // Execute two same-shape MUL_MAT operations with one activation quantization.
 // When ids is non-null, also share the MUL_MAT_ID sort. The two MMQ launches

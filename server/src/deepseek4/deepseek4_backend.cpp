@@ -378,7 +378,7 @@ static bool is_gfx_device(int gpu, const char * arch) {
 #endif
 }
 
-static bool configure_dspark_mmvq_defaults(int gpu, bool spec) {
+static bool configure_dspark_mmvq_defaults(int gpu, bool spec, bool paged) {
     if (env_flag_enabled("LUCE_DS4_Q6_VERIFY")) {
         std::fprintf(stderr,
                      "[deepseek4] q=6 verification is unsupported; use q=5\n");
@@ -398,7 +398,7 @@ static bool configure_dspark_mmvq_defaults(int gpu, bool spec) {
     // The grouped ROCmFP4 kernel preserves every dot/reduction order while
     // reusing those expert rows. Scope the default type mask to ROCmFP4-fast;
     // explicit process settings always win.
-    if (qualified_wave32) {
+    if (qualified_wave32 && !paged) {
         if (std::getenv("LUCE_MMID_GROUPED") == nullptr &&
             set_environment_variable("LUCE_MMID_GROUPED", "1", false) != 0) {
             std::fprintf(stderr,
@@ -1767,6 +1767,8 @@ void DeepSeek4Backend::release_staged_prefill_scratch(DeepSeek4Cache & staging) 
 
 void DeepSeek4Backend::release_paged_decode_graphs() {
     deepseek4_release_paged_gathered_graphs(paged_cache_);
+    reset_deepseek4_dspark_runtime_cache();
+    dspark_release_batched_head_cache();
     ds4_trim_device_pools(backend_, moe_hybrid_.get());
 }
 
@@ -1798,6 +1800,14 @@ bool DeepSeek4Backend::begin_staged_prefill(StagedPrefill & item, const DeepSeek
 
 void DeepSeek4Backend::prepare_staged_prefill(DeepSeek4Cache & staging) {
     deepseek4_release_retry_scratch(staging, moe_hybrid_.get());
+    if (&cache_ != &staging) {
+        deepseek4_release_image_scratch(cache_, moe_hybrid_.get());
+    }
+    for (auto & other : image_staging_caches_) {
+        if (other && other.get() != &staging) {
+            deepseek4_release_image_scratch(*other, moe_hybrid_.get());
+        }
+    }
     ds4_trim_device_pools(backend_, moe_hybrid_.get());
 }
 
@@ -2010,13 +2020,23 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
                 tail_band.selection_first = replay_tail.selection_first;
                 tail_band.selection_columns = replay_tail.selection_columns;
                 item.staging->layer_major_band = &tail_band;
+                Ds4VerifyHooks tail_hooks;
+                std::vector<float> tail_cap;
+                const bool want_tail_cap = spec_enabled_ && spec_drafter_;
+                if (want_tail_cap) {
+                    tail_hooks.capture_layer_ids = &spec_drafter_->capture_layer_ids;
+                    tail_hooks.capture_out = &tail_cap;
+                    tail_hooks.capture_token_begin = std::max(0, tail_rows - w_.n_swa);
+                    tail_hooks.capture_token_end = tail_rows;
+                }
                 std::vector<float> hc_state;
                 const bool tail_ok = deepseek4_step_layer_range(
                     backend_, cfg_.device.gpu, w_, *item.staging, hc_state,
                     replay_tail.residual.data(), tail_rows, replay_from,
                     cut + 1, w_.n_layer, nullptr,
                     item.prompt.data() + replay_from, nullptr,
-                    /*allow_decode_graph_reuse=*/false, nullptr,
+                    /*allow_decode_graph_reuse=*/false,
+                    want_tail_cap ? &tail_hooks : nullptr,
                     moe_hybrid_.get(),
                     expert_runtime_.compute ? &expert_runtime_ : nullptr,
                     routing_stats_.get(), vision::ImageSpanView{});
@@ -2027,6 +2047,9 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
                 if (!tail_ok) {
                     error = "staged text bounded replay tail failed";
                     return false;
+                }
+                if (want_tail_cap && !tail_cap.empty()) {
+                    item.captured_features = std::move(tail_cap);
                 }
                 std::fprintf(stderr,
                              "[deepseek4] staged layer-major replay: %d+%d tokens (cut=%d) in %zu bands at pos=%d\n",
@@ -2054,16 +2077,39 @@ bool DeepSeek4Backend::run_staged_chunk(StagedPrefill & item, int max_rows,
         error = "staged prefill embedding failed";
         return false;
     }
+    Ds4VerifyHooks chunk_hooks;
+    std::vector<float> chunk_cap;
+    const int tail_start = std::max(0, item.prefix - w_.n_swa);
+    const int cap_begin = std::max(0, tail_start - item.done);
+    const bool want_chunk_cap = spec_enabled_ && spec_drafter_ && cap_begin < n;
+    if (want_chunk_cap) {
+        chunk_hooks.capture_layer_ids = &spec_drafter_->capture_layer_ids;
+        chunk_hooks.capture_out = &chunk_cap;
+        chunk_hooks.capture_token_begin = cap_begin;
+        chunk_hooks.capture_token_end = n;
+    }
     std::vector<float> hc_state;
     if (!deepseek4_step_layer_range(
             backend_, cfg_.device.gpu, w_, *item.staging, hc_state,
             embed.data(), n, item.done, 0, w_.n_layer, nullptr,
             item.prompt.data() + item.done, nullptr,
-            /*allow_decode_graph_reuse=*/true, nullptr, moe_hybrid_.get(),
+            /*allow_decode_graph_reuse=*/true,
+            want_chunk_cap ? &chunk_hooks : nullptr, moe_hybrid_.get(),
             expert_runtime_.compute ? &expert_runtime_ : nullptr,
             routing_stats_.get(), images ? images->spans() : vision::ImageSpanView{})) {
         error = images ? "staged image prefill failed" : "staged text prefill failed";
         return false;
+    }
+    if (want_chunk_cap && !chunk_cap.empty()) {
+        item.captured_features.insert(item.captured_features.end(),
+                                      chunk_cap.begin(), chunk_cap.end());
+        const size_t max_floats = (size_t) w_.n_swa *
+                                  (size_t) spec_drafter_->n_target_layers * (size_t) w_.n_embd;
+        if (max_floats > 0 && item.captured_features.size() > max_floats) {
+            item.captured_features.erase(
+                item.captured_features.begin(),
+                item.captured_features.end() - (ptrdiff_t) max_floats);
+        }
     }
     item.done += n;
     return true;
@@ -3700,7 +3746,7 @@ bool DeepSeek4Backend::init() {
     // The shared MMVQ/MMQ crossover defaults to q=3 for NVIDIA. On gfx1151,
     // DSpark q=4 is faster through MMVQ. Keep AR and other devices unchanged,
     // and preserve LUCE_MMVQ_MAX_NCOLS as an explicit override.
-    if (!configure_dspark_mmvq_defaults(cfg_.device.gpu, spec_requested_)) {
+    if (!configure_dspark_mmvq_defaults(cfg_.device.gpu, spec_requested_, cfg_.paged_attention)) {
         return false;
     }
     configure_gfx1151_paged_mmvq_default(cfg_.device.gpu, cfg_.paged_attention,
@@ -3718,11 +3764,10 @@ bool DeepSeek4Backend::init() {
          (cfg_.prefill_mode != PrefillAttentionMode::Exact &&
           cfg_.prefill_mode != PrefillAttentionMode::Sparse) ||
          cfg_.fused_decode || cfg_.fused_verify_f16_kv ||
-         env_flag_enabled("LUCE_DS4_FUSED_DECODE") ||
-         spec_requested_)) {
+         env_flag_enabled("LUCE_DS4_FUSED_DECODE"))) {
         std::fprintf(stderr,
             "[deepseek4] paged serving requires 1..%d local slots, exact "
-            "or sparse prefill, and autoregressive non-fused decode\n",
+            "or sparse prefill, and non-fused decode\n",
             DEEPSEEK4_MAX_PAGED_SEQUENCES);
         return false;
     }
@@ -3770,16 +3815,21 @@ bool DeepSeek4Backend::init() {
             return false;
         }
         const bool stage_text = cfg_.prefill_mode == PrefillAttentionMode::Sparse;
+        const bool shared_staging =
+            deepseek4_shared_text_staging(w_, vision_ != nullptr, cfg_.prefill_mode);
         if (vision_ || stage_text) {
             // Image admissions, and text prompts under --ds4-prefill sparse,
-            // prefill on the single-request sparse path into their slot's
-            // staging cache (slot 0 uses cache_), then copy it into the paged
-            // slot. All of them are allocated now, so memory is committed at
-            // startup rather than in the middle of a request.
+            // prefill on the single-request sparse path into a staging cache
+            // (slot 0 uses cache_), then copy it into the paged slot. When
+            // text staging runs sequentially one chunk at a time
+            // (!staged_pass_supported() and no vision), one shared staging
+            // cache serves all slots and saves (max_concurrency - 1) full
+            // caches of primary VRAM.
+            const int n_staging = shared_staging ? 1 : cfg_.max_concurrency;
             bool staged = create_deepseek4_cache(backend_, w_, max_ctx, cache_);
             cache_.max_request_images = cfg_.max_request_images;
             image_staging_caches_.clear();
-            for (int slot = 1; staged && slot < cfg_.max_concurrency; ++slot) {
+            for (int slot = 1; staged && slot < n_staging; ++slot) {
                 auto cache = std::make_unique<DeepSeek4Cache>();
                 staged = create_deepseek4_cache(backend_, w_, max_ctx, *cache);
                 cache->max_request_images = cfg_.max_request_images;
@@ -3787,7 +3837,7 @@ bool DeepSeek4Backend::init() {
             }
             if (!staged && vision_) {
                 std::fprintf(stderr, "[deepseek4] image staging caches do not fit (%d x ctx=%d); "
-                                     "reduce --max-ctx or --max-concurrency\n", cfg_.max_concurrency, max_ctx);
+                                     "reduce --max-ctx or --max-concurrency\n", n_staging, max_ctx);
                 return false;
             }
             if (!staged) {
@@ -3796,16 +3846,16 @@ bool DeepSeek4Backend::init() {
                 image_staging_caches_.clear();
                 free_deepseek4_cache(cache_); live_tokens_.clear(); live_tokens_valid_ = false; live_source_gen_ = 0; live_source_pos_ = 0;  // paged text serving does not use it
                 std::fprintf(stderr, "[deepseek4] staging caches do not fit (%d x ctx=%d): text prompts "
-                                     "prefill in the batch\n", cfg_.max_concurrency, max_ctx);
+                                     "prefill in the batch\n", n_staging, max_ctx);
             }
             text_staging_ = stage_text && staged;
             cache_.prefill_mode = PrefillAttentionMode::Sparse;
             if (staged) {
-                std::fprintf(stderr, "[deepseek4] staged prefill (%s%s): %d slots, staging caches %.0f MB "
+                std::fprintf(stderr, "[deepseek4] staged prefill (%s%s): %d slots, %d staging cache%s %.0f MB "
                                      "(ctx=%d each)\n", vision_ ? "images" : "",
                              text_staging_ ? (vision_ ? ", sparse text" : "sparse text") : "",
-                             cfg_.max_concurrency,
-                             double(estimate_ds4_cache_bytes(w_, max_ctx)) * cfg_.max_concurrency / (1024.0 * 1024.0),
+                             cfg_.max_concurrency, n_staging, n_staging == 1 ? "" : "s",
+                             double(estimate_ds4_cache_bytes(w_, max_ctx)) * n_staging / (1024.0 * 1024.0),
                              max_ctx);
             }
         }
@@ -3892,7 +3942,14 @@ bool DeepSeek4Backend::init() {
                  prefill_attention_mode_name(cfg_.prefill_mode),
                  moe_hybrid_ ? " [hybrid]" : "");
 
-    if (!cfg_.paged_attention && !cfg_.draft_path.empty()) {
+    const bool paged_dspark_allowed =
+        !cfg_.paged_attention ||
+        (w_.hc_staggered_pre && (!moe_hybrid_ || !moe_hybrid_->streams_cold_experts()));
+    if (!cfg_.draft_path.empty()) {
+        if (!paged_dspark_allowed) {
+            std::fprintf(stderr, "[deepseek4] paged --draft requires resident DeepSeek V4.1\n");
+            return false;
+        }
         // An explicit --draft is part of the launch contract: fail rather
         // than silently serving without the requested drafter.
         spec_draft_path_ = cfg_.draft_path;
@@ -3901,7 +3958,11 @@ bool DeepSeek4Backend::init() {
                                  "DSpark drafter\n", cfg_.draft_path.c_str());
             return false;
         }
-    } else if (!cfg_.paged_attention && spec_requested_) {
+    } else if (spec_requested_) {
+        if (!paged_dspark_allowed) {
+            std::fprintf(stderr, "[deepseek4] paged LUCE_DS4_SPEC requires resident DeepSeek V4.1\n");
+            return false;
+        }
         const char * dp = std::getenv("LUCE_DS4_DRAFT");
         if (dp && *dp) {
             spec_draft_path_ = dp;
@@ -4466,7 +4527,8 @@ bool DeepSeek4Backend::compute_uniform_hybrid_placement(const DeepSeek4Weights &
     if (!deepseek4_plan_primary_kv_bytes(
             w, max_ctx, cfg_.paged_attention, cfg_.max_concurrency,
             cfg_.kv_pool_tokens > 0 ? (uint64_t) cfg_.kv_pool_tokens : 0,
-            vision_ != nullptr, cfg_.prefill_mode, kv_plan)) {
+            vision_ != nullptr, cfg_.prefill_mode, kv_plan,
+            /*assume_moe_hybrid=*/true)) {
         if (err) *err = "failed to plan KV memory for hybrid placement";
         return false;
     }

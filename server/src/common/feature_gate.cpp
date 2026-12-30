@@ -289,6 +289,18 @@ std::string check_feature_compatibility(
         args.device.gpu == args.draft_device.gpu &&
         args.fa_window == 0;
 
+    const bool concurrent_deepseek41_dspark =
+        arch == "deepseek41" &&
+        args.paged_attention &&
+        args.draft_path.has_value() &&
+        !args.ddtree_mode && !args.remote_draft.enabled() &&
+        !args.device.is_layer_split() &&
+        !args.device.is_tensor_parallel() &&
+        !args.remote_target_shard.enabled() &&
+        target_backend == PlacementBackend::Hip &&
+        draft_backend == PlacementBackend::Hip &&
+        args.fa_window == 0;
+
     if (concurrent_local_chain &&
         admission.draft_residency == DraftResidencyPolicy::RequestScoped) {
         return "concurrent DFlash2 does not support "
@@ -314,9 +326,10 @@ std::string check_feature_compatibility(
             return "--paged-attention requires one local target device";
         }
         if ((args.draft_path.has_value() || args.remote_draft.enabled()) &&
-            !concurrent_local_chain) {
+            !concurrent_local_chain && !concurrent_deepseek41_dspark) {
             return "--paged-attention requires autoregressive decode without a "
-                   "draft, or concurrent local same-device DFlash2 chains";
+                   "draft, concurrent local same-device DFlash2 chains, or "
+                   "local DeepSeek V4.1 DSpark";
         }
         if (args.ddtree_mode) {
             return "--paged-attention does not support DDTree";

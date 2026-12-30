@@ -86,7 +86,10 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
         } else if (m.tool_calls_replayed) {
             // Open-think raw replay: generation started inside <think>, so the
             // closing tag must appear before any serialized tool call markup.
-            const size_t close = m.content.find("</think>");
+            // A Gemma 4 turn starts with the channel it thinks in.
+            const bool channel = m.content.compare(lead, 10, "<|channel>") == 0;
+            const std::string tag = channel ? "<channel|>" : "</think>";
+            const size_t close = m.content.find(tag);
             if (close != std::string::npos) {
                 const size_t call = std::min({
                     m.content.find("<tool_call>"),
@@ -94,7 +97,7 @@ inline bool strip_assistant_thinking(ChatMessage & m) {
                     m.content.find("<|call:")
                 });
                 if (call == std::string::npos || close < call) {
-                    strip_after = close + 8;
+                    strip_after = close + tag.size();
                 }
             }
         }

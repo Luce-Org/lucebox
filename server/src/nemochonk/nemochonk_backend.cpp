@@ -163,7 +163,10 @@ bool NemochonkBackend::init() {
     max_ctx_ = cache_.max_ctx;
     snapshot_bytes_ = nemochonk_snapshot_bytes_estimate(cache_, 1);
     has_expert_tier_ = (expert_backend_ != nullptr && w_.expert_buf != nullptr && w_.kept_target_plan.valid);
-    chunk_ = cfg_.chunk > 0 ? cfg_.chunk : 1024;
+    chunk_ = cfg_.chunk > 0
+        ? cfg_.chunk
+        : nemochonk_prefill_chunk_for_pos(
+              0, std::min(cache_.max_ctx, 4096), cache_.max_ctx, cache_.max_ctx_pad);
     if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {
         if (v[0]) {
             const int ov = std::atoi(v);

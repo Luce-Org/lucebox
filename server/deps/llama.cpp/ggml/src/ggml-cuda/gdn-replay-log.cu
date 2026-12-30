@@ -1,8 +1,10 @@
 #include "common.cuh"
 #include "ggml-cuda.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <mutex>
 #include <vector>
 
 #if defined(GGML_USE_HIP)
@@ -20,12 +22,39 @@ namespace {
 // default stream, synchronous cudaMemcpy and cudaDeviceSynchronize() fail on
 // HIP while another thread captures a graph (several models served by one
 // process), and the failure also invalidates that capture.
+struct CommitStreams;
+
+struct CommitStreamRegistry {
+    std::mutex mu;
+    std::vector<CommitStreams *> items;
+};
+
+CommitStreamRegistry & commit_stream_registry() {
+    static CommitStreamRegistry * reg = new CommitStreamRegistry();
+    return *reg;
+}
+
 struct CommitStreams {
+    std::mutex mu;
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+    CommitStreams() {
+        auto & reg = commit_stream_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.items.push_back(this);
+    }
+    CommitStreams(const CommitStreams &) = delete;
+    CommitStreams & operator=(const CommitStreams &) = delete;
     ~CommitStreams() {
+        {
+            auto & reg = commit_stream_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.items.erase(std::remove(reg.items.begin(), reg.items.end(), this), reg.items.end());
+        }
+        std::lock_guard<std::mutex> lk(mu);
         for (int device = 0; device < GGML_CUDA_MAX_DEVICES; ++device) {
             if (streams[device] && cudaSetDevice(device) == cudaSuccess) {
                 (void) cudaStreamDestroy(streams[device]);
+                streams[device] = nullptr;
             }
         }
     }
@@ -41,6 +70,7 @@ CommitStreams & thread_commit_streams() {
 // still copies and launches on the right one.
 cudaStream_t commit_stream(int device) {
     CommitStreams & local = thread_commit_streams();
+    std::lock_guard<std::mutex> lk(local.mu);
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
         cudaSetDevice(device) != cudaSuccess) {
         return nullptr;
@@ -63,16 +93,25 @@ void ggml_cuda_gdn_replay_log_release_device(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return;
     }
-    CommitStreams & local = thread_commit_streams();
-    cudaStream_t & stream = local.streams[device];
-    if (stream == nullptr) {
-        return;
-    }
-    if (cudaSetDevice(device) == cudaSuccess) {
-        (void) cudaStreamSynchronize(stream);
-        if (cudaStreamDestroy(stream) == cudaSuccess) {
-            stream = nullptr;
+    int previous = -1;
+    (void) cudaGetDevice(&previous);
+    auto & reg = commit_stream_registry();
+    std::lock_guard<std::mutex> reg_lk(reg.mu);
+    for (CommitStreams * cs : reg.items) {
+        std::lock_guard<std::mutex> lk(cs->mu);
+        cudaStream_t & stream = cs->streams[device];
+        if (stream == nullptr) {
+            continue;
         }
+        if (cudaSetDevice(device) == cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            if (cudaStreamDestroy(stream) == cudaSuccess) {
+                stream = nullptr;
+            }
+        }
+    }
+    if (previous >= 0 && previous != device) {
+        (void) cudaSetDevice(previous);
     }
 }
 

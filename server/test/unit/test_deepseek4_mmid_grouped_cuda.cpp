@@ -581,18 +581,20 @@ static bool grouped_supported_device() {
 }
 
 static size_t expected_grouped_launches() {
+    // MMVQ_MAX_MOE_BATCH_SIZE=32 admits width=32 (pairs=256) for Q2_0_ROCMFP2
+    // and Q3_0_ROCMFPX (+2 launches over the width<=16 matrix).
 #if defined(__HIP_PLATFORM_AMD__)
     // On HIP, Q4_K fuses fused_ds4 gate+up+GLU into one grouped launch instead
-    // of two (1 type x 5 widths = 5 fewer launches -> 130). On RDNA4 (gfx12),
-    // Q5_K and Q6_K also fuse (3 types x 5 widths = 15 fewer launches -> 120).
+    // of two (1 type x 5 widths = 5 fewer launches -> 132). On RDNA4 (gfx12),
+    // Q5_K and Q6_K also fuse (3 types x 5 widths = 15 fewer launches -> 122).
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess &&
         std::string(prop.gcnArchName).rfind("gfx12", 0) == 0) {
-        return 120;
+        return 122;
     }
-    return 130;
+    return 132;
 #else
-    return 135;
+    return 137;
 #endif
 }
 
@@ -967,7 +969,7 @@ int main(int argc, char ** argv) {
                     // its numerical fallback without widening kernel policy.
                     grouped_dispatch = !has_mmvq_record(
                         grouped_log, type, width, "grouped") && grouped_dispatch;
-                } else if (width <= 16) {
+                } else if (width <= 32) {
                     grouped_dispatch =
                         has_mmvq_record(grouped_log, type, width, "grouped") &&
                         grouped_dispatch;
