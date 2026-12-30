@@ -1458,12 +1458,6 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
     const auto & newest_ids = entries_[(size_t)newest].ids;
     const size_t newest_len = newest_ids.size();
     auto superseded = superseded_entries(newest_ids.data(), newest_len);
-    superseded.erase(
-        std::remove_if(superseded.begin(), superseded.end(), [&](int i) {
-            const int s = entries_[(size_t)i].slot;
-            return slot_reserved(s) || slot_held_live(s);
-        }),
-        superseded.end());
     if (keep_state && state_backup_bytes_ > 0 && entries_[(size_t)newest].dense_kv) {
         // Deepest first: the previous turn, then each one at least twice as
         // far behind the newest snapshot as the last one kept.
@@ -1476,12 +1470,17 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
             auto & entry = entries_[(size_t)i];
             const size_t distance = newest_len - entry.ids.size();
             if (last_distance != 0 && distance < 2 * last_distance) {
-                dropped.push_back(i);
+                if (!slot_reserved(entry.slot) && !slot_held_live(entry.slot)) {
+                    dropped.push_back(i);
+                }
                 continue;
             }
             last_distance = distance;
             entry.edit_backup = true;
-            if (!entry.state_only) keep_state->push_back(entry.slot);
+            if (!entry.state_only &&
+                !slot_reserved(entry.slot) && !slot_held_live(entry.slot)) {
+                keep_state->push_back(entry.slot);
+            }
         }
         // Erase from the back so earlier indices stay valid.
         std::sort(dropped.begin(), dropped.end());
@@ -1510,9 +1509,17 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
             entries_[(size_t)i].ids.size() > entries_[(size_t)previous].ids.size()) {
             previous = i;
         }
-        others += entries_[(size_t)i].resident_bytes;
+        const int s = entries_[(size_t)i].slot;
+        if (!slot_reserved(s) && !slot_held_live(s)) {
+            others += entries_[(size_t)i].resident_bytes;
+        }
     }
-    if (previous >= 0) others -= entries_[(size_t)previous].resident_bytes;
+    if (previous >= 0) {
+        const int ps = entries_[(size_t)previous].slot;
+        if (!slot_reserved(ps) && !slot_held_live(ps)) {
+            others -= entries_[(size_t)previous].resident_bytes;
+        }
+    }
     if (previous >= 0 &&
         (!resident_budget_bounded_ || resident_bytes_ - others <= max_resident_bytes_)) {
         superseded.erase(std::find(superseded.begin(), superseded.end(), previous));
@@ -1522,6 +1529,7 @@ std::vector<int> PrefixCache::prune_superseded_ancestors(
     // Erase from the back so earlier indices stay valid.
     for (auto it = superseded.rbegin(); it != superseded.rend(); ++it) {
         const auto & entry = entries_[(size_t)*it];
+        if (slot_reserved(entry.slot) || slot_held_live(entry.slot)) continue;
         freed += entry.resident_bytes;
         pruned.push_back(entry.slot);
         if (pruned_tokens) pruned_tokens->push_back((int)entry.ids.size());

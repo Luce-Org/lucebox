@@ -32757,13 +32757,13 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_hold_slot_prevents_eviction) {
                                             0, 0, false, -1, nullptr, true, /*background=*/false);
     TEST_ASSERT(rfg.active());
     const int s_fg = rfg.slot();
-    TEST_ASSERT(rfg.commit(fg, false, 100));
+    TEST_ASSERT(rfg.commit(fg, -1, false, 100));
 
     auto rbg = budgeted.reserve_inline_snap(bg_p, 0, false, (int)bg_p.size(), -1, est100,
                                             0, 0, false, -1, nullptr, true, /*background=*/true);
     TEST_ASSERT(rbg.active());
     const int s_bg = rbg.slot();
-    TEST_ASSERT(rbg.commit(bg_p, false, 100));
+    TEST_ASSERT(rbg.commit(bg_p, -1, false, 100));
 
     // Budget is full (200/200) with free slots remaining: pick_single must evict
     // the newer background entry instead of the older foreground entry.
@@ -32771,7 +32771,7 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_hold_slot_prevents_eviction) {
                                             0, 0, false, -1, nullptr, true, /*background=*/false);
     TEST_ASSERT(r3b.active());
     TEST_ASSERT(r3b.slot() == s_bg);
-    TEST_ASSERT(r3b.commit(third, false, 100));
+    TEST_ASSERT(r3b.commit(third, -1, false, 100));
     TEST_ASSERT(budgeted.lookup(fg).first == s_fg);
 
     // Holding s_fg prevents pick_single from evicting it even when it is oldest foreground.
@@ -32781,7 +32781,7 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_hold_slot_prevents_eviction) {
                                             0, 0, false, -1, nullptr, true, /*background=*/false);
     TEST_ASSERT(r4b.active());
     TEST_ASSERT(r4b.slot() != s_fg);
-    TEST_ASSERT(r4b.commit(fourth, false, 100));
+    TEST_ASSERT(r4b.commit(fourth, -1, false, 100));
     budgeted.release_slot(s_fg);
     TEST_ASSERT(budgeted.lookup(fg).first == s_fg);
 
