@@ -1,6 +1,7 @@
 // Hybrid cache + snapshots for NemoChonk.
 #include "nemochonk_cache.h"
 
+#include "common/parallel_upload.h"
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
@@ -164,8 +165,16 @@ bool declare_snapshot_tensors(ggml_context * ctx,
 bool validate_state_matches_cache(const NemochonkCache & cache,
                                   const NemochonkSnapshot & snap,
                                   const char ** why) {
+    if (!cache.ctx || !cache.buf || cache.n_layer <= 0 ||
+        cache.k.size() != (size_t) cache.n_layer ||
+        cache.v.size() != (size_t) cache.n_layer ||
+        cache.indexer_k.size() != (size_t) cache.n_layer ||
+        cache.state.size() != (size_t) cache.n_layer ||
+        cache.conv.size() != (size_t) cache.n_layer) {
+        if (why) *why = "invalid cache";
+        return false;
+    }
     const int n_layer = cache.n_layer;
-    if (n_layer <= 0) { if (why) *why = "invalid cache"; return false; }
     if (!snap.ctx || !snap.buf) { if (why) *why = "missing context or buffer"; return false; }
     if ((int) snap.state.size() != n_layer || (int) snap.conv.size() != n_layer) {
         if (why) *why = "state layer vector size";
@@ -451,7 +460,7 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
         }
     }
 
-    out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
+    out.buf = alloc_ctx_tensors_with_kfd_retry(out.ctx, backend);
     if (!out.buf) {
         free_nemochonk_cache(out);
         return false;
@@ -528,6 +537,12 @@ void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     c.spec_log.clear(); c.spec_conv.clear(); c.spec_conv_rows.clear();
     c.verify_rollback_ok = false;
     c.backend = nullptr;
+    c.n_layer = 0;
+    c.n_attn = 0;
+    c.n_recr = 0;
+    c.n_vocab = 0;
+    c.max_ctx = 0;
+    c.max_ctx_pad = 0;
     c.cur_pos = 0;
 }
 
@@ -1069,6 +1084,11 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
                               int last_tok,
                               NemochonkSnapshot & out) {
     if (!ctx || !buf) return false;
+    if (!ref_cache.ctx || !ref_cache.buf || ref_cache.n_layer <= 0 ||
+        ref_cache.k.size() != (size_t) ref_cache.n_layer) {
+        std::fprintf(stderr, "[nemochonk] snapshot adopt rejected: cache not allocated\n");
+        return false;
+    }
     if (cur_pos < 0 || cur_pos > ref_cache.max_ctx) {
         std::fprintf(stderr,
                      "[nemochonk] snapshot adopt rejected: position %d out of range (max_ctx=%d)\n",
@@ -1076,7 +1096,6 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
         return false;
     }
     const int n_layer = ref_cache.n_layer;
-    if (n_layer <= 0) return false;
 
     NemochonkSnapshot tmp;
     tmp.k.assign(n_layer, nullptr);

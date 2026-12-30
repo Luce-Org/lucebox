@@ -31,10 +31,14 @@ public:
     ~NemochonkHotSet();
 
     // Allocate `slots` hot-expert slots per split MoE layer within `budget`
-    // bytes on `target`, plus per-layer LUT and pick-histogram tables.
+    // bytes on `target` (or exactly `fixed_slots` when > 0, for frozen
+    // reinstate), plus per-layer LUT and pick-histogram tables.
     // Call seed_slot() during weight upload if pre-filling initial slots from
     // mmap, then call start(target) once uploads complete.
-    bool init(ggml_backend_t target, const NemoChonkWeights & w, uint64_t budget);
+    bool init(ggml_backend_t target, const NemoChonkWeights & w, uint64_t budget,
+              int fixed_slots = 0);
+
+    size_t device_bytes() const;
 
     // Record that initial `slot` of `layer` was pre-loaded with `expert`
     // (before start()).

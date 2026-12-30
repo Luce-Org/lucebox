@@ -1,6 +1,7 @@
 // MuseGlimmerDFlashTarget — DFlashTarget adapter for Muse Glimmer 1.5.
 
 #include "muse_glimmer_dflash_target.h"
+#include "common/cuda_graph_overrides.h"
 #include "luce.h"
 
 #include <algorithm>
@@ -169,7 +170,10 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_tokens(
     if (ggml_gallocr_alloc_graph(galloc, gf)) {
         ggml_backend_tensor_set(inp, hidden, 0,
                                 sizeof(float) * (size_t)n_tokens * w_.n_embd);
-        ok = ggml_backend_graph_compute(backend_, gf) == GGML_STATUS_SUCCESS;
+        {
+            ScopedCudaGraphOverrides graph_scope(/*disable_graphs=*/true);
+            ok = ggml_backend_graph_compute(backend_, gf) == GGML_STATUS_SUCCESS;
+        }
         if (ok) {
             std::vector<int32_t> tmp((size_t)n_tokens);
             ggml_backend_tensor_get(ids, tmp.data(), 0, sizeof(int32_t) * tmp.size());
@@ -229,7 +233,10 @@ bool MuseGlimmerDFlashTarget::project_hidden_to_topk(
     if (ggml_gallocr_alloc_graph(galloc, gf)) {
         ggml_backend_tensor_set(inp, hidden, 0,
                                 sizeof(float) * (size_t)n_tokens * w_.n_embd);
-        ok = ggml_backend_graph_compute(backend_, gf) == GGML_STATUS_SUCCESS;
+        {
+            ScopedCudaGraphOverrides graph_scope(/*disable_graphs=*/true);
+            ok = ggml_backend_graph_compute(backend_, gf) == GGML_STATUS_SUCCESS;
+        }
         if (ok) {
             all.resize((size_t)n_tokens * vocab);
             ggml_backend_tensor_get(logits, all.data(), 0, sizeof(float) * all.size());

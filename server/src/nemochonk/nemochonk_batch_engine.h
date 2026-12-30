@@ -45,6 +45,10 @@ public:
     void flush_all_deferred_slots();
     void clear_deferred_checkpoint_ref(int cp_idx);
     bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
+    bool has_active_slots() const;
+    size_t cache1_bytes() const;
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state();
     const NemochonkCache & cache1() const { return cache1_; }
     uint64_t host_state_bytes() const;
     void append_live_slots(
@@ -93,6 +97,7 @@ public:
     int max_decode_tokens() const override;
 
 private:
+    friend struct NemochonkResidencyTestAccess;
     struct Slot {
         bool occupied = false;
         uint64_t request_id = 0;
@@ -129,6 +134,9 @@ private:
     int slot_count_ = kSlots;
     NemochonkCache cache1_;
     bool cache1_ready_ = false;
+    // Metadata-only tensor descriptors (no backing buffer) so prefix size
+    // estimates remain exact while device caches are released.
+    NemochonkCache prefix_layout_cache_;
     Slot slots_[kSlots];
     uint64_t use_seq_ = 0;
     PinnedTransfer transfer_;

@@ -10,6 +10,7 @@
 #include "muse_glimmer_batch_engine.h"
 #include "common/layer_split_utils.h"
 #include "common/paged_attention_config.h"
+#include "common/parallel_upload.h"
 #include "common/step_graph.h"
 #include "common/snapshot_backend.h"
 #include "muse_glimmer_dflash_target.h"
@@ -19,6 +20,10 @@
 #include "common/muse_kv_compact_cuda.h"
 #include "luce.h"
 #include "common/sampler.h"
+#include "common/peer_access.h"
+#ifdef LUCE_HAVE_DRAFT_TOPK
+#include "common/geometric_draft_topk_cuda.h"
+#endif
 #include "common/geometric_sampler_cuda.h"
 #include "common/io_utils.h"
 #include "common/cuda_graph_overrides.h"
@@ -457,23 +462,32 @@ bool create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights 
 bool create_muse_glimmer_cache_sharded(const std::vector<MuseGlimmerShardSpec> & shards,
                                        const MuseGlimmerWeights & w,
                                        int max_ctx, MuseGlimmerCache & out,
-                                       int min_swa_headroom) {
+                                       int min_swa_headroom,
+                                       int swa_cap_override,
+                                       ggml_type type_swa_override,
+                                       ggml_type type_global_override) {
     if (shards.empty()) return false;
     const int n_layer = w.n_layer;
     const int D       = w.head_dim;
     const int Hk      = w.n_head_kv;
 
-    // Hybrid KV: keep SWA layers in F16 for high DFlash acceptance while
-    // allowing global layers (il%4==3) to use Q8_0 (or whatever w.compute_type is).
-    const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
-        ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0)
-        : (w.compute_type == GGML_TYPE_Q8_0);
-    const ggml_type swa_type = hybrid ? GGML_TYPE_F16 : w.compute_type;
-    const ggml_type global_type = w.compute_type;
+    ggml_type swa_type = type_swa_override;
+    ggml_type global_type = type_global_override;
+    if (swa_type == GGML_TYPE_COUNT || global_type == GGML_TYPE_COUNT) {
+        // Hybrid KV: keep SWA layers in F16 for high DFlash acceptance while
+        // allowing global layers (il%4==3) to use Q8_0 (or whatever w.compute_type is).
+        const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
+            ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0)
+            : (w.compute_type == GGML_TYPE_Q8_0);
+        if (swa_type == GGML_TYPE_COUNT) swa_type = hybrid ? GGML_TYPE_F16 : w.compute_type;
+        if (global_type == GGML_TYPE_COUNT) global_type = w.compute_type;
+    }
     // Keep ring capacity >= swa_window + chunk so large prefill chunks (up to
     // 2048+) never overwrite live sliding-window tokens in-flight.
     const int headroom = std::max(min_swa_headroom, 2048);
-    const int swa_cap = std::min(max_ctx, std::max(w.swa_window + headroom, 4096));
+    const int swa_cap = (swa_cap_override > 0)
+        ? swa_cap_override
+        : std::min(max_ctx, std::max(w.swa_window + headroom, 4096));
 
     out.swa_cap = swa_cap;
     out.type_k_swa = swa_type;
@@ -502,7 +516,7 @@ bool create_muse_glimmer_cache_sharded(const std::vector<MuseGlimmerShardSpec> &
             out.k[il] = ggml_new_tensor_2d(sctx, t, D * Hk, cap);
             out.v[il] = ggml_new_tensor_2d(sctx, t, D * Hk, cap);
         }
-        out.shard_bufs[si] = ggml_backend_alloc_ctx_tensors(sctx, shards[si].backend);
+        out.shard_bufs[si] = alloc_ctx_tensors_with_kfd_retry(sctx, shards[si].backend);
         if (!out.shard_bufs[si]) {
             free_muse_glimmer_cache(out);
             return false;
@@ -539,7 +553,8 @@ void free_muse_glimmer_cache(MuseGlimmerCache & c) {
 }
 
 bool create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & cache,
-                                     int n_capture_layers, int hidden_size, int cap) {
+                                     int n_capture_layers, int hidden_size, int cap,
+                                     ggml_type feat_type_override) {
     if (n_capture_layers <= 0 || hidden_size <= 0 || cap <= 0) return false;
     if (cache.feat_buf) { ggml_backend_buffer_free(cache.feat_buf); cache.feat_buf = nullptr; }
     if (cache.feat_ctx) { ggml_free(cache.feat_ctx); cache.feat_ctx = nullptr; }
@@ -552,10 +567,12 @@ bool create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & 
 
     const int fc_in = n_capture_layers * hidden_size;
     // BF16 cuts feature ring memory and bandwidth in half (545 MB -> 272 MB).
-    const ggml_type feat_type = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
+    const ggml_type feat_type = (feat_type_override != GGML_TYPE_COUNT)
+        ? feat_type_override
+        : (std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16);
     cache.target_feat = ggml_new_tensor_2d(cache.feat_ctx, feat_type, fc_in, cap);
     ggml_set_name(cache.target_feat, "muse_glimmer_target_feat");
-    cache.feat_buf = ggml_backend_alloc_ctx_tensors(cache.feat_ctx, backend);
+    cache.feat_buf = alloc_ctx_tensors_with_kfd_retry(cache.feat_ctx, backend);
     if (!cache.feat_buf) {
         ggml_free(cache.feat_ctx); cache.feat_ctx = nullptr;
         cache.target_feat = nullptr;
@@ -815,6 +832,7 @@ bool MuseGlimmerBackend::init() {
             std::fprintf(stderr, "[muse-glimmer] paged cache / batch engine init failed\n");
             return false;
         }
+        record_frozen_layout();
         std::fflush(stdout);
         return true;
     }
@@ -857,6 +875,7 @@ bool MuseGlimmerBackend::init() {
         return false;
     }
 
+    record_frozen_layout();
     std::fflush(stdout);
     return true;
 }
@@ -884,19 +903,29 @@ void MuseGlimmerBackend::free_paged_cache() {
     paged_cache_.active = false;
 }
 
-bool MuseGlimmerBackend::alloc_paged_target_feat() {
+bool MuseGlimmerBackend::alloc_paged_target_feat(bool reinstate_mode) {
     free_paged_target_feat();
-    if (!dw_.fc || !paged_cache_.active || paged_cache_.n_slots <= 0) return true;
-    const int n_capture = dw_.n_target_layers, hidden = w_.n_embd, fc_in = n_capture * hidden;
+    if (!dw_.fc || !paged_cache_.active || paged_cache_.n_slots <= 0) return !reinstate_mode || !frozen_.paged_has_spec;
+    const int n_capture = reinstate_mode && frozen_.n_capture_layers > 0
+        ? frozen_.n_capture_layers : dw_.n_target_layers;
+    const int hidden = w_.n_embd, fc_in = n_capture * hidden;
     if (n_capture <= 0 || fc_in <= 0) return false;
 
-    const int default_cap = paged_cache_.n_slots >= 4 ? 2048 : 4096;
-    int feat_cap = std::min({cfg_.device.max_ctx, default_cap, std::max(cfg_.draft_ctx_max, default_cap)});
-    if (const char * s = std::getenv("LUCE_FEAT_RING_CAP"))
-        if (const int e = std::atoi(s); e > 0 && e < feat_cap) feat_cap = e;
-    feat_cap = std::max(feat_cap, 64);
+    int feat_cap = 0;
+    ggml_type feat_type = GGML_TYPE_BF16;
+    if (reinstate_mode) {
+        feat_cap = frozen_.paged_feat_cap;
+        feat_type = frozen_.feat_type;
+    } else {
+        const int default_cap = paged_cache_.n_slots >= 4 ? 2048 : 4096;
+        feat_cap = std::min({cfg_.device.max_ctx, default_cap, std::max(cfg_.draft_ctx_max, default_cap)});
+        if (const char * s = std::getenv("LUCE_FEAT_RING_CAP"))
+            if (const int e = std::atoi(s); e > 0 && e < feat_cap) feat_cap = e;
+        feat_cap = std::max(feat_cap, 64);
+        feat_type = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
+    }
+    if (feat_cap <= 0) return false;
 
-    const ggml_type feat_type = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
     const int n_slots = paged_cache_.n_slots;
     const int feat_tree_base = n_slots * feat_cap;
     const int feat_scratch_row = feat_tree_base + n_slots * paged_cache_.tree_scratch_stride;
@@ -905,15 +934,19 @@ bool MuseGlimmerBackend::alloc_paged_target_feat() {
     if (!paged_cache_.feat_ctx) return false;
     paged_cache_.target_feat_all = ggml_new_tensor_2d(paged_cache_.feat_ctx, feat_type, fc_in, feat_scratch_row + 1);
     ggml_set_name(paged_cache_.target_feat_all, "muse_paged_target_feat_all");
-    paged_cache_.feat_buf = ggml_backend_alloc_ctx_tensors(paged_cache_.feat_ctx, backend_);
+    paged_cache_.feat_buf = alloc_ctx_tensors_with_kfd_retry(paged_cache_.feat_ctx, backend_);
     if (!paged_cache_.feat_buf) { free_paged_target_feat(); return false; }
 
     paged_cache_.feat_cap = feat_cap;
     paged_cache_.feat_tree_base = feat_tree_base;
     paged_cache_.feat_scratch_row = feat_scratch_row;
     paged_cache_.n_capture_layers = n_capture;
-    paged_cache_.capture_layer_ids = dw_.capture_layer_ids.empty()
-        ? derive_capture_layer_ids(w_.n_layer, n_capture) : dw_.capture_layer_ids;
+    if (reinstate_mode && !frozen_.capture_layer_ids.empty()) {
+        paged_cache_.capture_layer_ids = frozen_.capture_layer_ids;
+    } else {
+        paged_cache_.capture_layer_ids = dw_.capture_layer_ids.empty()
+            ? derive_capture_layer_ids(w_.n_layer, n_capture) : dw_.capture_layer_ids;
+    }
 
     paged_cache_.slot_mirrors.resize((size_t)n_slots);
     const size_t row_bytes = paged_cache_.target_feat_all->nb[1];
@@ -929,87 +962,151 @@ bool MuseGlimmerBackend::alloc_paged_target_feat() {
     return true;
 }
 
-bool MuseGlimmerBackend::init_paged_cache_and_engine() {
+std::vector<PagedKvTensor> MuseGlimmerBackend::build_paged_offload_tensors() const {
+    std::vector<PagedKvTensor> offload_tensors;
+    if (!paged_cache_.active) return offload_tensors;
+    const int n_layer = paged_cache_.n_layer;
+    const int Hk = w_.n_head_kv > 0 ? w_.n_head_kv : frozen_.n_head_kv;
+    int n_full = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        const bool is_swa = (il < (int)w_.layers.size())
+            ? w_.layers[il].is_swa
+            : ((il < (int)frozen_.layer_is_swa.size()) ? (frozen_.layer_is_swa[(size_t)il] != 0) : (il % 4 != 3));
+        if (!is_swa) ++n_full;
+    }
+    offload_tensors.reserve((size_t)n_full * 2 * (size_t)Hk);
+    for (int il = 0; il < n_layer; ++il) {
+        const bool is_swa = (il < (int)w_.layers.size())
+            ? w_.layers[il].is_swa
+            : ((il < (int)frozen_.layer_is_swa.size()) ? (frozen_.layer_is_swa[(size_t)il] != 0) : (il % 4 != 3));
+        if (is_swa) continue;
+        const size_t block_bytes = (size_t)PAGED_BLOCK_SIZE * paged_cache_.k[il]->nb[1];
+        for (int h = 0; h < Hk; ++h) {
+            offload_tensors.push_back({paged_cache_.k[il], (size_t)h * paged_cache_.k[il]->nb[2], block_bytes});
+            offload_tensors.push_back({paged_cache_.v[il], (size_t)h * paged_cache_.v[il]->nb[2], block_bytes});
+        }
+    }
+    return offload_tensors;
+}
+
+bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
     free_paged_cache();
     if (shards_.size() != 1 || w_.head_dim != 128) {
         std::fprintf(stderr, "[muse-glimmer] paged attention requires a single local GPU and head_dim=128\n");
         return false;
     }
 
-    const int n_slots = std::clamp(cfg_.max_concurrency, 1, LUCE_MAX_CONCURRENCY);
-    const int max_ctx = cfg_.device.max_ctx, n_layer = w_.n_layer, D = w_.head_dim, Hk = w_.n_head_kv;
-    const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
-        ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0) : (w_.compute_type == GGML_TYPE_Q8_0);
-    const ggml_type full_type = w_.compute_type, swa_type = hybrid ? GGML_TYPE_F16 : w_.compute_type;
+    int n_slots = 0, max_ctx = 0, n_layer = 0, D = 0, Hk = 0;
+    ggml_type full_type = GGML_TYPE_F16, swa_type = GGML_TYPE_F16;
+    bool has_spec = false;
+    int tree_stride = 0, swa_ring_blocks = 0, swa_ring_tokens = 0, max_blocks_per_seq = 0;
+    int64_t pool_tokens = 0;
 
-    int n_full = 0, n_swa = 0;
-    for (int il = 0; il < n_layer; ++il) (w_.layers[il].is_swa ? n_swa : n_full)++;
-
-    const bool has_spec = (dw_.fc != nullptr && draft_backend_ == backend_);
-    const int tree_stride = has_spec ? 32 : 0;
-    const int swa_ring_blocks = std::max(256, paged_block_count(w_.swa_window + std::max(cfg_.chunk, 2048)));
-    const int swa_ring_tokens = swa_ring_blocks * PAGED_BLOCK_SIZE;
-    const int max_blocks_per_seq = paged_block_count(max_ctx);
-    const int64_t full_bytes_per_tok = (int64_t)n_full * 2 * Hk * ggml_row_size(full_type, D);
-    const int64_t swa_bytes_per_tok  = (int64_t)n_swa  * 2 * Hk * ggml_row_size(swa_type, D);
-    const int64_t swa_prefix_rows = (int64_t)n_slots * swa_ring_tokens;
-    const int64_t swa_total_rows  = swa_prefix_rows + (int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE;
-
-    int64_t fixed_bytes = swa_total_rows * swa_bytes_per_tok
-        + ((int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE) * full_bytes_per_tok
-        + ((int64_t)max_blocks_per_seq * n_slots + (int64_t)swa_ring_blocks * n_slots + n_slots) * 4;
-    if (has_spec) {
-        const int feat_cap = std::min(max_ctx, n_slots >= 4 ? 2048 : 4096);
-        const ggml_type ft = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
-        fixed_bytes += ((int64_t)n_slots * feat_cap + (int64_t)n_slots * tree_stride + 1)
-                       * ggml_row_size(ft, dw_.n_target_layers * w_.n_embd)
-                     + (int64_t)n_slots * (24ll << 20);
-    }
-
-    size_t free_b = 0, total_b = 0;
-    ggml_backend_cuda_get_device_memory(cfg_.device.gpu, &free_b, &total_b);
-    const int64_t reserve_bytes = (2048ll << 20) + (int64_t)cfg_.kv_pool_reserve_bytes;
-    PagedKvAutoBudget budget{(int64_t)free_b, fixed_bytes, reserve_bytes,
-                             std::max<int64_t>(1, full_bytes_per_tok)};
-    int64_t pool_tokens = cfg_.kv_pool_tokens;
-    if (pool_tokens <= 0) {
-        pool_tokens = paged_kv_auto_pool_tokens(max_ctx, n_slots, budget);
-        if (pool_tokens < PAGED_BLOCK_SIZE) {
-            std::fprintf(stderr,
-                "[muse-glimmer] insufficient VRAM for paged KV pool "
-                "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, %.2f KiB/token)\n",
-                (double)free_b / 1073741824.0,
-                (double)fixed_bytes / 1073741824.0,
-                (double)reserve_bytes / 1073741824.0,
-                (double)budget.bytes_per_token / 1024.0);
-            set_last_error("insufficient VRAM for paged KV pool");
+    if (reinstate_mode) {
+        n_slots = frozen_.paged_n_slots;
+        max_ctx = frozen_.max_ctx;
+        n_layer = frozen_.n_layer;
+        D = frozen_.head_dim;
+        Hk = frozen_.n_head_kv;
+        full_type = frozen_.paged_type_full;
+        swa_type = frozen_.paged_type_swa;
+        has_spec = frozen_.paged_has_spec;
+        tree_stride = frozen_.paged_tree_scratch_stride;
+        swa_ring_blocks = frozen_.paged_swa_ring_blocks;
+        swa_ring_tokens = frozen_.paged_swa_ring_tokens;
+        max_blocks_per_seq = frozen_.paged_max_blocks_per_seq;
+        pool_tokens = frozen_.paged_pool_tokens;
+        if (has_spec && (!dw_.fc || draft_backend_ != backend_)) {
+            std::fprintf(stderr, "[muse-glimmer] reinstate: draft missing for paged spec decode\n");
             return false;
-        }
-    } else {
-        pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
-        if (cfg_.kv_pool_reserve_bytes > 0 && free_b > 0 && budget.bytes_per_token > 0) {
-            const int64_t fit = std::max<int64_t>(
-                0, budget.free_bytes - budget.fixed_cache_bytes - budget.reserve_bytes)
-                / budget.bytes_per_token;
-            if (pool_tokens > fit) {
-                set_last_error(
-                    "--kv-pool-tokens " + std::to_string(pool_tokens) +
-                    " leaves less than the " +
-                    std::to_string(cfg_.kv_pool_reserve_bytes >> 20) +
-                    " MiB reserved for the PFlash drafter; at most " +
-                    std::to_string((fit / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE) +
-                    " tokens fit");
-                std::fprintf(stderr, "[muse-glimmer] %s\n", luce_last_error());
-                return false;
-            }
         }
         if (pool_tokens < PAGED_BLOCK_SIZE) {
             std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
             set_last_error("insufficient VRAM for paged KV pool");
             return false;
         }
+    } else {
+        n_slots = std::clamp(cfg_.max_concurrency, 1, LUCE_MAX_CONCURRENCY);
+        max_ctx = cfg_.device.max_ctx;
+        n_layer = w_.n_layer;
+        D = w_.head_dim;
+        Hk = w_.n_head_kv;
+        const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
+            ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0) : (w_.compute_type == GGML_TYPE_Q8_0);
+        full_type = w_.compute_type;
+        swa_type = hybrid ? GGML_TYPE_F16 : w_.compute_type;
+
+        int n_full = 0, n_swa = 0;
+        for (int il = 0; il < n_layer; ++il) (w_.layers[il].is_swa ? n_swa : n_full)++;
+
+        has_spec = (dw_.fc != nullptr && draft_backend_ == backend_);
+        tree_stride = has_spec ? 32 : 0;
+        swa_ring_blocks = std::max(256, paged_block_count(w_.swa_window + std::max(cfg_.chunk, 2048)));
+        swa_ring_tokens = swa_ring_blocks * PAGED_BLOCK_SIZE;
+        max_blocks_per_seq = paged_block_count(max_ctx);
+        const int64_t full_bytes_per_tok = (int64_t)n_full * 2 * Hk * ggml_row_size(full_type, D);
+        const int64_t swa_bytes_per_tok  = (int64_t)n_swa  * 2 * Hk * ggml_row_size(swa_type, D);
+        const int64_t swa_prefix_rows = (int64_t)n_slots * swa_ring_tokens;
+        const int64_t swa_total_rows  = swa_prefix_rows + (int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE;
+
+        int64_t fixed_bytes = swa_total_rows * swa_bytes_per_tok
+            + ((int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE) * full_bytes_per_tok
+            + ((int64_t)max_blocks_per_seq * n_slots + (int64_t)swa_ring_blocks * n_slots + n_slots) * 4;
+        if (has_spec) {
+            const int feat_cap = std::min(max_ctx, n_slots >= 4 ? 2048 : 4096);
+            const ggml_type ft = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
+            fixed_bytes += ((int64_t)n_slots * feat_cap + (int64_t)n_slots * tree_stride + 1)
+                           * ggml_row_size(ft, (int64_t)dw_.n_target_layers * w_.n_embd)
+                         + (int64_t)n_slots * (24ll << 20);
+        }
+
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_cuda_get_device_memory(cfg_.device.gpu, &free_b, &total_b);
+        const int64_t reserve_bytes = (2048ll << 20) + (int64_t)cfg_.kv_pool_reserve_bytes;
+        PagedKvAutoBudget budget{(int64_t)free_b, fixed_bytes, reserve_bytes,
+                                 std::max<int64_t>(1, full_bytes_per_tok)};
+        pool_tokens = cfg_.kv_pool_tokens;
+        if (pool_tokens <= 0) {
+            pool_tokens = paged_kv_auto_pool_tokens(max_ctx, n_slots, budget);
+            if (pool_tokens < PAGED_BLOCK_SIZE) {
+                std::fprintf(stderr,
+                    "[muse-glimmer] insufficient VRAM for paged KV pool "
+                    "(free %.2f GiB - fixed %.2f GiB - reserve %.2f GiB, %.2f KiB/token)\n",
+                    (double)free_b / 1073741824.0,
+                    (double)fixed_bytes / 1073741824.0,
+                    (double)reserve_bytes / 1073741824.0,
+                    (double)budget.bytes_per_token / 1024.0);
+                set_last_error("insufficient VRAM for paged KV pool");
+                return false;
+            }
+        } else {
+            pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
+            if (cfg_.kv_pool_reserve_bytes > 0 && free_b > 0 && budget.bytes_per_token > 0) {
+                const int64_t fit = std::max<int64_t>(
+                    0, budget.free_bytes - budget.fixed_cache_bytes - budget.reserve_bytes)
+                    / budget.bytes_per_token;
+                if (pool_tokens > fit) {
+                    set_last_error(
+                        "--kv-pool-tokens " + std::to_string(pool_tokens) +
+                        " leaves less than the " +
+                        std::to_string(cfg_.kv_pool_reserve_bytes >> 20) +
+                        " MiB reserved for the PFlash drafter; at most " +
+                        std::to_string((fit / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE) +
+                        " tokens fit");
+                    std::fprintf(stderr, "[muse-glimmer] %s\n", luce_last_error());
+                    return false;
+                }
+            }
+            if (pool_tokens < PAGED_BLOCK_SIZE) {
+                std::fprintf(stderr, "[muse-glimmer] insufficient VRAM for paged KV pool\n");
+                set_last_error("insufficient VRAM for paged KV pool");
+                return false;
+            }
+        }
     }
 
+    const int64_t swa_prefix_rows = (int64_t)n_slots * swa_ring_tokens;
+    const int64_t swa_total_rows  = swa_prefix_rows + (int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE;
     const int64_t full_total_rows = pool_tokens + (int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE;
     paged_cache_.ctx = ggml_init({ggml_tensor_overhead() * (size_t)(n_layer * 2 + 8) + 8192, nullptr, true});
     if (!paged_cache_.ctx) return false;
@@ -1037,7 +1134,7 @@ bool MuseGlimmerBackend::init_paged_cache_and_engine() {
     paged_cache_.swa_block_table  = ggml_new_tensor_2d(paged_cache_.ctx, GGML_TYPE_I32, swa_ring_blocks, n_slots);
     paged_cache_.kv_seq_lens      = ggml_new_tensor_1d(paged_cache_.ctx, GGML_TYPE_I32, n_slots);
 
-    paged_cache_.buf = ggml_backend_alloc_ctx_tensors(paged_cache_.ctx, backend_);
+    paged_cache_.buf = alloc_ctx_tensors_with_kfd_retry(paged_cache_.ctx, backend_);
     if (!paged_cache_.buf) { free_paged_cache(); return false; }
 
     std::vector<int32_t> swa_bt((size_t)swa_ring_blocks * (size_t)n_slots);
@@ -1049,20 +1146,32 @@ bool MuseGlimmerBackend::init_paged_cache_and_engine() {
     ggml_backend_tensor_set(paged_cache_.kv_seq_lens, zero_lens.data(), 0, sizeof(int32_t) * zero_lens.size());
     paged_cache_.active = true;
 
-    if (has_spec && !alloc_paged_target_feat())
-        std::fprintf(stderr, "[muse-glimmer] paged target_feat alloc failed; disabling spec decode\n");
-
-    paged_pool_ = std::make_unique<PagedKvPool>((uint32_t)(pool_tokens / PAGED_BLOCK_SIZE), (uint32_t)n_slots, PAGED_BLOCK_SIZE);
-    std::vector<PagedKvTensor> offload_tensors;
-    offload_tensors.reserve((size_t)n_full * 2 * (size_t)Hk);
-    for (int il = 0; il < n_layer; ++il) {
-        if (w_.layers[il].is_swa) continue;
-        const size_t block_bytes = (size_t)PAGED_BLOCK_SIZE * paged_cache_.k[il]->nb[1];
-        for (int h = 0; h < Hk; ++h) {
-            offload_tensors.push_back({paged_cache_.k[il], (size_t)h * paged_cache_.k[il]->nb[2], block_bytes});
-            offload_tensors.push_back({paged_cache_.v[il], (size_t)h * paged_cache_.v[il]->nb[2], block_bytes});
+    if (has_spec && !alloc_paged_target_feat(reinstate_mode)) {
+        if (reinstate_mode) {
+            std::fprintf(stderr, "[muse-glimmer] reinstate: paged target_feat alloc failed\n");
+            free_paged_cache();
+            return false;
         }
+        std::fprintf(stderr, "[muse-glimmer] paged target_feat alloc failed; disabling spec decode\n");
     }
+    return true;
+}
+
+bool MuseGlimmerBackend::init_paged_cache_and_engine() {
+    if (!allocate_paged_cache(/*reinstate_mode=*/false)) return false;
+
+    const int n_slots = paged_cache_.n_slots;
+    const int max_ctx = paged_cache_.max_ctx;
+    const int n_layer = paged_cache_.n_layer;
+    const int D = w_.head_dim, Hk = w_.n_head_kv;
+    int n_full = 0, n_swa = 0;
+    for (int il = 0; il < n_layer; ++il) (w_.layers[il].is_swa ? n_swa : n_full)++;
+    const int64_t full_bytes_per_tok = (int64_t)n_full * 2 * Hk * ggml_row_size(paged_cache_.type_k_full, D);
+    const int64_t swa_bytes_per_tok  = (int64_t)n_swa  * 2 * Hk * ggml_row_size(paged_cache_.type_k_swa, D);
+    const int64_t full_total_rows = (int64_t)paged_cache_.pool_tokens + (int64_t)n_slots * paged_cache_.tree_scratch_stride + PAGED_BLOCK_SIZE;
+    const int64_t swa_total_rows  = (int64_t)n_slots * paged_cache_.swa_ring_tokens + (int64_t)n_slots * paged_cache_.tree_scratch_stride + PAGED_BLOCK_SIZE;
+
+    paged_pool_ = std::make_unique<PagedKvPool>((uint32_t)(paged_cache_.pool_tokens / PAGED_BLOCK_SIZE), (uint32_t)n_slots, PAGED_BLOCK_SIZE);
     bool target_is_uma = false;
     if (cfg_.device.gpu >= 0) {
         cudaDeviceProp prop{};
@@ -1072,14 +1181,14 @@ bool MuseGlimmerBackend::init_paged_cache_and_engine() {
             (void)cudaGetLastError();
         }
     }
-    batch_engine_ = std::make_unique<MuseGlimmerBatchEngine>(*this, *paged_pool_, max_ctx, std::move(offload_tensors), target_is_uma);
+    batch_engine_ = std::make_unique<MuseGlimmerBatchEngine>(*this, *paged_pool_, max_ctx, build_paged_offload_tensors(), target_is_uma);
     std::printf("[muse-glimmer] paged engine ready: slots=%d max_ctx=%d full_pool=%d tok (%s, %.2f GiB) "
                 "swa_ring=%d tok/slot (%s, %.2f GiB) spec=%d\n",
-                n_slots, max_ctx, (int)pool_tokens, ggml_type_name(full_type),
+                n_slots, max_ctx, paged_cache_.pool_tokens, ggml_type_name(paged_cache_.type_k_full),
                 (double)(full_total_rows * full_bytes_per_tok) / (1024.0 * 1024.0 * 1024.0),
-                swa_ring_tokens, ggml_type_name(swa_type),
+                paged_cache_.swa_ring_tokens, ggml_type_name(paged_cache_.type_k_swa),
                 (double)(swa_total_rows * swa_bytes_per_tok) / (1024.0 * 1024.0 * 1024.0),
-                (has_spec && paged_cache_.target_feat_all != nullptr) ? 1 : 0);
+                (paged_cache_.target_feat_all != nullptr) ? 1 : 0);
     return true;
 }
 
@@ -1095,6 +1204,7 @@ void MuseGlimmerBackend::print_ready_banner() const {
 // ── Park / unpark ──────────────────────────────────────────────────────
 
 bool MuseGlimmerBackend::park(ParkTarget target) {
+    if (released_) return false;
     const bool want_target = park_target_includes_target_model(target);
     const bool want_draft  = park_target_includes_draft_model(target);
     if (!want_target && !want_draft) return false;
@@ -1122,6 +1232,7 @@ bool MuseGlimmerBackend::park(ParkTarget target) {
             if (sh && sh->backend) ggml_backend_synchronize(sh->backend);
         }
         clear_step_graphs();
+        dflash2_selector_cache_.release();
         if (batch_engine_) {
             batch_engine_->unpin_all_gpu_prefixes();
             batch_engine_->release_target_graphs();
@@ -1145,6 +1256,10 @@ bool MuseGlimmerBackend::park(ParkTarget target) {
 }
 
 bool MuseGlimmerBackend::unpark(ParkTarget target) {
+    if (released_) {
+        std::fprintf(stderr, "[muse-glimmer] cannot unpark while released; use reinstate()\n");
+        return false;
+    }
     const bool want_target = park_target_includes_target_model(target);
     const bool want_draft  = park_target_includes_draft_model(target);
     if (!want_target && !want_draft) return false;
@@ -1187,9 +1302,383 @@ bool MuseGlimmerBackend::unpark(ParkTarget target) {
     return true;
 }
 
+// ── Residency (model switching) ────────────────────────────────────────
+
+std::vector<int> MuseGlimmerBackend::all_gpus() const {
+    std::vector<int> gpus;
+    auto add = [&](int g) {
+        if (g >= 0 && std::find(gpus.begin(), gpus.end(), g) == gpus.end()) {
+            gpus.push_back(g);
+        }
+    };
+    for (const auto & sh : shards_) {
+        if (sh) add(sh->gpu);
+    }
+    if (frozen_.has_draft && frozen_.draft_gpu >= 0) add(frozen_.draft_gpu);
+    else if (draft_backend_ && owns_draft_backend_ && cfg_.draft_gpu >= 0) add(cfg_.draft_gpu);
+    if (frozen_.has_vision && frozen_.vision_gpu >= 0) add(frozen_.vision_gpu);
+    else if (vision_ && vision_backend_owned_ && cfg_.mmproj_gpu >= 0) add(cfg_.mmproj_gpu);
+    return gpus;
+}
+
+void MuseGlimmerBackend::add_shard_for_test(int gpu, int layer_begin, int layer_end, ggml_backend_t backend) {
+    auto sh = std::make_unique<ShardState>();
+    sh->gpu = gpu;
+    sh->layer_begin = layer_begin;
+    sh->layer_end = layer_end;
+    sh->backend = backend;
+    shards_.push_back(std::move(sh));
+    backend_ = shards_.back()->backend;
+}
+
+void MuseGlimmerBackend::record_frozen_layout() {
+    FrozenLayout f;
+    f.valid = true;
+    f.n_layer = w_.n_layer;
+    f.n_embd = w_.n_embd;
+    f.head_dim = w_.head_dim;
+    f.n_head_kv = w_.n_head_kv;
+    f.swa_window = w_.swa_window;
+    f.layer_is_swa.resize((size_t)w_.n_layer, 0);
+    for (int il = 0; il < w_.n_layer; ++il) {
+        f.layer_is_swa[(size_t)il] = (il < (int)w_.layers.size())
+            ? (uint8_t)(w_.layers[il].is_swa ? 1 : 0)
+            : (uint8_t)(il % 4 != 3 ? 1 : 0);
+    }
+    f.compute_type = w_.compute_type;
+
+    f.max_ctx = cfg_.device.max_ctx;
+    f.paged = cfg_.paged_attention;
+    if (f.paged) {
+        f.paged_has_spec = paged_cache_.active && paged_cache_.target_feat_all != nullptr &&
+                           dw_.fc != nullptr && draft_backend_ == backend_;
+        f.paged_n_slots = paged_cache_.n_slots;
+        f.paged_pool_tokens = paged_cache_.pool_tokens;
+        f.paged_max_blocks_per_seq = paged_cache_.max_blocks_per_seq;
+        f.paged_swa_ring_blocks = paged_cache_.swa_ring_blocks;
+        f.paged_swa_ring_tokens = paged_cache_.swa_ring_tokens;
+        f.paged_tree_scratch_stride = paged_cache_.tree_scratch_stride;
+        f.paged_type_full = paged_cache_.type_k_full;
+        f.paged_type_swa = paged_cache_.type_k_swa;
+        f.paged_feat_cap = paged_cache_.feat_cap;
+        if (paged_cache_.target_feat_all) {
+            f.feat_type = paged_cache_.target_feat_all->type;
+            f.n_capture_layers = paged_cache_.n_capture_layers;
+            f.capture_layer_ids = paged_cache_.capture_layer_ids;
+        }
+    } else {
+        f.swa_cap = cache_.swa_cap;
+        f.serial_type_swa = cache_.type_k_swa;
+        f.serial_type_global = cache_.type_k_global;
+        f.serial_feat_cap = cache_.target_feat_cap;
+        if (cache_.target_feat) {
+            f.feat_type = cache_.target_feat->type;
+            f.n_capture_layers = cache_.n_capture_layers;
+            f.capture_layer_ids = cache_.capture_layer_ids;
+        }
+    }
+
+    const int last_gpu = shards_.empty() ? cfg_.device.gpu : shards_.back()->gpu;
+    const bool draft_loaded = f.paged
+        ? f.paged_has_spec
+        : (dw_.fc != nullptr && draft_backend_ != nullptr && cache_.target_feat != nullptr && dflash_target_ != nullptr);
+    f.has_draft = draft_loaded;
+    if (draft_loaded) {
+        f.draft_gpu = (cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : last_gpu;
+        f.draft_block_size = dw_.block_size;
+        f.draft_rope_neox = dw_.rope_neox;
+        f.draft_no_conv = (dw_.conv_kernel_size == 0);
+        if (f.n_capture_layers <= 0) f.n_capture_layers = dw_.n_target_layers;
+        if (f.capture_layer_ids.empty()) f.capture_layer_ids = dw_.capture_layer_ids;
+        f.mirror_cap = feature_mirror_.cap > 0 ? feature_mirror_.cap : f.serial_feat_cap;
+    }
+
+    f.has_vision = (vision_ != nullptr);
+    if (f.has_vision) {
+        f.vision_gpu = (vision_backend_owned_ && cfg_.mmproj_gpu >= 0) ? cfg_.mmproj_gpu : last_gpu;
+    }
+    frozen_ = std::move(f);
+}
+
+ModelBackend::Residency MuseGlimmerBackend::residency() const {
+    Residency r;
+    r.gpus = all_gpus();
+    r.bytes.assign(r.gpus.size(), 0);
+    if (shards_.empty() || !backend_) {
+        r.reason = "muse-glimmer: not initialized";
+    } else if (cfg_.paged_attention && !batch_engine_) {
+        r.reason = "muse-glimmer: paged batch engine not initialized";
+    } else {
+        r.supported = true;
+    }
+    if (released_) {
+        r.released = r.gpus;
+        return r;
+    }
+
+    auto add_bytes = [&](int gpu, size_t n) {
+        if (n == 0) return;
+        for (size_t i = 0; i < r.gpus.size(); ++i) {
+            if (r.gpus[i] == gpu) {
+                r.bytes[i] += n;
+                return;
+            }
+        }
+    };
+    auto buf_bytes = [](ggml_backend_buffer_t b) -> size_t {
+        return b ? ggml_backend_buffer_get_size(b) : 0;
+    };
+
+    const int last_gpu = shards_.empty() ? cfg_.device.gpu : shards_.back()->gpu;
+    for (size_t si = 0; si < shards_.size(); ++si) {
+        if (!shards_[si]) continue;
+        const int gpu = shards_[si]->gpu;
+        if (si < w_.shard_bufs.size()) add_bytes(gpu, buf_bytes(w_.shard_bufs[si]));
+        if (!paged_cache_.active && si < cache_.shard_bufs.size()) {
+            add_bytes(gpu, buf_bytes(cache_.shard_bufs[si]));
+        }
+    }
+    if (paged_cache_.active) {
+        add_bytes(last_gpu, buf_bytes(paged_cache_.buf) + buf_bytes(paged_cache_.feat_buf));
+    } else {
+        add_bytes(last_gpu, buf_bytes(cache_.feat_buf));
+    }
+
+    const int draft_gpu = (frozen_.has_draft && frozen_.draft_gpu >= 0)
+        ? frozen_.draft_gpu
+        : ((cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : last_gpu);
+    add_bytes(draft_gpu, buf_bytes(dw_.buf) + buf_bytes(dw_.stack_buf) + buf_bytes(dw_.selector.cb_buf));
+    if (feature_mirror_owning_) add_bytes(draft_gpu, buf_bytes(feature_mirror_.buf));
+    add_bytes(draft_gpu, (size_t)draft_kv_.device_bytes());
+    if (batch_engine_) add_bytes(draft_gpu, (size_t)batch_engine_->draft_kv_device_bytes());
+
+    if (vision_) {
+        const int vision_gpu = (frozen_.has_vision && frozen_.vision_gpu >= 0)
+            ? frozen_.vision_gpu
+            : ((vision_backend_owned_ && cfg_.mmproj_gpu >= 0) ? cfg_.mmproj_gpu : last_gpu);
+        add_bytes(vision_gpu, vision_->weight_bytes());
+    }
+    return r;
+}
+
+void MuseGlimmerBackend::release_scratch() {
+    for (auto & sh : shards_) {
+        if (sh && sh->backend) ggml_backend_synchronize(sh->backend);
+    }
+    if (draft_backend_ && owns_draft_backend_) ggml_backend_synchronize(draft_backend_);
+    if (vision_backend_ && vision_backend_owned_) ggml_backend_synchronize(vision_backend_);
+    clear_step_graphs();
+    dflash2_selector_cache_.release();
+    dflash2_selector_graph_release(draft_backend_);
+    if (batch_engine_) {
+        batch_engine_->release_target_graphs();
+        batch_engine_->release_draft_scratch();
+    }
+    if (vision_) vision_->release_scratch();
+    pinned_xfer_.release();
+    muse_compact_release_device_state();
+    for (auto & sh : shards_) {
+        if (sh && sh->backend && ggml_backend_is_cuda(sh->backend)) {
+            ggml_backend_cuda_trim_pool(sh->backend);
+        }
+    }
+    if (draft_backend_ && owns_draft_backend_ && ggml_backend_is_cuda(draft_backend_)) {
+        ggml_backend_cuda_trim_pool(draft_backend_);
+    }
+    if (vision_backend_ && vision_backend_owned_ && ggml_backend_is_cuda(vision_backend_)) {
+        ggml_backend_cuda_trim_pool(vision_backend_);
+    }
+}
+
+static void release_muse_glimmer_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_DRAFT_TOPK
+    geometric_draft_topk_release_device(gpu);
+#endif
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
+void MuseGlimmerBackend::release_all_device_state() {
+    for (auto & sh : shards_) {
+        if (sh && sh->backend) ggml_backend_synchronize(sh->backend);
+    }
+    if (draft_backend_ && owns_draft_backend_) ggml_backend_synchronize(draft_backend_);
+    if (vision_backend_ && vision_backend_owned_) ggml_backend_synchronize(vision_backend_);
+
+    const int last_gpu = shards_.empty() ? cfg_.device.gpu : shards_.back()->gpu;
+    const int vision_gpu = (frozen_.has_vision && frozen_.vision_gpu >= 0)
+        ? frozen_.vision_gpu
+        : ((cfg_.mmproj_gpu >= 0) ? cfg_.mmproj_gpu : last_gpu);
+
+    if (!cfg_.paged_attention && !paged_cache_.active) {
+        snapshot_flush_deferred();
+        live_kv_tokens_.clear();
+        live_kv_valid_ = false;
+        last_logits_.clear();
+        suffix_index_.reset();
+    }
+    clear_step_graphs();
+    dflash2_selector_cache_.release();
+    pinned_xfer_.release();
+    muse_compact_release_device_state();
+    free_decode_draft();
+    vision_.reset();
+    if (vision_backend_owned_ && vision_backend_) {
+        if (ggml_backend_is_cuda(vision_backend_)) {
+            release_muse_glimmer_gpu_thread_scratch(vision_gpu);
+            ggml_backend_cuda_release_device(vision_backend_);
+        } else {
+            ggml_backend_synchronize(vision_backend_);
+        }
+        ggml_backend_free(vision_backend_);
+        vision_backend_ = nullptr;
+        vision_backend_owned_ = false;
+    }
+    if (cfg_.paged_attention || paged_cache_.active) {
+        free_paged_cache();
+    }
+    free_muse_glimmer_cache(cache_);
+    free_muse_glimmer_model(w_);
+    for (auto & sh : shards_) {
+        if (sh && sh->backend) {
+            if (ggml_backend_is_cuda(sh->backend)) {
+                release_muse_glimmer_gpu_thread_scratch(sh->gpu);
+                ggml_backend_cuda_release_device(sh->backend);
+            } else {
+                ggml_backend_synchronize(sh->backend);
+            }
+        }
+    }
+}
+
+bool MuseGlimmerBackend::release_gpus(const std::vector<int> & gpus, std::string & error) {
+    const Residency r = residency();
+    if (!r.supported) {
+        error = r.reason;
+        return false;
+    }
+    if (parked_) {
+        error = "muse-glimmer: parked";
+        return false;
+    }
+    if (released_) return true;
+    if (!gpus.empty()) {
+        bool overlaps = false;
+        for (int owned : r.gpus) {
+            if (std::find(gpus.begin(), gpus.end(), owned) != gpus.end()) {
+                overlaps = true;
+                break;
+            }
+        }
+        if (!overlaps) return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!cfg_.paged_attention && !paged_cache_.active && !flush_deferred_snapshot_checked()) {
+        error = "muse-glimmer: failed to flush deferred prefix snapshot to host memory";
+        return false;
+    }
+    if (batch_engine_ && !batch_engine_->release_device_state(error)) {
+        return false;
+    }
+    release_all_device_state();
+    released_ = true;
+    std::printf("[residency] muse-glimmer released %zu GPU(s) in %.2f s\n",
+                r.gpus.size(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::fflush(stdout);
+    return true;
+}
+
+bool MuseGlimmerBackend::reinstate(std::string & error) {
+    if (!released_) return true;
+    if (!frozen_.valid || shards_.empty() || !backend_) {
+        error = "muse-glimmer: cannot reinstate without frozen layout";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto fail = [&](const std::string & why) {
+        error = "muse-glimmer: " + why;
+        std::fprintf(stderr, "[residency] %s\n", error.c_str());
+        if (batch_engine_) {
+            std::string ignore;
+            (void)batch_engine_->release_device_state(ignore);
+        }
+        release_all_device_state();
+        released_ = true;
+        return false;
+    };
+
+    if (!load_muse_glimmer_model_sharded(cfg_.model_path, shard_specs(), w_)) {
+        return fail(std::string("reload failed: ") + luce_last_error());
+    }
+    bool geom_ok = (w_.n_layer == frozen_.n_layer &&
+                    w_.n_embd == frozen_.n_embd &&
+                    w_.head_dim == frozen_.head_dim &&
+                    w_.n_head_kv == frozen_.n_head_kv &&
+                    w_.swa_window == frozen_.swa_window &&
+                    (int)w_.layers.size() == frozen_.n_layer &&
+                    (int)frozen_.layer_is_swa.size() == frozen_.n_layer);
+    for (int il = 0; geom_ok && il < frozen_.n_layer; ++il) {
+        if (w_.layers[(size_t)il].is_swa != (frozen_.layer_is_swa[(size_t)il] != 0)) {
+            geom_ok = false;
+        }
+    }
+    if (!geom_ok) {
+        return fail("reloaded model geometry does not match frozen layout");
+    }
+    w_.compute_type = frozen_.compute_type;
+    for (auto & sh : shards_) {
+        if (sh && sh->backend) ggml_backend_synchronize(sh->backend);
+    }
+    const auto t_weights = std::chrono::steady_clock::now();
+
+    if (frozen_.paged) {
+        if (frozen_.has_draft && !load_decode_draft(/*reinstate_mode=*/true)) {
+            return fail("draft reload failed");
+        }
+        if (!allocate_paged_cache(/*reinstate_mode=*/true)) {
+            return fail("paged cache allocation failed");
+        }
+        std::string eng_err;
+        if (!batch_engine_ || !batch_engine_->reinstate_device_state(eng_err)) {
+            return fail(eng_err.empty() ? "batch engine reinstate failed" : eng_err);
+        }
+    } else {
+        if (!create_muse_glimmer_cache_sharded(
+                shard_specs(), w_, frozen_.max_ctx, cache_,
+                std::max(cfg_.chunk, 2048),
+                frozen_.swa_cap,
+                frozen_.serial_type_swa,
+                frozen_.serial_type_global)) {
+            return fail("cache creation failed");
+        }
+        if (frozen_.has_draft && !load_decode_draft(/*reinstate_mode=*/true)) {
+            return fail("draft reload failed");
+        }
+    }
+    const auto t_cache = std::chrono::steady_clock::now();
+
+    if (frozen_.has_vision && !load_vision()) {
+        return fail("vision projector reload failed");
+    }
+
+    released_ = false;
+    const auto t_end = std::chrono::steady_clock::now();
+    auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+    std::printf("[residency] muse-glimmer reinstated %zu GPU(s) in %.2f s "
+                "(weights %.2f s, cache/draft %.2f s, vision %.2f s)\n",
+                all_gpus().size(), secs(t0, t_end), secs(t0, t_weights),
+                secs(t_weights, t_cache), secs(t_cache, t_end));
+    std::fflush(stdout);
+    return true;
+}
+
 // ── Draft load / free ──────────────────────────────────────────────────
 
-bool MuseGlimmerBackend::load_decode_draft() {
+bool MuseGlimmerBackend::load_decode_draft(bool reinstate_mode) {
     if (!cfg_.draft_path) return false;
     if (draft_backend_ && cache_.target_feat) {
         draft_parked_ = false;
@@ -1197,7 +1686,9 @@ bool MuseGlimmerBackend::load_decode_draft() {
     }
 
     const int last_gpu = shards_.empty() ? cfg_.device.gpu : shards_.back()->gpu;
-    const int draft_gpu = (cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : last_gpu;
+    const int draft_gpu = (reinstate_mode && frozen_.draft_gpu >= 0)
+        ? frozen_.draft_gpu
+        : ((cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : last_gpu);
     draft_backend_ = nullptr;
     owns_draft_backend_ = false;
     if (draft_gpu == last_gpu && backend_) {
@@ -1231,9 +1722,44 @@ bool MuseGlimmerBackend::load_decode_draft() {
         return false;
     }
 
+    if (!dw_.fc || w_.n_embd <= 0 || dw_.fc->ne[0] <= 0 || (dw_.fc->ne[0] % w_.n_embd) != 0) {
+        std::fprintf(stderr, "[muse-glimmer] draft missing valid fc projection\n");
+        free_decode_draft();
+        return false;
+    }
+
     const int draft_hidden = (int)dw_.fc->ne[1];
     const int fc_in = (int)dw_.fc->ne[0];
     const int n_capture = fc_in / w_.n_embd;
+    const int attn_in_dim = (dw_.n_layer > 0 && dw_.layers[0].wq)
+        ? (int)dw_.layers[0].wq->ne[0] : draft_hidden;
+
+    if (reinstate_mode) {
+        const std::vector<int> resolved_ids = dw_.capture_layer_ids.empty()
+            ? derive_capture_layer_ids(w_.n_layer, n_capture)
+            : dw_.capture_layer_ids;
+        const bool ids_match = resolved_ids.size() == (size_t)n_capture &&
+                               (frozen_.capture_layer_ids.empty() ||
+                                resolved_ids == frozen_.capture_layer_ids);
+        if (draft_hidden != frozen_.n_embd || attn_in_dim != frozen_.n_embd ||
+            n_capture != frozen_.n_capture_layers || !ids_match) {
+            std::fprintf(stderr,
+                "[muse-glimmer] reinstate: reloaded draft geometry (fc_hidden=%d attn_in=%d capture=%d ids=%zu) "
+                "does not match frozen layout (hidden=%d capture=%d)\n",
+                draft_hidden, attn_in_dim, n_capture, resolved_ids.size(),
+                frozen_.n_embd, frozen_.n_capture_layers);
+            free_decode_draft();
+            return false;
+        }
+    } else {
+        if (!dw_.capture_layer_ids.empty() && dw_.capture_layer_ids.size() != (size_t)n_capture) {
+            std::fprintf(stderr,
+                "[muse-glimmer] draft capture_layer_ids count (%zu) != fc capture count (%d)\n",
+                dw_.capture_layer_ids.size(), n_capture);
+            free_decode_draft();
+            return false;
+        }
+    }
 
     if (draft_hidden != dw_.n_embd) {
         std::printf("[muse-glimmer] draft: overriding n_embd %d -> %d\n",
@@ -1250,12 +1776,17 @@ bool MuseGlimmerBackend::load_decode_draft() {
         }
     }
     dw_.n_target_layers = n_capture;
-    // DFlash2 drafters use NEOX (split-half) RoPE, the DraftWeights default:
-    // forcing the target's NORMAL RoPE on the drafter halves acceptance
-    // (measured on the R9700: 26% vs 46% mean, 20% vs 70% on predictable
-    // text). Keep NEOX; LUCE_MUSE_DRAFT_NORMAL=1 selects NORMAL for A/B.
-    dw_.rope_neox = std::getenv("LUCE_MUSE_DRAFT_NORMAL") == nullptr;
-    if (std::getenv("LUCE_MUSE_NO_CONV")) dw_.conv_kernel_size = 0;
+    if (reinstate_mode) {
+        dw_.rope_neox = frozen_.draft_rope_neox;
+        if (frozen_.draft_no_conv) dw_.conv_kernel_size = 0;
+    } else {
+        // DFlash2 drafters use NEOX (split-half) RoPE, the DraftWeights default:
+        // forcing the target's NORMAL RoPE on the drafter halves acceptance
+        // (measured on the R9700: 26% vs 46% mean, 20% vs 70% on predictable
+        // text). Keep NEOX; LUCE_MUSE_DRAFT_NORMAL=1 selects NORMAL for A/B.
+        dw_.rope_neox = std::getenv("LUCE_MUSE_DRAFT_NORMAL") == nullptr;
+        if (std::getenv("LUCE_MUSE_NO_CONV")) dw_.conv_kernel_size = 0;
+    }
     // Muse Glimmer's DFlash2 drafter was trained with mask token 201818 and
     // its GGUF carries no dflash.mask_token_id metadata.
     dw_.mask_token_id = 201818;
@@ -1274,13 +1805,22 @@ bool MuseGlimmerBackend::load_decode_draft() {
     // DFlash2 draft block width. The GGUF's trained block is 16; the default keeps it.
     // LUCE_MUSE_BLOCK_SIZE overrides it (valid range 1..32).
     // Verify width is capped separately by LUCE_MUSE_VERIFY_WIDTH.
-    {
+    if (reinstate_mode) {
+        if (frozen_.draft_block_size > 0 && frozen_.draft_block_size <= 32) {
+            dw_.block_size = frozen_.draft_block_size;
+        }
+    } else {
         const int b = std::getenv("LUCE_MUSE_BLOCK_SIZE")
             ? std::atoi(std::getenv("LUCE_MUSE_BLOCK_SIZE")) : 16;
         if (b > 0 && b <= 32) dw_.block_size = b;
     }
 
     if (cfg_.paged_attention) {
+        if (reinstate_mode && frozen_.paged_has_spec && draft_backend_ != backend_) {
+            std::fprintf(stderr, "[muse-glimmer] reinstate: draft backend does not match target\n");
+            free_decode_draft();
+            return false;
+        }
         draft_parked_ = false;
         std::printf("[muse-glimmer] paged spec-decode drafter ready: capture_layers=%d block=%d\n",
                     n_capture, dw_.block_size);
@@ -1288,21 +1828,28 @@ bool MuseGlimmerBackend::load_decode_draft() {
     }
 
     constexpr int TARGET_FEAT_CAP = 4096;
-    const int feat_cap = std::min(cfg_.device.max_ctx, TARGET_FEAT_CAP);
+    const int feat_cap = (reinstate_mode && frozen_.serial_feat_cap > 0)
+        ? frozen_.serial_feat_cap
+        : std::min(cfg_.device.max_ctx, TARGET_FEAT_CAP);
+    const ggml_type feat_type_override = reinstate_mode ? frozen_.feat_type : GGML_TYPE_COUNT;
     if (!create_muse_glimmer_target_feat(backend_, cache_, n_capture,
-                                         w_.n_embd, feat_cap)) {
+                                         w_.n_embd, feat_cap, feat_type_override)) {
         std::fprintf(stderr, "[muse-glimmer] target_feat alloc failed\n");
         free_decode_draft();
         return false;
     }
     // Capture ids used by the target graph.
-    if (dw_.capture_layer_ids.empty()) {
+    if (reinstate_mode && !frozen_.capture_layer_ids.empty()) {
+        cache_.capture_layer_ids = frozen_.capture_layer_ids;
+    } else if (dw_.capture_layer_ids.empty()) {
         cache_.capture_layer_ids = derive_capture_layer_ids(w_.n_layer, n_capture);
     } else {
         cache_.capture_layer_ids = dw_.capture_layer_ids;
     }
 
-    const int mirror_cap = std::min(cfg_.draft_ctx_max, feat_cap);
+    const int mirror_cap = (reinstate_mode && frozen_.mirror_cap > 0)
+        ? frozen_.mirror_cap
+        : std::min(cfg_.draft_ctx_max, feat_cap);
     if (draft_gpu == last_gpu && cache_.target_feat) {
         // Same GPU: share target_feat directly to avoid duplicate ring + sync copies.
         feature_mirror_ = {};
@@ -1335,6 +1882,8 @@ bool MuseGlimmerBackend::load_decode_draft() {
 
 void MuseGlimmerBackend::free_decode_draft() {
     clear_step_graphs();
+    dflash2_selector_cache_.release();
+    dflash2_selector_graph_release(draft_backend_);
     if (batch_engine_) batch_engine_->release_draft_graphs();
     free_paged_target_feat();
     draft_kv_free(draft_kv_);
@@ -1352,9 +1901,22 @@ void MuseGlimmerBackend::free_decode_draft() {
     if (cache_.feat_ctx) { ggml_free(cache_.feat_ctx); cache_.feat_ctx = nullptr; }
     cache_.target_feat = nullptr;
     cache_.target_feat_cap = 0;
-    if (dw_.ctx) free_draft_weights(dw_);
+    if (dw_.ctx || dw_.buf || dw_.stack_buf || dw_.selector.cb_buf) {
+        free_draft_weights(dw_);
+    }
+    dw_ = DraftWeights{};
     if (draft_backend_) {
         if (owns_draft_backend_) {
+            if (ggml_backend_is_cuda(draft_backend_)) {
+                const int last_gpu = shards_.empty() ? cfg_.device.gpu : shards_.back()->gpu;
+                const int draft_gpu = (frozen_.has_draft && frozen_.draft_gpu >= 0)
+                    ? frozen_.draft_gpu
+                    : ((cfg_.draft_gpu >= 0) ? cfg_.draft_gpu : last_gpu);
+                release_muse_glimmer_gpu_thread_scratch(draft_gpu);
+                ggml_backend_cuda_release_device(draft_backend_);
+            } else {
+                ggml_backend_synchronize(draft_backend_);
+            }
             ggml_backend_free(draft_backend_);
         }
         draft_backend_ = nullptr;
@@ -2169,7 +2731,12 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
             for (int i = 0; i < draft_ctx + q_len; i++) pos_k[i] = i;
             ggml_backend_tensor_set(draft_sg.positions, pos_q.data(), 0, sizeof(int32_t) * pos_q.size());
             ggml_backend_tensor_set(draft_sg.positions_k, pos_k.data(), 0, sizeof(int32_t) * pos_k.size());
-            if (ggml_backend_graph_compute(draft_backend_, draft_sg.gf) != GGML_STATUS_SUCCESS) return false;
+            ggml_status st;
+            {
+                ScopedCudaGraphOverrides graph_scope(/*disable_graphs=*/true);
+                st = ggml_backend_graph_compute(draft_backend_, draft_sg.gf);
+            }
+            if (st != GGML_STATUS_SUCCESS) return false;
             draft_hidden_t = draft_sg.hidden_states;
             ensure_local_hidden();
         }
@@ -2448,6 +3015,10 @@ void MuseGlimmerBackend::retry_pending_unpark() {
 GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
                                                   const DaemonIO & io) {
     GenerateResult result;
+    if (released_) {
+        result.fail(GenerateErrorCode::ModelParked, "muse-glimmer target is released");
+        return result;
+    }
     retry_pending_unpark();
     if (parked_) { result.fail(GenerateErrorCode::ModelParked); return result; }
 
@@ -2501,6 +3072,10 @@ GenerateResult MuseGlimmerBackend::generate_impl(const GenerateRequest & req,
 GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
         int slot, const GenerateRequest & req, const DaemonIO & io) {
     GenerateResult result;
+    if (released_) {
+        result.fail(GenerateErrorCode::ModelParked, "muse-glimmer target is released");
+        return result;
+    }
     retry_pending_unpark();
     if (parked_) {
         result.fail(GenerateErrorCode::ModelParked, "muse-glimmer target is parked");
@@ -2680,7 +3255,7 @@ GenerateResult MuseGlimmerBackend::restore_and_generate_impl(
 // ── Snapshots ──────────────────────────────────────────────────────────
 
 bool MuseGlimmerBackend::snapshot_save(int slot) {
-    if (parked_) return false;
+    if (parked_ || released_) return false;
     if (slot < 0 || slot >= PREFIX_SLOTS) return false;
     if (live_slot_ >= 0 && live_slot_ != slot) snapshot_flush_deferred();
 
@@ -2819,11 +3394,29 @@ bool MuseGlimmerBackend::snapshot_save(int slot) {
 }
 
 bool MuseGlimmerBackend::snapshot_save_deferred(int slot) {
-    if (parked_ || slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (parked_ || released_ || slot < 0 || slot >= PREFIX_SLOTS) return false;
     if (cache_.cur_pos <= 0 || cache_.cur_pos > cache_.max_ctx) return false;
     if (live_slot_ >= 0 && live_slot_ != slot) snapshot_flush_deferred();
     snapshot_free(slot);
     live_slot_ = slot;
+    return true;
+}
+
+bool MuseGlimmerBackend::flush_deferred_snapshot_checked() {
+    const int slot = live_slot_;
+    if (slot < 0) return true;
+    live_slot_ = -1;
+    bool ok = false;
+    try {
+        ok = snapshot_save(slot);
+    } catch (...) {
+        snapshot_free(slot);
+        ok = false;
+    }
+    if (!ok) {
+        live_slot_ = slot;
+        return false;
+    }
     return true;
 }
 
@@ -2834,6 +3427,36 @@ void MuseGlimmerBackend::snapshot_flush_deferred() {
 }
 
 size_t MuseGlimmerBackend::snapshot_bytes_estimate(int tokens) const {
+    if (tokens <= 0) return 0;
+    const bool use_frozen = released_ || w_.layers.empty() ||
+        (!paged_cache_.active && !cache_.buf && frozen_.valid);
+    if (use_frozen) {
+        if (!frozen_.valid || frozen_.n_layer <= 0 || frozen_.max_ctx <= 0) return 0;
+        const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, frozen_.max_ctx));
+        const int swa_cap = frozen_.paged
+            ? frozen_.paged_swa_ring_tokens
+            : (frozen_.swa_cap > 0 ? frozen_.swa_cap : frozen_.max_ctx);
+        const int64_t swa_rows = frozen_.swa_window > 0
+            ? std::min<int64_t>(clamped, std::min(frozen_.swa_window, swa_cap))
+            : std::min<int64_t>(clamped, swa_cap);
+        size_t total = (size_t)kMuseSnapMetaElems * sizeof(int32_t);
+        for (int il = 0; il < frozen_.n_layer; ++il) {
+            const bool is_swa = (il < (int)frozen_.layer_is_swa.size())
+                ? (frozen_.layer_is_swa[(size_t)il] != 0) : (il % 4 != 3);
+            const ggml_type t = frozen_.paged
+                ? (is_swa ? frozen_.paged_type_swa : frozen_.paged_type_full)
+                : (is_swa ? frozen_.serial_type_swa : frozen_.serial_type_global);
+            const size_t row_bytes = ggml_row_size(t, (int64_t)frozen_.head_dim * frozen_.n_head_kv);
+            total += 2 * row_bytes * (size_t)std::max<int64_t>(1, is_swa ? swa_rows : clamped);
+        }
+        if (frozen_.has_draft && !frozen_.paged && frozen_.serial_feat_cap > 0 && frozen_.n_capture_layers > 0) {
+            const int64_t feat_rows = std::max<int64_t>(1, std::min<int64_t>(clamped, frozen_.serial_feat_cap));
+            const size_t feat_rb = ggml_row_size(
+                frozen_.feat_type, (int64_t)frozen_.n_capture_layers * frozen_.n_embd);
+            total += (size_t)feat_rows * feat_rb;
+        }
+        return total;
+    }
     const bool paged = paged_cache_.active;
     const int max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
     const int n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
@@ -2862,6 +3485,36 @@ size_t MuseGlimmerBackend::snapshot_bytes_estimate(int tokens) const {
 }
 
 size_t MuseGlimmerBackend::snapshot_state_bytes_estimate(int tokens) const {
+    if (tokens <= 0) return 0;
+    const bool use_frozen = released_ || w_.layers.empty() ||
+        (!paged_cache_.active && !cache_.buf && frozen_.valid);
+    if (use_frozen) {
+        if (!frozen_.valid || frozen_.n_layer <= 0 || frozen_.max_ctx <= 0) return 0;
+        const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(tokens, frozen_.max_ctx));
+        const int swa_cap = frozen_.paged
+            ? frozen_.paged_swa_ring_tokens
+            : (frozen_.swa_cap > 0 ? frozen_.swa_cap : frozen_.max_ctx);
+        const int64_t swa_rows = frozen_.swa_window > 0
+            ? std::min<int64_t>(clamped, std::min(frozen_.swa_window, swa_cap))
+            : std::min<int64_t>(clamped, swa_cap);
+        size_t total = (size_t)kMuseSnapMetaElems * sizeof(int32_t);
+        for (int il = 0; il < frozen_.n_layer; ++il) {
+            const bool is_swa = (il < (int)frozen_.layer_is_swa.size())
+                ? (frozen_.layer_is_swa[(size_t)il] != 0) : (il % 4 != 3);
+            const ggml_type t = frozen_.paged
+                ? (is_swa ? frozen_.paged_type_swa : frozen_.paged_type_full)
+                : (is_swa ? frozen_.serial_type_swa : frozen_.serial_type_global);
+            const size_t row_bytes = ggml_row_size(t, (int64_t)frozen_.head_dim * frozen_.n_head_kv);
+            total += 2 * row_bytes * (size_t)std::max<int64_t>(1, is_swa ? swa_rows : 1);
+        }
+        if (frozen_.has_draft && !frozen_.paged && frozen_.serial_feat_cap > 0 && frozen_.n_capture_layers > 0) {
+            const int64_t feat_rows = std::max<int64_t>(1, std::min<int64_t>(clamped, frozen_.serial_feat_cap));
+            const size_t feat_rb = ggml_row_size(
+                frozen_.feat_type, (int64_t)frozen_.n_capture_layers * frozen_.n_embd);
+            total += (size_t)feat_rows * feat_rb;
+        }
+        return total;
+    }
     const bool paged = paged_cache_.active;
     const int max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
     const int n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
@@ -2908,7 +3561,7 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
         return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
     };
     uint64_t allocated = 0;
-    if (paged_cache_.active && paged_cache_.buf) {
+    if (!released_ && paged_cache_.active && paged_cache_.buf) {
         report.available = true;
         report.cache.host = ggml_backend_buffer_is_host(paged_cache_.buf);
         report.cache.capacity_tokens = paged_cache_.max_ctx;
@@ -2920,7 +3573,7 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
         if (paged_cache_.feat_buf) {
             allocated += ggml_backend_buffer_get_size(paged_cache_.feat_buf);
         }
-    } else if (!paged_cache_.active && !cache_.shard_bufs.empty() && cache_.shard_bufs.front()) {
+    } else if (!released_ && !paged_cache_.active && !cache_.shard_bufs.empty() && cache_.shard_bufs.front()) {
         report.available = true;
         report.cache.host = ggml_backend_buffer_is_host(cache_.shard_bufs.front());
         report.cache.capacity_tokens = cache_.max_ctx;
@@ -2974,6 +3627,13 @@ ModelBackend::MemoryReport MuseGlimmerBackend::memory_report() const {
                                     ggml_backend_buffer_get_size(snap.buf),
                                     ggml_backend_buffer_is_host(snap.buf),
                                     host_copy_bytes, -1});
+    }
+    if (batch_engine_) {
+        std::vector<MuseGlimmerBatchEngine::PrefixSnapshotReport> prefix_reports;
+        batch_engine_->append_prefix_snapshot_reports(prefix_reports);
+        for (const auto & pr : prefix_reports) {
+            report.snapshots.push_back({pr.slot, pr.tokens, pr.bytes, pr.host, 0});
+        }
     }
     return report;
 }
@@ -3040,9 +3700,10 @@ void MuseGlimmerBackend::snapshot_drop_displaced(int slot) {
 bool MuseGlimmerBackend::snapshot_adopt(int slot, ggml_context * ctx,
                                          ggml_backend_buffer_t buf, int cur_pos,
                                          int32_t last_tok) {
-    if (slot < 0 || slot >= PREFIX_SLOTS || !ctx || !buf ||
+    if (parked_ || released_ || slot < 0 || slot >= PREFIX_SLOTS || !ctx || !buf ||
         !ggml_backend_buffer_is_host(buf) || cur_pos <= 0) return false;
     const bool paged = paged_cache_.active;
+    if ((paged && !paged_cache_.buf) || (!paged && !cache_.buf)) return false;
     const int active_max_ctx = paged ? paged_cache_.max_ctx : cache_.max_ctx;
     const int active_n_layer = paged ? paged_cache_.n_layer : cache_.n_layer;
     if (active_max_ctx <= 0 || active_n_layer <= 0 || cur_pos > active_max_ctx) return false;
@@ -3275,6 +3936,9 @@ bool MuseGlimmerBackend::handle_compress(const std::string & line,
 
 void MuseGlimmerBackend::shutdown() {
     clear_step_graphs();
+    dflash2_selector_cache_.release();
+    pinned_xfer_.release();
+    muse_compact_release_device_state();
     if (batch_engine_) {
         batch_engine_->release_draft_graphs();
         batch_engine_->release_target_graphs();
@@ -3287,6 +3951,8 @@ void MuseGlimmerBackend::shutdown() {
     vision_embed_index_.clear();
     vision_.reset();
     if (vision_backend_owned_ && vision_backend_) {
+        ggml_backend_synchronize(vision_backend_);
+        if (ggml_backend_is_cuda(vision_backend_)) ggml_backend_cuda_trim_pool(vision_backend_);
         ggml_backend_free(vision_backend_);
     }
     vision_backend_ = nullptr;
@@ -3303,6 +3969,8 @@ void MuseGlimmerBackend::shutdown() {
     snap_backend_ = nullptr;
     for (auto & sh : shards_) {
         if (sh && sh->backend) {
+            ggml_backend_synchronize(sh->backend);
+            if (ggml_backend_is_cuda(sh->backend)) ggml_backend_cuda_trim_pool(sh->backend);
             ggml_backend_free(sh->backend);
             sh->backend = nullptr;
         }

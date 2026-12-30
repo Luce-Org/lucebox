@@ -1,6 +1,7 @@
 #include "nemochonk_hot.h"
 #include "nemochonk_internal.h"
 
+#include "common/parallel_upload.h"
 #include "common/platform_env.h"
 #include "ggml-cuda.h"
 
@@ -53,7 +54,12 @@ NemochonkHotSet::~NemochonkHotSet() {
     if (ctx_) ggml_free(ctx_);
 }
 
-bool NemochonkHotSet::init(ggml_backend_t target, const NemoChonkWeights & w, uint64_t budget) {
+size_t NemochonkHotSet::device_bytes() const {
+    return buf_ ? ggml_backend_buffer_get_size(buf_) : 0;
+}
+
+bool NemochonkHotSet::init(ggml_backend_t target, const NemoChonkWeights & w, uint64_t budget,
+                           int fixed_slots) {
     n_layer_ = w.n_layer;
     n_expert_ = w.n_expert;
     n_expert_used_ = w.n_expert_used;
@@ -72,14 +78,18 @@ bool NemochonkHotSet::init(ggml_backend_t target, const NemoChonkWeights & w, ui
     // Leave small overhead for lut_all_ / hist_all_ and tensor alignment.
     const uint64_t meta_bytes = (uint64_t) n_layer_ * (uint64_t) n_expert_ * 2 * sizeof(int32_t) +
                                 (uint64_t) n_split_layers_ * 4096;
-    if (budget <= meta_bytes) return false;
-    slots = (int) std::min<uint64_t>((budget - meta_bytes) / per_slot, (uint64_t) w.n_expert);
-    if (const char * env_slots = std::getenv("NEMOCHONK_EP_SLOTS")) {
-        if (env_slots[0]) {
-            char * end = nullptr;
-            const long v = std::strtol(env_slots, &end, 10);
-            if (end != env_slots && *end == '\0' && v > 0) {
-                slots = std::min(slots, (int) v);
+    if (fixed_slots > 0) {
+        slots = std::min(fixed_slots, w.n_expert);
+    } else {
+        if (budget <= meta_bytes) return false;
+        slots = (int) std::min<uint64_t>((budget - meta_bytes) / per_slot, (uint64_t) w.n_expert);
+        if (const char * env_slots = std::getenv("NEMOCHONK_EP_SLOTS")) {
+            if (env_slots[0]) {
+                char * end = nullptr;
+                const long v = std::strtol(env_slots, &end, 10);
+                if (end != env_slots && *end == '\0' && v > 0) {
+                    slots = std::min(slots, (int) v);
+                }
             }
         }
     }
@@ -109,7 +119,7 @@ bool NemochonkHotSet::init(ggml_backend_t target, const NemoChonkWeights & w, ui
         hist[(size_t) il] = ggml_view_1d(ctx_, hist_all_, w.n_expert, (size_t) il * hist_all_->nb[1]);
     }
 
-    buf_ = ggml_backend_alloc_ctx_tensors(ctx_, target);
+    buf_ = alloc_ctx_tensors_with_kfd_retry(ctx_, target);
     if (!buf_) return false;
     ggml_backend_buffer_clear(buf_, 0);
 
