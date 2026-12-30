@@ -1865,7 +1865,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            return false;
+        }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
@@ -3177,6 +3179,24 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
 
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+}
+
+void ggml_backend_sched_set_shared_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buf) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(!sched->is_alloc);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    if (backend_index >= 0 && backend_index < sched->n_backends) {
+        ggml_gallocr_set_external_buffer(sched->galloc, backend_index, buf);
+    }
+}
+
+size_t ggml_backend_sched_get_required_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    if (backend_index < 0 || backend_index >= sched->n_backends) {
+        return 0;
+    }
+    return ggml_gallocr_get_required_buffer_size(sched->galloc, backend_index);
 }
 
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {

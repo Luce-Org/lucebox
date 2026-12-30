@@ -182,9 +182,22 @@ public:
     // Hashes `count` tokens at positions first_pos.. of the sequence whose
     // context is `ctx` (recording them there), reads the rows of every Engram
     // layer and decodes them into keys[n_layers][count][key_floats()]. Fails
-    // when `ctx` does not hold the tokens before first_pos.
+    // when `ctx` does not hold the tokens before first_pos. When
+    // `on_layer_ready` is set, invokes it right after each layer's rows are
+    // written into `keys`.
     bool prepare(DeepSeek4EngramTokens & ctx, const int32_t * tokens, int first_pos,
-                 size_t count, float * keys, std::string * err) const;
+                 size_t count, float * keys, std::string * err,
+                 void (*on_layer_ready)(void *, int) = nullptr, void * on_layer_user = nullptr) const;
+    // Batch-prepares `lanes` independent paged (slot, position, token) lanes:
+    // hashes all active lanes in chronological order, issues fadvise(WILLNEED)
+    // across all Engram layers before waiting, and reads each layer's rows in
+    // one sorted, deduplicated parallel pass. Inactive lanes (slots[l] < 0)
+    // are zero-filled. Output layout: keys[n_layers][lanes][key_floats()].
+    bool prepare_paged(std::vector<DeepSeek4EngramTokens> & slot_ctxs,
+                       const int32_t * slots, const int64_t * positions,
+                       const int32_t * tokens, size_t lanes,
+                       float * keys, std::string * err,
+                       void (*on_layer_ready)(void *, int) = nullptr, void * on_layer_user = nullptr) const;
     // The rows of Engram layer index `layer` alone, for the same arguments,
     // into keys[count][key_floats()] (prepare's block for that layer); the
     // tokens are not recorded in `ctx`.
