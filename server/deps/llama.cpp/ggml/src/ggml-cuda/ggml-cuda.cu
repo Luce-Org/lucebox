@@ -1237,6 +1237,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t trim() override {
         return 0;
     }
+
+    size_t mapped_bytes() const override {
+        return pool_size;
+    }
 };
 #endif // defined(GGML_USE_VMM)
 
@@ -1253,8 +1257,11 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 // destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error
 // this lock is used to ensure that no cuBLAS handle is destroyed while a graph is being captured
 
-#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+#if defined(GGML_USE_HIP)
+static void ggml_cuda_flush_peer_copies_of(const ggml_backend_cuda_context * ctx);
+#if defined(USE_CUDA_GRAPH)
 static void ggml_cuda_tail_realize(ggml_backend_cuda_context * ctx, const ggml_cuda_copy_desc * descs, int n);
+#endif
 #endif
 
 void ggml_cuda_capture_quiesce_enter() {
@@ -1273,6 +1280,11 @@ void ggml_cuda_capture_quiesce_exit() {
         ggml_cuda_lock_cv.notify_all();
     }
 }
+
+struct ggml_cuda_capture_quiesce_guard {
+    ggml_cuda_capture_quiesce_guard()  { ggml_cuda_capture_quiesce_enter(); }
+    ~ggml_cuda_capture_quiesce_guard() { ggml_cuda_capture_quiesce_exit(); }
+};
 
 extern "C" void ggml_backend_cuda_set_lutvq_pre_launch_test_hook(void (*hook)(void *), void * user_data) {
     g_lutvq_pre_launch_hook_ctx.store(user_data, std::memory_order_release);
@@ -1296,37 +1308,181 @@ static void ggml_cuda_hold_store(int * flag, int value) {
     *(volatile int *) flag = value;
 }
 
-ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+static std::mutex ggml_cuda_live_ctxs_mutex;
+static std::vector<ggml_backend_cuda_context *> ggml_cuda_live_ctxs;
+
+static bool ggml_cuda_has_other_active_context_locked(const ggml_backend_cuda_context * self, int dev) {
+    for (const ggml_backend_cuda_context * other : ggml_cuda_live_ctxs) {
+        if (other != self && other->uses_device_locked(dev)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_backend_cuda_context::mark_device_active_locked() {
+    if (device_released.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        device_released.store(false, std::memory_order_release);
+    }
+}
+
+ggml_cuda_pool & ggml_backend_cuda_context::pool(int dev) {
+    if (pools[dev][curr_stream_no] == nullptr) {
+        {
+            std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+            device_released.store(false, std::memory_order_release);
+        }
+        auto created = new_pool_for_device(dev, curr_stream_no);
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        device_released.store(false, std::memory_order_release);
+        pools[dev][curr_stream_no] = std::move(created);
+    }
+    return *pools[dev][curr_stream_no];
+}
+
+ggml_cuda_pool & ggml_backend_cuda_context::pool() {
+    return pool(device);
+}
+
+static void ggml_cuda_release_device_globals_if_last(const ggml_backend_cuda_context * self, int dev) {
+    // Release device-wide caches, default mempool, and synchronize the device
+    // under BOTH capture quiescence and ggml_cuda_live_ctxs_mutex so no
+    // released sibling can reactivate mid-cleanup (mark_device_active_locked
+    // acquires ggml_cuda_live_ctxs_mutex before resuming GPU use).
+    ggml_cuda_capture_quiesce_guard quiesce;
+    std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+    if (ggml_cuda_has_other_active_context_locked(self, dev)) {
+        return;
+    }
+#if defined(GGML_USE_HIP)
+    ggml_cuda_mmb_release_context(dev, nullptr, /*release_shadows=*/true);
+#endif
+    ggml_cuda_rope_release_device(dev);
+    ggml_cuda_topk_rows_release_device(dev);
+
+    ggml_cuda_set_device(dev);
+#if defined(GGML_USE_HIP)
+    hipMemPool_t default_pool = nullptr;
+    if (hipDeviceGetDefaultMemPool(&default_pool, dev) == hipSuccess && default_pool != nullptr) {
+        (void) hipMemPoolTrimTo(default_pool, 0);
+    }
+#elif CUDART_VERSION >= 11020
+    cudaMemPool_t default_pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&default_pool, dev) == cudaSuccess && default_pool != nullptr) {
+        (void) cudaMemPoolTrimTo(default_pool, 0);
+    }
+#endif
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+cudaStream_t ggml_backend_cuda_context::create_stream_locked(int dev, int stream_no) {
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        device_released.store(false, std::memory_order_release);
+    }
+    cudaStream_t created = nullptr;
+    ggml_cuda_set_device(dev);
+    if (low_priority_streams) {
+        CUDA_CHECK(cudaStreamCreateWithPriority(
+            &created, cudaStreamNonBlocking, stream_priority));
+    } else {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking));
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+    device_released.store(false, std::memory_order_release);
+    streams[dev][stream_no] = created;
+    return created;
+}
+
+cublasHandle_t ggml_backend_cuda_context::create_cublas_handle_locked(int dev) {
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        device_released.store(false, std::memory_order_release);
+    }
+    cublasHandle_t created = nullptr;
+    ggml_cuda_set_device(dev);
+    CUBLAS_CHECK(cublasCreate(&created));
+    CUBLAS_CHECK(cublasSetMathMode(created, CUBLAS_TF32_TENSOR_OP_MATH));
+    std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+    device_released.store(false, std::memory_order_release);
+    cublas_handles[dev] = created;
+    return created;
+}
+
+void ggml_backend_cuda_context::drain_runtime_state() {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_flush_peer_copies_of(this);
+#if defined(USE_CUDA_GRAPH)
     ggml_cuda_tail_realize(this, nullptr, 0);
-    if (tail_event != nullptr || !tail_retired.empty()) {
-        // A launched graph may still record tail_event, and a retired instance may still be queued.
+#endif
+#endif
+
+    if (hold_flag != nullptr) {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaStreamSynchronize(stream()));
+        ggml_cuda_hold_store(hold_flag, hold_issued);
+        hold_active = false;
+    }
+
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[i][j] != nullptr) {
+                ggml_cuda_set_device(i);
+                CUDA_CHECK(cudaStreamSynchronize(streams[i][j]));
+            }
+        }
+    }
+    if (side_copy_stream != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(side_copy_stream));
+    }
+    side_batch_pending = false;
+}
+
+size_t ggml_backend_cuda_context::destroy_runtime_state() {
+#ifdef USE_CUDA_GRAPH
+    if (!cuda_graphs.empty()) {
+        ggml_cuda_set_device(device);
+        cuda_graphs.clear();
+    }
+#if defined(GGML_USE_HIP)
+    if (!tail_retired.empty() || tail_event != nullptr) {
+        ggml_cuda_set_device(device);
     }
     for (cudaGraphExec_t e : tail_retired) {
         CUDA_CHECK(cudaGraphExecDestroy(e));
     }
     tail_retired.clear();
+    tail_clean_key = nullptr;
     if (tail_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(tail_event));
+        tail_event = nullptr;
     }
 #endif
-    // Memo entries own allocations from pools that are destroyed before the
-    // memo vectors by member destruction order. Release them while the pools
-    // are still alive, preserving VMM LIFO order, and BEFORE locking
-    // ggml_cuda_lock: when a legacy pool holds >= MAX_BUFFERS cached blocks,
-    // pool::free() enters ggml_cuda_capture_quiesce_enter(), which acquires
-    // ggml_cuda_lock (and excludes concurrent captures across cudaFree).
+#endif
+
+    // Memo entries own allocations from pools that are destroyed below.
+    // Release them while the pools are still alive, preserving VMM LIFO order,
+    // and BEFORE entering capture quiescence / pool teardown so a saturated
+    // legacy pool can free cleanly.
     while (!luce_glue_q8.empty()) {
         luce_glue_q8.pop_back();
     }
+    luce_glue_graph = nullptr;
+    luce_glue_node = -1;
     while (!luce_q8_memo.empty()) {
         luce_q8_memo.pop_back();
     }
 
-    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
-    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    ggml_cuda_capture_quiesce_guard quiesce;
+
+#if defined(GGML_USE_HIP)
+    // Release pool-backed MMB allocations owned by this context before its
+    // pools are destroyed; shared BF16 weight shadows are released separately
+    // once no other active context uses the device.
+    ggml_cuda_mmb_release_context(device, this, /*release_shadows=*/false);
+#endif
+
     if (ds4_hc_barrier != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ds4_hc_barrier));
@@ -1340,59 +1496,109 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (mmq_splitk_counters != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(mmq_splitk_counters));
+        mmq_splitk_counters = nullptr;
+    }
+    if (fattn_chunked != nullptr) {
+        ggml_cuda_fattn_chunked_free(fattn_chunked);
+        fattn_chunked = nullptr;
     }
 
 #if defined(GGML_HIP_DS4V_VISION)
-    if (vision_bias_workspace) {
+    if (vision_bias_workspace != nullptr) {
         ggml_cuda_set_device(device);
-        // The latest event follows every use of the shared workspace.
-        if (vision_bias_launches || vision_av_launches) CUDA_CHECK(cudaEventSynchronize(vision_bias_event));
+        if (vision_bias_event != nullptr && (vision_bias_launches || vision_av_launches)) {
+            CUDA_CHECK(cudaEventSynchronize(vision_bias_event));
+        }
         CUDA_CHECK(cudaFree(vision_bias_workspace));
-        CUDA_CHECK(cudaEventDestroy(vision_bias_event));
+        vision_bias_workspace = nullptr;
     }
-    if (vision_bias_handle) CUBLAS_CHECK(hipblasLtDestroy(vision_bias_handle));
+    if (vision_bias_event != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventDestroy(vision_bias_event));
+        vision_bias_event = nullptr;
+    }
+    if (vision_bias_handle != nullptr) {
+        ggml_cuda_set_device(device);
+        CUBLAS_CHECK(hipblasLtDestroy(vision_bias_handle));
+        vision_bias_handle = nullptr;
+    }
+    // DeepSeek4 admission treats (vision_bias_launches || vision_av_launches) as
+    // proof that the 76 MiB shared workspace is currently resident; clear both
+    // once the workspace is freed so admission reserves stay accurate.
+    vision_bias_launches = 0;
+    vision_av_launches = 0;
 #endif
+
+    concurrent_stream_context.reset();
+
     if (copy_event != nullptr) {
+        ggml_cuda_set_device(device);
         CUDA_CHECK(cudaEventDestroy(copy_event));
         copy_event = nullptr;
     }
     if (hold_flag != nullptr) {
         ggml_cuda_set_device(device);
-        ggml_cuda_hold_store(hold_flag, hold_issued);
-        CUDA_CHECK(cudaStreamSynchronize(stream()));
         CUDA_CHECK(cudaFreeHost(hold_flag));
-        CUDA_CHECK(cudaEventDestroy(hold_event));
         hold_flag = nullptr;
+    }
+    if (hold_event != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventDestroy(hold_event));
+        hold_event = nullptr;
+    }
+    hold_issued = 0;
+    hold_active = false;
+
+    if (side_f16_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(side_f16_buf));
+        side_f16_buf = nullptr;
+        side_f16_cap = 0;
     }
     if (side_copy_stream != nullptr) {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaStreamSynchronize(side_copy_stream));
-        if (side_f16_buf != nullptr) {
-            CUDA_CHECK(cudaFree(side_f16_buf));
-            side_f16_buf = nullptr;
-            side_f16_cap = 0;
-        }
         CUDA_CHECK(cudaStreamDestroy(side_copy_stream));
         CUDA_CHECK(cudaEventDestroy(side_copy_ready));
         CUDA_CHECK(cudaEventDestroy(side_copy_done));
         side_copy_stream = nullptr;
+        side_copy_ready = nullptr;
+        side_copy_done = nullptr;
     }
+
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
+                ggml_cuda_set_device(i);
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
+                streams[i][j] = nullptr;
             }
         }
         if (cublas_handles[i] != nullptr) {
+            ggml_cuda_set_device(i);
             CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
+            cublas_handles[i] = nullptr;
         }
     }
-    // Destroy device pools under ggml_cuda_lock (with lock_counter == 0) so
-    // cudaFree / cuMemUnmap cannot race with another backend's graph capture.
+
+    size_t freed = 0;
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-            pools[i][j].reset();
+            if (pools[i][j] != nullptr) {
+                freed += pools[i][j]->trim();
+                freed += pools[i][j]->mapped_bytes();
+                pools[i][j].reset();
+            }
         }
+    }
+
+    device_released.store(true, std::memory_order_release);
+    return freed;
+}
+
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    if (!device_released.load(std::memory_order_acquire)) {
+        drain_runtime_state();
+        destroy_runtime_state();
     }
 }
 
@@ -1687,9 +1893,6 @@ cudaError_t ggml_cuda_free_weight(void * ptr, int device) {
     }
     return cudaFree(ptr);
 }
-
-static std::mutex ggml_cuda_live_ctxs_mutex;
-static std::vector<ggml_backend_cuda_context *> ggml_cuda_live_ctxs;
 
 static void ggml_cuda_sync_stream_if_not_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -5983,26 +6186,42 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
     return cuda_ctx->name.c_str();
 }
 
-#if defined(GGML_USE_HIP)
-static void ggml_cuda_flush_peer_copies_of(const ggml_backend_cuda_context * ctx);
-#endif
-
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+    const int dev = cuda_ctx->device;
+    const bool was_released = cuda_ctx->device_released.load(std::memory_order_acquire);
 
+    // Drain streams while still visible in ggml_cuda_live_ctxs so concurrent
+    // tensor reads on this device synchronize pending writes before detachment.
+    if (!was_released) {
+        cuda_ctx->drain_runtime_state();
+    }
+
+    uint32_t used_mask = 0;
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        used_mask = cuda_ctx->active_devices_mask_locked();
         ggml_cuda_live_ctxs.erase(
             std::remove(ggml_cuda_live_ctxs.begin(), ggml_cuda_live_ctxs.end(), cuda_ctx),
             ggml_cuda_live_ctxs.end());
     }
 
-#if defined(GGML_USE_HIP)
-    ggml_cuda_flush_peer_copies_of(cuda_ctx);
-    // release cached BF16 conversions before the pool is destroyed (pool leak assert)
-    ggml_cuda_mmb_release_device(cuda_ctx->device);
-#endif
-
+    if (!was_released || used_mask != 0) {
+        if (!was_released && dev >= 0 && dev < 32) {
+            used_mask |= (1u << dev);
+        }
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+            if (used_mask & (1u << d)) {
+                ggml_cuda_gdn_replay_log_release_device(d);
+            }
+        }
+        cuda_ctx->destroy_runtime_state();
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+            if (used_mask & (1u << d)) {
+                ggml_cuda_release_device_globals_if_last(cuda_ctx, d);
+            }
+        }
+    }
     delete cuda_ctx;
     delete backend;
 }
@@ -6018,9 +6237,13 @@ static void ggml_cuda_flush_peer_copy_batch(const char * reason);
 
 void ggml_cuda_side_stream_init(ggml_backend_cuda_context * ctx) {
     if (!ctx->side_copy_stream) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&ctx->side_copy_stream, cudaStreamNonBlocking));
+        cudaStream_t side_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&side_stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&ctx->side_copy_ready, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ctx->side_copy_done, cudaEventDisableTiming));
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        ctx->device_released.store(false, std::memory_order_release);
+        ctx->side_copy_stream = side_stream;
     }
 }
 
@@ -6141,6 +6364,7 @@ static void ggml_cuda_tail_realize(ggml_backend_cuda_context * ctx, const ggml_c
 #endif // defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
 
 void ggml_cuda_backend_entry(ggml_backend_cuda_context * ctx) {
+    ctx->mark_device_active_locked();
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
     ggml_cuda_tail_realize(ctx, nullptr, 0);
     ctx->tail_clean_key = nullptr;
@@ -10821,8 +11045,13 @@ extern "C" size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
         return 0;
     }
 
-    ggml_backend_synchronize(backend);
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->device_released.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_backend_entry(cuda_ctx);
+    ggml_backend_synchronize(backend);
     const bool has_legacy_pool = ggml_cuda_has_legacy_pool(cuda_ctx);
 
 #ifdef USE_CUDA_GRAPH
@@ -10832,6 +11061,9 @@ extern "C" size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
         // those cached blocks can be returned to the driver.
         ggml_cuda_set_device(cuda_ctx->device);
         cuda_ctx->cuda_graphs.clear();
+#if defined(GGML_USE_HIP)
+        cuda_ctx->tail_clean_key = nullptr;
+#endif
     }
 #endif
 
@@ -10842,7 +11074,17 @@ extern "C" size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend) {
     }
     ggml_cuda_glue_q8_memo_clear(*cuda_ctx);
 #if defined(GGML_USE_HIP)
-    ggml_cuda_mmb_release_device(cuda_ctx->device); // MMB caches and the bf16 weight shadows keyed by weight address
+    // Release context-owned MMB pool buffers first (may return blocks to the
+    // legacy pool); then release shared BF16 weight shadows under capture
+    // quiescence and ggml_cuda_live_ctxs_mutex only if no sibling is active.
+    ggml_cuda_mmb_release_context(cuda_ctx->device, cuda_ctx, /*release_shadows=*/false);
+    {
+        ggml_cuda_capture_quiesce_guard quiesce;
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        if (!ggml_cuda_has_other_active_context_locked(cuda_ctx, cuda_ctx->device)) {
+            ggml_cuda_mmb_release_context(cuda_ctx->device, cuda_ctx, /*release_shadows=*/true);
+        }
+    }
 #endif
 
     size_t freed = 0;
@@ -10910,6 +11152,73 @@ extern "C" size_t ggml_backend_cuda_test_trim_pool_preserve_graphs(ggml_backend_
     return freed;
 }
 
+extern "C" size_t ggml_backend_cuda_release_device(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return 0;
+    }
+
+    if (ggml_backend_is_meta(backend)) {
+        size_t freed = 0;
+        const size_t n_backends = ggml_backend_meta_n_backends(backend);
+        for (size_t i = 0; i < n_backends; ++i) {
+            freed += ggml_backend_cuda_release_device(
+                ggml_backend_meta_simple_backend(backend, i));
+        }
+        return freed;
+    }
+
+    if (!ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    const int dev = cuda_ctx->device;
+
+    // Drain pending work while still visible in ggml_cuda_live_ctxs so
+    // concurrent tensor reads on this device synchronize pending writes.
+    cuda_ctx->drain_runtime_state();
+    // Always release the calling thread's own GDN replay-log commit stream
+    // (thread-local, not shared across worker threads).
+    ggml_cuda_gdn_replay_log_release_device(dev);
+
+    // Detach from ggml_cuda_live_ctxs across stream/event destruction so
+    // concurrent tensor reads never synchronize a stream being destroyed.
+    uint32_t used_mask = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    struct LiveCtxDetachGuard {
+        ggml_backend_cuda_context * ctx;
+        bool detached = false;
+        explicit LiveCtxDetachGuard(ggml_backend_cuda_context * c, uint32_t & mask) : ctx(c) {
+            std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+            mask |= ctx->active_devices_mask_locked();
+            auto it = std::remove(ggml_cuda_live_ctxs.begin(), ggml_cuda_live_ctxs.end(), ctx);
+            if (it != ggml_cuda_live_ctxs.end()) {
+                ggml_cuda_live_ctxs.erase(it, ggml_cuda_live_ctxs.end());
+                detached = true;
+            }
+        }
+        ~LiveCtxDetachGuard() {
+            if (detached) {
+                std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+                ggml_cuda_live_ctxs.push_back(ctx);
+            }
+        }
+    } live_detach(cuda_ctx, used_mask);
+
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+        if (d != dev && (used_mask & (1u << d))) {
+            ggml_cuda_gdn_replay_log_release_device(d);
+        }
+    }
+
+    const size_t freed = cuda_ctx->destroy_runtime_state();
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+        if (used_mask & (1u << d)) {
+            ggml_cuda_release_device_globals_if_last(cuda_ctx, d);
+        }
+    }
+    return freed;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -10928,7 +11237,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // Drop last graph's mmb activation cache: keyed by raw data pointers the pool recycles.
     // Empty containers are left alone: graphs without the qwen4exp profile never fill them,
     // and another backend may be computing on another thread.
-    ggml_cuda_mmb_begin_graph();
+    ggml_cuda_mmb_begin_graph(*cuda_ctx);
     ggml_cuda_rope_begin_graph();
     if (!g_hc_marked_xn.empty()) g_hc_marked_xn.clear();
     if (!g_hc_q8_xn.empty()) g_hc_q8_xn.clear();

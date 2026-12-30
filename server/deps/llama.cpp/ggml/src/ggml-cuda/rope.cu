@@ -760,6 +760,29 @@ static std::atomic<uint64_t> g_rope_gen{1};
 
 void ggml_cuda_rope_begin_graph() { ++g_rope_gen; }
 
+void ggml_cuda_rope_release_device(int device) {
+    ++g_rope_gen;
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    rope_dev_state & state = g_rope_dev[device];
+    std::lock_guard<std::mutex> lock(state.mu);
+    bool switched = false;
+    for (rope_table_entry & e : state.tab) {
+        if (e.tab) {
+            if (!switched) {
+                ggml_cuda_set_device(device);
+                switched = true;
+            }
+            CUDA_CHECK(cudaFree(e.tab));
+            e.tab = nullptr;
+            e.cap = 0;
+            e.key = {};
+        }
+    }
+    state.next = 0;
+}
+
 template <bool forward>
 static const float2 * rope_multi_table_get(const void * pos_node, const int32_t * pos, const int ne02, const int n_dims,
         const float freq_scale, const float ext_factor, const float attn_factor, const rope_corr_dims corr_dims,

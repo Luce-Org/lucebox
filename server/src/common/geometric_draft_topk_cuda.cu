@@ -9,8 +9,11 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace luce::common {
 
@@ -258,7 +261,20 @@ __global__ void geometric_draft_topk_combine(const float * __restrict__ part_max
 
 // Each worker owns its persistent scratch. Device changes and thread exit
 // release allocations on their owning device without touching another worker.
+struct Scratch;
+
+struct ScratchRegistry {
+    std::mutex mu;
+    std::vector<Scratch *> items;
+};
+
+ScratchRegistry & scratch_registry() {
+    static ScratchRegistry * reg = new ScratchRegistry();
+    return *reg;
+}
+
 struct Scratch {
+    std::mutex mu;
     int       device   = -1;
     size_t    cap       = 0;       // output elements (n_positions*K)
     size_t    part_cap  = 0;       // partial-list elements (n_positions*split*kMaxK)
@@ -283,10 +299,22 @@ struct Scratch {
     float *   h_pinned_tree_root = nullptr;
     float *   h_pinned_tree_cond = nullptr;
 
-    Scratch() = default;
+    Scratch() {
+        auto & reg = scratch_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.items.push_back(this);
+    }
     Scratch(const Scratch &) = delete;
     Scratch & operator=(const Scratch &) = delete;
-    ~Scratch() { reset(); }
+    ~Scratch() {
+        {
+            auto & reg = scratch_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.items.erase(std::remove(reg.items.begin(), reg.items.end(), this), reg.items.end());
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        reset();
+    }
 
     void reset() {
         if (device < 0) return;
@@ -684,6 +712,7 @@ bool geometric_extract_draft_topk_cuda(const void * d_logits,
                              int32_t * out_token_ids,
                              float temperature,
                              void * stream) {
+    std::lock_guard<std::mutex> scratch_lk(scratch.mu);
     if (!d_logits || !out_log_probs || !out_token_ids || n_positions <= 0 ||
         vocab <= 0 || vocab > INT_MAX - kMaxSplit || K > vocab ||
         !geometric_draft_topk_cuda_supports_k(K) ||
@@ -775,6 +804,7 @@ bool geometric_select_dflash2_chains_cuda(
     const int32_t * last_tokens,
     int32_t * out_draft_tokens,
     void * stream) {
+    std::lock_guard<std::mutex> scratch_lk(scratch.mu);
     auto valid_cb_dtype = [](DFlash2CodebookDtype dt) -> bool {
         return dt == DFlash2CodebookDtype::F32 ||
                dt == DFlash2CodebookDtype::F16 ||
@@ -939,6 +969,7 @@ bool geometric_extract_dflash2_tree_scores_cuda(
     float * out_root_lp,
     float * out_cond_lp,
     void * stream) {
+    std::lock_guard<std::mutex> scratch_lk(scratch.mu);
     auto valid_cb_dtype = [](DFlash2CodebookDtype dt) -> bool {
         return dt == DFlash2CodebookDtype::F32 ||
                dt == DFlash2CodebookDtype::F16 ||
@@ -1044,6 +1075,18 @@ bool geometric_extract_dflash2_tree_scores_cuda(
     if (!ok) (void)cudaGetLastError();
     if (dev != prev) (void)cudaSetDevice(prev);
     return ok;
+}
+
+void geometric_draft_topk_release_device(int device) {
+    if (device < 0) return;
+    auto & reg = scratch_registry();
+    std::lock_guard<std::mutex> reg_lk(reg.mu);
+    for (Scratch * s : reg.items) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (s->device == device) {
+            s->reset();
+        }
+    }
 }
 
 }  // namespace luce::common

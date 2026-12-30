@@ -11,7 +11,7 @@ bool ggml_cuda_mmb_prefill(int64_t n_tokens);
 bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
 void ggml_cuda_mul_mat_mmb   (ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_mmb(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
-void ggml_cuda_mmb_begin_graph();
+void ggml_cuda_mmb_begin_graph(const ggml_backend_cuda_context & ctx);
 // BF16 copy of tensor t if one is cached for the current graph (consumers may read it instead of the F32 data)
 const uint16_t * ggml_cuda_mmb_cache_lookup(const ggml_tensor * t);
 // As cache_lookup, but also resolves a view/reshape of a marked bf16-only tensor
@@ -31,5 +31,4 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
 bool ggml_cuda_mmb_supported_dense_glu(const ggml_tensor * gw, const ggml_tensor * uw, const ggml_tensor * src1, const ggml_tensor * glu);
 void ggml_cuda_mul_mat_mmb_dense_glu(ggml_backend_cuda_context & ctx, const uint8_t * Wg, const uint8_t * Wu, ggml_type wtype, const ggml_tensor * src1, ggml_tensor * glu, int M_half, int K, int T);
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
-void ggml_cuda_mmb_release_device(int device);
-void ggml_cuda_mmb_release_all();
+void ggml_cuda_mmb_release_context(int device, const ggml_backend_cuda_context * ctx, bool release_shadows);

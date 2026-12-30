@@ -18,6 +18,9 @@ uint64_t dspark_drafter_generation();
 // Number of fused chain graphs built so far (diagnostic; lets tests assert a
 // cache hit or miss without reaching into the cache).
 uint64_t dspark_chain_graph_build_count();
+// Free all thread-local DSpark head graph allocators, contexts, and pinned
+// staging held by the calling thread (call on swap-group GPU release).
+void dspark_release_thread_caches();
 
 // Releases thread-local cached batched Markov chain graphs and allocators so
 // temporary device buffers return to the backend before large prefill passes.

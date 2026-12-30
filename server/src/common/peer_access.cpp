@@ -71,10 +71,14 @@ struct ThreadCopyStreams {
         }
     }
 };
+ThreadCopyStreams & thread_copy_streams() {
+    thread_local ThreadCopyStreams local;
+    return local;
+}
 }  // namespace
 
 cudaStream_t luce_copy_stream(int device) {
-    thread_local ThreadCopyStreams local;
+    ThreadCopyStreams & local = thread_copy_streams();
     if (device < 0 || device >= ThreadCopyStreams::kMaxDevices) return nullptr;
     cudaStream_t & stream = local.streams[device];
     if (!stream) {
@@ -90,6 +94,19 @@ bool luce_copy_stream_sync(int device) {
     cudaStream_t stream = luce_copy_stream(device);
     if (!stream || cudaSetDevice(device) != cudaSuccess) return false;
     return cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+void luce_copy_stream_release_device(int device) {
+    if (device < 0 || device >= ThreadCopyStreams::kMaxDevices) return;
+    ThreadCopyStreams & local = thread_copy_streams();
+    cudaStream_t & stream = local.streams[device];
+    if (!stream) return;
+    if (cudaSetDevice(device) == cudaSuccess) {
+        (void) cudaStreamSynchronize(stream);
+        if (cudaStreamDestroy(stream) == cudaSuccess) {
+            stream = nullptr;
+        }
+    }
 }
 
 bool copy_peer_async(void * dst, int dst_device,

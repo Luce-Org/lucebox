@@ -22,6 +22,9 @@
 #include "common/peer_access.h"
 #include "common/platform_env.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "common/sha1.h"
 #include "common/dspark_head.h"
 #include "pflash/pflash_compress.h"
@@ -2289,6 +2292,9 @@ void DeepSeek4Backend::release_vision() {
         encode_stop_ = false;
     }
     vision_.reset();
+    if (vision_backend_) {
+        ggml_backend_cuda_release_device(vision_backend_);
+    }
 }
 
 bool DeepSeek4Backend::materialize_images(const std::shared_ptr<const DeepSeek4ImagePrompt> & handle,
@@ -5460,6 +5466,23 @@ ModelBackend::Residency DeepSeek4Backend::residency() const {
     return r;
 }
 
+void DeepSeek4Backend::release_device_thread_scratch(bool keep_expert_tier) {
+    dspark_release_thread_caches();
+    auto release_gpu = [](int gpu) {
+        if (gpu < 0) return;
+        luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+        geometric_sampler_release_device(gpu);
+#endif
+    };
+    release_gpu(cfg_.device.gpu);
+    for (int gpu : used_gpus_) {
+        if (gpu == cfg_.device.gpu) continue;
+        if (keep_expert_tier && gpu == expert_gpu_) continue;
+        release_gpu(gpu);
+    }
+}
+
 bool DeepSeek4Backend::release_gpus(const std::vector<int> & gpus, std::string & error) {
     const Residency r = residency();
     if (!r.supported) {
@@ -5482,8 +5505,9 @@ bool DeepSeek4Backend::release_gpus(const std::vector<int> & gpus, std::string &
     if (released_) {
         if (!expert_tier_kept() || !tier_named) return true;
         ggml_backend_synchronize(expert_backend_);
+        release_device_thread_scratch(/*keep_expert_tier=*/false);
         release_target_state(/*keep_snapshots=*/true);
-        ggml_backend_cuda_trim_pool(backend_);
+        ggml_backend_cuda_release_device(backend_);
         std::printf("[residency] deepseek4 released its expert tier in %.2f s\n", seconds());
         std::fflush(stdout);
         return true;
@@ -5491,12 +5515,16 @@ bool DeepSeek4Backend::release_gpus(const std::vector<int> & gpus, std::string &
     if (!target_named && !tier_named) return true;
     ggml_backend_synchronize(backend_);
     if (expert_backend_) ggml_backend_synchronize(expert_backend_);
+    const bool keep_tier = keepable && !tier_named && !parked_;
+    release_device_thread_scratch(keep_tier);
     if (spec_drafter_) release_spec_drafter(/*mark_parked=*/true);
     if (pflash_drafter_loaded_) release_pflash_drafter();
-    const bool keep_tier = keepable && !tier_named && !parked_;
     if (!parked_) release_target_state(/*keep_snapshots=*/true, keep_tier);
-    // A kept tier's graph caches and prefill arenas on the expert device went too.
-    ds4_trim_device_pools(backend_, moe_hybrid_.get());
+    if (keep_tier) {
+        // Trim the kept expert tier's pool without tearing down its device state.
+        ds4_trim_device_pools(backend_, moe_hybrid_.get());
+    }
+    ggml_backend_cuda_release_device(backend_);
     released_ = true;
     std::printf("[residency] deepseek4 released %s in %.2f s\n",
                 keep_tier ? "its target GPU, keeping the expert tier," : "its GPUs", seconds());
@@ -5513,9 +5541,13 @@ bool DeepSeek4Backend::reinstate(std::string & error) {
         // unpark() may have restored the drafter or the target, or kept the
         // expert tier, before a later check failed: free all of it, so the
         // model holds nothing while released.
+        release_device_thread_scratch(/*keep_expert_tier=*/false);
         if (spec_drafter_) release_spec_drafter(/*mark_parked=*/true);
-        if (!parked_ || moe_hybrid_) release_target_state(/*keep_snapshots=*/true);
-        ggml_backend_cuda_trim_pool(backend_);
+        if (pflash_drafter_loaded_ || pflash_drafter_ctx_.backend) release_pflash_drafter();
+        if (!parked_ || moe_hybrid_ || expert_backend_ || vision_) {
+            release_target_state(/*keep_snapshots=*/true);
+        }
+        ggml_backend_cuda_release_device(backend_);
         return false;
     }
     released_ = false;
@@ -5565,22 +5597,34 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
     const ChunkPlan plan_before = chunk_plan();
     Ds4StageClock clock;
 
+    auto unwind_target_unpark = [&](bool drop_cache, bool drop_runtime) {
+        if (drop_cache) {
+            free_deepseek4_cache(cache_);
+            live_tokens_.clear();
+            live_tokens_valid_ = false;
+            live_source_gen_ = 0;
+            live_source_pos_ = 0;
+        }
+        release_vision();
+        free_deepseek4_weights(w_);
+        if (drop_runtime) expert_runtime_.reset();
+        expert_cache_.destroy();
+        stream_engine_.destroy();
+        moe_hybrid_.reset();
+        if (expert_backend_) {
+            ggml_backend_free(expert_backend_);
+            expert_backend_ = nullptr;
+        }
+        moe_placement_ = {};
+        moe_decode_placement_ = {};
+    };
+
     if (want_target_model && parked_) {
         const bool loaded = load_model();
         clock.lap("model");
         if (!loaded || !apply_routing_adjustments() || !init_engram()) {
             std::fprintf(stderr, "[deepseek4] unpark: failed to restore target model\n");
-            release_vision();
-            free_deepseek4_weights(w_);
-            expert_cache_.destroy();
-            stream_engine_.destroy();
-            moe_hybrid_.reset();
-            if (expert_backend_) {
-                ggml_backend_free(expert_backend_);
-                expert_backend_ = nullptr;
-            }
-            moe_placement_ = {};
-            moe_decode_placement_ = {};
+            unwind_target_unpark(/*drop_cache=*/false, /*drop_runtime=*/false);
             return false;
         }
 
@@ -5590,36 +5634,13 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
             std::fprintf(stderr,
                          "[deepseek4] unpark: failed to recreate KV cache (ctx=%d)\n",
                          max_ctx);
-            free_deepseek4_cache(cache_); live_tokens_.clear(); live_tokens_valid_ = false; live_source_gen_ = 0; live_source_pos_ = 0;
-            release_vision();
-            free_deepseek4_weights(w_);
-            expert_cache_.destroy();
-            stream_engine_.destroy();
-            moe_hybrid_.reset();
-            if (expert_backend_) {
-                ggml_backend_free(expert_backend_);
-                expert_backend_ = nullptr;
-            }
-            moe_placement_ = {};
-            moe_decode_placement_ = {};
+            unwind_target_unpark(/*drop_cache=*/true, /*drop_runtime=*/false);
             return false;
         }
 
         if (env_flag_enabled("LUCE_DS4_MOE_TP") &&
             !init_moe_tensor_parallel()) {
-            free_deepseek4_cache(cache_); live_tokens_.clear(); live_tokens_valid_ = false; live_source_gen_ = 0; live_source_pos_ = 0;
-            release_vision();
-            free_deepseek4_weights(w_);
-            expert_runtime_.reset();
-            expert_cache_.destroy();
-            stream_engine_.destroy();
-            moe_hybrid_.reset();
-            if (expert_backend_) {
-                ggml_backend_free(expert_backend_);
-                expert_backend_ = nullptr;
-            }
-            moe_placement_ = {};
-            moe_decode_placement_ = {};
+            unwind_target_unpark(/*drop_cache=*/true, /*drop_runtime=*/true);
             return false;
         }
 
@@ -5629,13 +5650,7 @@ bool DeepSeek4Backend::unpark(ParkTarget target) {
         std::fflush(stdout);
     }
     if (!validate_prefill_mode()) {
-        release_vision();
-        free_deepseek4_weights(w_);
-        expert_cache_.destroy();
-        stream_engine_.destroy();
-        moe_hybrid_.reset();
-        moe_placement_ = {};
-        moe_decode_placement_ = {};
+        unwind_target_unpark(/*drop_cache=*/false, /*drop_runtime=*/false);
         return false;
     }
 

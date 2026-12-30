@@ -231,6 +231,7 @@ public:
     // Release oversized scratch buffers (gallocr) between requests
     // to prevent VRAM growth over time.
     void release_scratch() override;
+    void release_device_backends();
 
 protected:
     virtual bool load_target_model(ggml_backend_t backend, TargetWeights & out);

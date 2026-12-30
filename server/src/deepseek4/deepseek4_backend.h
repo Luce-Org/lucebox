@@ -345,6 +345,7 @@ private:
     bool load_spec_drafter();
     void release_spec_drafter(bool mark_parked);
     void release_target_state(bool keep_snapshots, bool keep_expert_tier = false);
+    void release_device_thread_scratch(bool keep_expert_tier);
     // Residency: released for another model, every GPU or, with the expert
     // tier kept, every GPU but the expert device.
     bool released_ = false;

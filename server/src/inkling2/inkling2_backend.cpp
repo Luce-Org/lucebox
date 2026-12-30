@@ -10,6 +10,9 @@
 #include "common/peer_access.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "pflash/pflash_window.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -303,14 +306,17 @@ void Inkling2Backend::release_device_state(bool keep_plan) {
     free_drafter();
     free_inkling2_cache(cache_);
     free_inkling2_weights(weights_, keep_plan);
-    if (backend_) {
-        ggml_backend_cuda_trim_pool(backend_);
-        ggml_backend_synchronize(backend_);
-    }
-    if (expert_backend_) {
-        ggml_backend_cuda_trim_pool(expert_backend_);
-        ggml_backend_synchronize(expert_backend_);
-    }
+    auto release_thread_scratch = [](int gpu) {
+        if (gpu < 0) return;
+        luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+        geometric_sampler_release_device(gpu);
+#endif
+    };
+    release_thread_scratch(cfg_.device.gpu);
+    if (cfg_.expert_device.has_value()) release_thread_scratch(cfg_.expert_device->gpu);
+    if (backend_) ggml_backend_cuda_release_device(backend_);
+    if (expert_backend_) ggml_backend_cuda_release_device(expert_backend_);
 }
 
 void Inkling2Backend::release_all() {
