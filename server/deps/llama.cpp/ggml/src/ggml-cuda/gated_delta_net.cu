@@ -1023,7 +1023,7 @@ static __device__ __forceinline__ float gdn_row4_reduce_sum(float x) {
     return x;
 }
 
-template <int ROWS, int WAVES, int WIN>
+template <int ROWS, int WAVES, int WIN, bool SPARSE_READOUT = false>
 __global__ void __launch_bounds__(WAVES * 32)
 gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v, const float * g, const float * beta,
                               const float * curr_state, float * dst, float * state,
@@ -1031,7 +1031,8 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
                               int64_t sq1, int64_t sq2, int64_t sv1, int64_t sv2, int64_t sb1, int64_t sb2,
                               float scale,
                               const int * active_slot_ids = nullptr, int64_t n_state_slots = 0,
-                              const float * gate_bias = nullptr, const float * gate_A = nullptr) {
+                              const float * gate_bias = nullptr, const float * gate_A = nullptr,
+                              int readout_stride = 1, uint3 readout_stride_fd = {1, 0, 1}) {
     constexpr int D   = 128;
     constexpr int VEC = 8;             // gdn_f4 per lane segment (32 keys)
     constexpr int NT  = WAVES * 32;
@@ -1110,7 +1111,13 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
         const int last = n_tokens - 1;
 #pragma unroll
         for (int j = 0; j < QK_PT; ++j) {
-            const int t = min(w * WIN + qk_tok[j], last);
+            const int t_raw = w * WIN + qk_tok[j];
+            if constexpr (SPARSE_READOUT) {
+                if (qk_which[j] == 0 && fastmodulo(t_raw + 1, readout_stride_fd) != 0) {
+                    continue;
+                }
+            }
+            const int t = min(t_raw, last);
             r.qk[j] = *(const gdn_f4 *) (qk_src[j] + (int64_t) t * sq2);
         }
 #pragma unroll
@@ -1123,9 +1130,17 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
             r.m = m_src[(int64_t) t * sb2];
         }
     };
-    const auto commit_window = [&](const Window & r, int lds) {
+    const auto commit_window = [&](const Window & r, int lds, int w) {
 #pragma unroll
-        for (int j = 0; j < QK_PT; ++j) s_qk[lds][qk_which[j]][qk_tok[j]][qk_slot[j]] = r.qk[j];
+        for (int j = 0; j < QK_PT; ++j) {
+            if constexpr (SPARSE_READOUT) {
+                const int t_raw = w * WIN + qk_tok[j];
+                if (qk_which[j] == 0 && fastmodulo(t_raw + 1, readout_stride_fd) != 0) {
+                    continue;
+                }
+            }
+            s_qk[lds][qk_which[j]][qk_tok[j]][qk_slot[j]] = r.qk[j];
+        }
 #pragma unroll
         for (int j = 0; j < V_PT; ++j) s_v[lds][v_tok[j]][v_row[j]] = r.vv[j];
         if (tid < 2 * WIN) {
@@ -1145,7 +1160,7 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
     const int n_windows = (n_tokens + WIN - 1) / WIN;
     load_window(0, r0);
     if (n_windows > 1) load_window(1, r1);
-    commit_window(r0, 0);
+    commit_window(r0, 0, 0);
     __syncthreads();
 
     const auto window = [&](int w, Window & cur, const Window & next) {
@@ -1179,7 +1194,7 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
                 }
             c = 1.0f;
         };
-        const auto token = [&](int tl) {
+        const auto token = [&](int tl, bool do_readout) {
             float u[ROWS][4];
 #pragma unroll
             for (int rr = 0; rr < ROWS; ++rr) {
@@ -1193,9 +1208,12 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
                     u[rr][3] = fmaf(s[rr][i].w, kc[i].w, u[rr][3]);
                 }
             }
+            const int t = w * WIN + tl;
             gdn_f4 qc[VEC];
+            if (do_readout) {
 #pragma unroll
-            for (int i = 0; i < VEC; ++i) qc[i] = s_qk[lds][0][tl][i * 4 + seg];
+                for (int i = 0; i < VEC; ++i) qc[i] = s_qk[lds][0][tl][i * 4 + seg];
+            }
             float U[ROWS];
 #pragma unroll
             for (int rr = 0; rr < ROWS; ++rr) U[rr] = (u[rr][0] + u[rr][1]) + (u[rr][2] + u[rr][3]);
@@ -1228,37 +1246,47 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
             float vrn[ROWS];
 #pragma unroll
             for (int rr = 0; rr < ROWS; ++rr) vrn[rr] = s_v[lds][tn][row_local(rr)];
-            const int t = w * WIN + tl;
-            float * out = dst + ((int64_t) t * H + h) * D + row0;
-            const float cs = c * scale;
+            if (do_readout) {
+                float * out = dst + ((int64_t) t * H + h) * D + row0;
+                const float cs = c * scale;
 #pragma unroll
-            for (int rr = 0; rr < ROWS; ++rr) {
-                float pa0 = s[rr][0].x * qc[0].x, pa1 = s[rr][0].y * qc[0].y;
-                float pa2 = s[rr][0].z * qc[0].z, pa3 = s[rr][0].w * qc[0].w;
+                for (int rr = 0; rr < ROWS; ++rr) {
+                    float pa0 = s[rr][0].x * qc[0].x, pa1 = s[rr][0].y * qc[0].y;
+                    float pa2 = s[rr][0].z * qc[0].z, pa3 = s[rr][0].w * qc[0].w;
 #pragma unroll
-                for (int i = 1; i < VEC; ++i) {
-                    pa0 = fmaf(s[rr][i].x, qc[i].x, pa0);
-                    pa1 = fmaf(s[rr][i].y, qc[i].y, pa1);
-                    pa2 = fmaf(s[rr][i].z, qc[i].z, pa2);
-                    pa3 = fmaf(s[rr][i].w, qc[i].w, pa3);
+                    for (int i = 1; i < VEC; ++i) {
+                        pa0 = fmaf(s[rr][i].x, qc[i].x, pa0);
+                        pa1 = fmaf(s[rr][i].y, qc[i].y, pa1);
+                        pa2 = fmaf(s[rr][i].z, qc[i].z, pa2);
+                        pa3 = fmaf(s[rr][i].w, qc[i].w, pa3);
+                    }
+                    float attn = (pa0 + pa1) + (pa2 + pa3);
+                    attn = gdn_row4_reduce_sum(attn);
+                    if (seg == 0) {
+                        out[row_local(rr)] = attn * cs;
+                    }
                 }
-                float attn = (pa0 + pa1) + (pa2 + pa3);
-                attn = gdn_row4_reduce_sum(attn);
-                // All four lanes hold the full sum; the duplicate stores coalesce
-                // and keep the loop branch-free.
-                out[row_local(rr)] = attn * cs;
             }
             gv = gvn; bt = btn;
 #pragma unroll
             for (int rr = 0; rr < ROWS; ++rr) vr[rr] = vrn[rr];
         };
+        int r_cnt = SPARSE_READOUT ? fastmodulo(w * WIN, readout_stride_fd) : 0;
         for (int tl = 0; tl < t_end; ++tl) {
-            token(tl);
+            bool do_readout = true;
+            if constexpr (SPARSE_READOUT) {
+                if (++r_cnt == readout_stride) {
+                    r_cnt = 0;
+                } else {
+                    do_readout = false;
+                }
+            }
+            token(tl, do_readout);
             if (c < 1e-12f) fold();  // block-uniform: g is per head
         }
         fold();
         // The other LDS slot was last read before the previous barrier.
-        if (w + 1 < n_windows) commit_window(next, lds ^ 1);
+        if (w + 1 < n_windows) commit_window(next, lds ^ 1, w + 1);
         __syncthreads();
     };
     for (int w = 0; w < n_windows; w += 2) {
@@ -1273,7 +1301,9 @@ gated_delta_net_rowsplit_cuda(const float * q, const float * k, const float * v,
     }
 }
 // Production configuration: 2 rows per lane, 4 waves per block (64 rows),
-// 8-token windows -> grid (2, H) x 128 threads.
+// 8-token windows -> grid (2, H) x 128 threads (saturates 64 CUs at H>=32
+// without doubling Q/K loads; sparse active_v=64, readout_stride=3 uses
+// <1, 2, 8, 3> below for 4*H blocks on H=24).
 constexpr int GDN_ROWSPLIT_ROWS  = 2;
 constexpr int GDN_ROWSPLIT_WAVES = 4;
 constexpr int GDN_ROWSPLIT_WIN   = 8;
@@ -1320,7 +1350,8 @@ static void launch_gated_delta_net(
         int64_t neqk1, int64_t rq3,
         float scale, cudaStream_t stream,
         const float * gate_bias = nullptr, const float * gate_A = nullptr,
-        float * replay_log_d = nullptr) {
+        float * replay_log_d = nullptr,
+        int active_v = 0, int readout_stride = 0, bool inplace_state = false) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int num_warps = 4;
@@ -1353,11 +1384,36 @@ static void launch_gated_delta_net(
                                                 H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2, scale, stream);
         } else {
             ++g_gdn_rowsplit_launch_count;
-            constexpr int rows_per_block = 8 * GDN_ROWSPLIT_ROWS * GDN_ROWSPLIT_WAVES;
-            gated_delta_net_rowsplit_cuda<GDN_ROWSPLIT_ROWS, GDN_ROWSPLIT_WAVES, GDN_ROWSPLIT_WIN>
-                <<<dim3(128 / rows_per_block, (unsigned) H), dim3(GDN_ROWSPLIT_WAVES * 32), 0, stream>>>(
-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_out_d, (int) H, (int) n_tokens, (int) neqk1,
-                    sq1, sq2, sv1, sv2, sb1, sb2, scale, active_slot_ids_d, n_state_slots, gate_bias, gate_A);
+            // Only skip omitted state rows when updating state in-place so an
+            // out-of-place state_out buffer is never left partially unwritten.
+            constexpr int dense_rpb = 8 * GDN_ROWSPLIT_ROWS * GDN_ROWSPLIT_WAVES;
+            constexpr int fine_rpb  = 8 * 1 * 2;
+            const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+            int eff_v = (inplace_state && active_v > 0 && active_v < (int) S_v) ? active_v : (int) S_v;
+            if (eff_v % fine_rpb != 0) eff_v = (int) S_v;
+            // Pick fine 16-row blocks whenever coarse 64-row blocks under-saturate
+            // the device's CUs or do not divide eff_v.
+            const bool use_fine = (eff_v % dense_rpb != 0) || ((int64_t) (eff_v / dense_rpb) * H < nsm);
+            const int stride = readout_stride > 1 ? readout_stride : 1;
+            const uint3 stride_fd = init_fastdiv_values((uint32_t) stride);
+            auto launch_rowsplit = [&](auto rows_tag, auto waves_tag, auto sparse_tag) {
+                constexpr int R = decltype(rows_tag)::value;
+                constexpr int W = decltype(waves_tag)::value;
+                constexpr bool SP = decltype(sparse_tag)::value;
+                constexpr int rpb = 8 * R * W;
+                gated_delta_net_rowsplit_cuda<R, W, GDN_ROWSPLIT_WIN, SP>
+                    <<<dim3(eff_v / rpb, (unsigned) H), dim3(W * 32), 0, stream>>>(
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_out_d, (int) H, (int) n_tokens, (int) neqk1,
+                        sq1, sq2, sv1, sv2, sb1, sb2, scale, active_slot_ids_d, n_state_slots, gate_bias, gate_A,
+                        stride, stride_fd);
+            };
+            if (use_fine) {
+                if (stride > 1) launch_rowsplit(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, std::true_type{});
+                else            launch_rowsplit(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, std::false_type{});
+            } else {
+                if (stride > 1) launch_rowsplit(std::integral_constant<int, GDN_ROWSPLIT_ROWS>{}, std::integral_constant<int, GDN_ROWSPLIT_WAVES>{}, std::true_type{});
+                else            launch_rowsplit(std::integral_constant<int, GDN_ROWSPLIT_ROWS>{}, std::integral_constant<int, GDN_ROWSPLIT_WAVES>{}, std::false_type{});
+            }
         }
         return;
     }
@@ -1811,6 +1867,8 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
     }
     const bool write_intermediate = tree_mode || (!skip_intermediate && !verify_readonly) ||
                                     persist_inter_d != nullptr;
+    const int active_v       = ggml_get_op_params_i32(dst, 13);
+    const int readout_stride = ggml_get_op_params_i32(dst, 14);
 
     // Macro to expand KDA × TREE_MODE × WRITE_INTER for a given InterT.
     // The persist_is_f16 branch picks between __half and float instantiations.
@@ -1822,34 +1880,34 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
                     launch_gated_delta_net<true, true, true, INTER_T>(                          \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, parent_ids_d, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 } else if (write_intermediate) {                                                \
                     launch_gated_delta_net<true, false, true, INTER_T>(                         \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, nullptr, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 } else {                                                                        \
                     launch_gated_delta_net<true, false, false, INTER_T>(                        \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, nullptr, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 }                                                                               \
             } else {                                                                            \
                 if (tree_mode) {                                                                \
                     launch_gated_delta_net<false, true, true, INTER_T>(                         \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, parent_ids_d, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 } else if (write_intermediate) {                                                \
                     launch_gated_delta_net<false, false, true, INTER_T>(                        \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, nullptr, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 } else {                                                                        \
                     launch_gated_delta_net<false, false, false, INTER_T>(                       \
                         q_d, k_d, v_d, g_d, b_d, s_d, active_slot_ids_d, dst_d, state_out_d, nullptr, persist_typed, \
                         S_v, H, n_tokens, n_seqs, n_state_slots, sq1, sq2, sq3, sv1, sv2, sv3,  \
-                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d); \
+                        sb1, sb2, sb3, neqk1, rq3, scale, stream, gate_bias_d, gate_A_d, replay_log_d, active_v, readout_stride, inplace_state); \
                 }                                                                               \
             }                                                                                   \
         } while (0)
