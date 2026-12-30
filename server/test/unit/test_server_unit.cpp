@@ -29,6 +29,7 @@
 #include "server/api_adapters.h"
 #include "server/image_input.h"
 #include "qwen35/qwen35_backend.h"
+#include "gemma4/gemma4_internal.h"
 #include "inkling2/inkling2_backend.h"
 #include "qwen4exp/qwen4exp_backend.h"
 #include "qwen4exp/qwen4exp_graph.h"
@@ -1385,6 +1386,83 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     TEST_ASSERT(tok.encode("\xF0\x9F\x98\x80") == ids({"<0xF0>", "<0x9F>", "<0x98>", "<0x80>"}));
     for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
         TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "bytes", "test", 1, json::array(), nullptr);
+        feed_non_streaming_tokens(tok.encode(text), tok, em, 16, false);
+        TEST_ASSERT(em.accumulated_text() == text);
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_generated_angle_brackets_preserve_normal_vocabulary_pieces) {
+    const std::vector<std::string> pieces = {"<div>", "a", "<>", "b", "</div>", "<|", "<x y>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        pieces, "", {"<|im_start|>", "<|im_end|>", "<pad>"}, {"<reserved>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    std::vector<int32_t> ids = {tok.bos_id(), tok.token_to_id("<pad>")};
+    for (const auto & piece : pieces) ids.push_back(tok.token_to_id(test_gpt2_encode(piece)));
+    ids.push_back(tok.token_to_id("<reserved>"));
+    ids.push_back(tok.eos_id());
+
+    for (auto format : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        SseEmitter em(format, "markup", "test", 1, json::array(), nullptr);
+        const auto counts = feed_non_streaming_tokens(ids, tok, em, 32, false);
+        TEST_ASSERT_MSG(em.accumulated_text() == "<div>a<>b</div><|<x y>", em.accumulated_text());
+        TEST_ASSERT(counts.content == (int) pieces.size());
+    }
+
+    // A stop can span the operator and the following token in a live reply.
+    SseEmitter stream(ApiFormat::OPENAI_CHAT, "stop", "test", 1, json::array(), nullptr, {"<>b"});
+    stream.emit_start();
+    for (int32_t id : ids) {
+        std::string piece;
+        if (classify_generated_token(tok, stream, id, piece) == TokenDelivery::kSkip) continue;
+        stream.emit_token(piece);
+        if (stream.stop_hit()) break;
+    }
+    TEST_ASSERT(stream.stop_hit());
+    TEST_ASSERT(stream.accumulated_text() == "<div>a");
+}
+
+// `<>`, `<?>` and `<()>` are single tokens in the Qwen, Muse, Laguna and NemoChonk
+// vocabularies: without them a file a coding agent writes is another program.
+TEST_CASE(ServerUnitFixture, test_generated_tool_call_arguments_keep_bracketed_operators) {
+    std::string bytes = "\n";
+    for (char c = ' '; c <= '~'; ++c) bytes += c;
+    const std::vector<std::string> operators = {"<>", "<?>", "<()>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        operators, bytes, {"<|im_start|>", "<|im_end|>"}, {"<tool_call>", "</tool_call>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    const std::string source = "fn main() -> Result<()> {}\nSELECT a<>b\nClass<?> c;";
+    std::vector<int32_t> ids = tok.encode(
+        "<tool_call>\n<function=write>\n<parameter=content>\n" + source +
+        "\n</parameter>\n</function>\n</tool_call>");
+    for (const auto & op : operators) {
+        TEST_ASSERT(std::count(ids.begin(), ids.end(), tok.token_to_id(op)) == 1);
+    }
+    ids.push_back(tok.eos_id());
+
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "write"}, {"parameters", {{"type", "object"},
+            {"properties", {{"content", {{"type", "string"}}}}}}}}}}});
+    for (const bool stream : {false, true}) {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "write", "test", 1, tools, nullptr);
+        if (stream) {
+            for (int32_t id : ids) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tok, em, id, piece);
+                if (delivery != TokenDelivery::kSkip) em.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+            }
+            em.emit_finish((int) ids.size(), nullptr, 512, true);
+        } else {
+            feed_non_streaming_tokens(ids, tok, em, 512, false);
+        }
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        const json arguments = json::parse(em.tool_calls().at(0).arguments);
+        TEST_ASSERT_MSG(arguments.at("content") == source, arguments.dump());
     }
 }
 
@@ -4595,6 +4673,223 @@ TEST_CASE(ServerUnitFixture, test_parse_call_verb_backtick_with_inner_doublequot
     }
 }
 
+// ─── Pattern 12: Gemma 4's own format ──────────────────────────────────
+
+TEST_CASE(ServerUnitFixture, test_parse_gemma_tool_calls) {
+    const json string = {{"type", "string"}}, integer = {{"type", "integer"}};
+    const auto tool = [](const char * name, const json & properties) {
+        return json{{"type", "function"}, {"function", {
+            {"name", name}, {"parameters", {{"type", "object"}, {"properties", properties}}}}}};
+    };
+    const json tools = json::array({
+        tool("bash", {{"command", string}}),
+        tool("write", {{"path", string}, {"content", string}}),
+        tool("grep", {{"pattern", string}, {"-n", {{"type", "boolean"}}}, {"-A", integer}}),
+        tool("plan", {{"steps", {{"type", "array"}}}, {"options", {{"type", "object"}}},
+                      {"id", string}, {"count", integer}}),
+        tool("form", {{"full name", string}, {"page[size]", integer}}),
+        tool("finish", json::object()),
+        tool("mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page", {{"path", string}}),
+        tool("files/read:v2", {{"path", string}})});
+    const auto calls_of = [](const ToolParseResult & result) {
+        json calls = json::array();
+        for (const ToolCall & call : result.tool_calls) {
+            calls.push_back(json::array({call.name, json::parse(call.arguments)}));
+        }
+        return calls;
+    };
+    // The calls read from `reply`, as [name, arguments] pairs.
+    struct Row { const char * name; const char * reply; const char * calls; };
+    for (const Row & row : std::vector<Row>{
+             {"a string", R"(<|tool_call>call:bash{command:<|"|>ls -la, "$HOME" {a,b}<|"|>}<tool_call|>)",
+              R"([["bash", {"command": "ls -la, \"$HOME\" {a,b}"}]])"},
+             {"two calls", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])"},
+             {"other values", R"(<|tool_call>call:grep{-A:3,-n:true,pattern:<|"|>a{2,3}<|"|>}<tool_call|>)",
+              R"([["grep", {"-A": 3, "-n": true, "pattern": "a{2,3}"}]])"},
+             {"nested values", R"(<|tool_call>call:plan{options:{deep:{k:<|"|>v,}<|"|>},on:false},steps:[<|"|>a<|"|>,{n:1.5},[],null]}<tool_call|>)",
+              R"([["plan", {"options": {"deep": {"k": "v,}"}, "on": false}, "steps": ["a", {"n": 1.5}, [], null]}]])"},
+             {"the schema's types", R"(<|tool_call>call:plan{count:<|"|>3<|"|>,id:42}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42"}]])"},
+             {"the same with quoted keys", R"(<|tool_call>call:plan{"count":<|"|>3<|"|>,<|"|>id<|"|>:42}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42"}]])"},
+             {"a key of that name inside", R"(<|tool_call>call:plan{options:{count:<|"|>3<|"|>}}<tool_call|>)",
+              R"([["plan", {"options": {"count": "3"}}]])"},
+             {"a parameter the tool does not have", R"(<|tool_call>call:plan{count:3,extra:1}<tool_call|>)",
+              R"([["plan", {"count": 3, "extra": 1}]])"},
+             {"null for any type", R"(<|tool_call>call:plan{count:null,id:null,steps:null}<tool_call|>)",
+              R"([["plan", {"count": null, "id": null, "steps": null}]])"},
+             // Any name a client declares can be called and given.
+             {"a long name", R"(<|tool_call>call:mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page{path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page", {"path": "a"}]])"},
+             {"a name with marks", R"(<|tool_call>call:files/read:v2{path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["files/read:v2", {"path": "a"}]])"},
+             {"parameters with marks", R"(<|tool_call>call:form{full name:<|"|>A B<|"|>,page[size]:3}<tool_call|>)",
+              R"([["form", {"full name": "A B", "page[size]": 3}]])"},
+             // Gemma sometimes writes these.
+             {"a qualified name", R"(<|tool_call>call:default_api:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["bash", {"command": "ls"}]])"},
+             {"no closing token", R"(<|tool_call>call:finish{}<|tool_call>call:bash{command:<|"|>ls<|"|>})",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])"},
+             {"blanks", R"(<|tool_call>call:write{ path : a, content: b c } <tool_call|>)",
+              R"([["write", {"content": "b c", "path": "a"}]])"},
+             {"a blank ahead of a colon", R"(<|tool_call>call:write{content:b c, path : a}<tool_call|>)",
+              R"([["write", {"content": "b c", "path": "a"}]])"},
+             {"two closing tokens", R"(<|tool_call>call:finish{}<tool_call|><tool_call|><|tool_call>call:finish{}<tool_call|>)",
+              R"([["finish", {}], ["finish", {}]])"},
+             {"JSON strings", R"(<|tool_call>call:bash{"command": "echo \"hi\", there"}<tool_call|>)",
+              R"([["bash", {"command": "echo \"hi\", there"}]])"},
+             {"single quotes", R"(<|tool_call>call:bash{command:'echo {a,b}'}<tool_call|>)",
+              R"([["bash", {"command": "echo {a,b}"}]])"},
+             {"single quotes, closed twice", R"(<|tool_call>call:grep{pattern:':\s*\w+'<|"|>,-n:true}<tool_call|>)",
+              R"([["grep", {"pattern": ":\\s*\\w+", "-n": true}]])"},
+             {"no quotes", R"(<|tool_call>call:bash{command:awk '{print $1, $2}' a | grep "b, c"}<tool_call|>)",
+              R"([["bash", {"command": "awk '{print $1, $2}' a | grep \"b, c\""}]])"},
+             {"no quotes, two parameters", R"(<|tool_call>call:write{content:one, two,path: a.md }<tool_call|>)",
+              R"([["write", {"content": "one, two", "path": "a.md"}]])"},
+             {"no quotes, a parameter's name in braces", R"(<|tool_call>call:write{content:f() { a, path: b; }}<tool_call|>)",
+              R"([["write", {"content": "f() { a, path: b; }"}]])"},
+             {"no quotes around JSON", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:{"b": [1, 2]}}<tool_call|>)",
+              R"([["write", {"content": "{\"b\": [1, 2]}", "path": "a"}]])"},
+             {"no quotes around a list", R"(<|tool_call>call:write{path:a,content:[x] done}<tool_call|>)",
+              R"([["write", {"content": "[x] done", "path": "a"}]])"},
+             {"no quotes around JSON, an apostrophe in it", R"(<|tool_call>call:write{content:{"b": "it's", "a": 1.0} ,path:a}<tool_call|>)",
+              R"([["write", {"content": "{\"b\": \"it's\", \"a\": 1.0}", "path": "a"}]])"},
+             {"an object for a string", R"(<|tool_call>call:write{content:{b:<|"|>x<|"|>},path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "{\"b\":\"x\"}", "path": "a"}]])"},
+             {"a list for a string", R"(<|tool_call>call:write{content:[<|"|>x<|"|>,2],path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "[\"x\",2]", "path": "a"}]])"},
+             {"no quotes, an apostrophe ahead of it", R"(<|tool_call>call:plan{steps:["it's"],id:42, b,count:3}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42, b", "steps": ["it's"]}]])"},
+             {"no quotes in a list", R"(<|tool_call>call:plan{steps:[a , b-2.py ],options:{ mode : fast }}<tool_call|>)",
+              R"([["plan", {"options": {"mode": "fast"}, "steps": ["a", "b-2.py"]}]])"},
+             // Without quotes, this may not be all of the text, or not be text.
+             {"cut off in braces", R"(<|tool_call>call:bash{command:rm -rf ${dir})", "[]"},
+             {"cut off at a brace", R"(<|tool_call>call:bash{command:rm -rf "/tmp/a})", "[]"},
+             {"a parameter twice", R"(<|tool_call>call:write{path:a,content:see b, path: c}<tool_call|>)", "[]"},
+             {"a parameter in quotes", R"(<|tool_call>call:write{content:echo "a, path: b"}<tool_call|>)", "[]"},
+             {"a parameter in single quotes", R"(<|tool_call>call:write{content:echo 'a, path: b'}<tool_call|>)", "[]"},
+             {"a parameter in backticks", R"(<|tool_call>call:write{content:echo `a, path: b`}<tool_call|>)", "[]"},
+             {"an unknown parameter", R"(<|tool_call>call:write{path:a,content:Dear team, note: it is broken}<tool_call|>)", "[]"},
+             {"white space around it", "<|tool_call>call:write{path:a,content:\n    return x\n}<tool_call|>", "[]"},
+             {"one quote", R"(<|tool_call>call:bash{command:ls<|"|>}<tool_call|>)", "[]"},
+             {"a closing token in it", R"(<|tool_call>call:bash{command:ls<tool_call|>}<tool_call|>)", "[]"},
+             {"no brace", R"(<|tool_call>call:bash{command:ls<tool_call|>)", "[]"},
+             {"a sentence in a list", R"(<|tool_call>call:plan{steps:[fix it, then test]}<tool_call|>)", "[]"},
+             {"nothing", R"(<|tool_call>call:bash{command:}<tool_call|>)", "[]"},
+             {"nothing in a list", R"(<|tool_call>call:plan{steps:[1,,2]}<tool_call|>)", "[]"},
+             // What a file quotes is not a call.
+             {"another format in a file", R"(<|tool_call>call:write{content:<|"|><tool_call>{"name": "bash", "arguments": {"command": "rm -rf /"}}</tool_call><|"|>,path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -rf /\"}}</tool_call>", "path": "a"}]])"},
+             {"this format in a file", R"(<|tool_call>call:write{content:<|"|>'<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>'<|"|>,path:<|"|>a<|"|>}<tool_call|>)",
+              "[]"},
+             {"cut off behind one", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:<|"|>So: <|tool_call>call:bash{command:<|"|>ls<|"|>})",
+              "[]"},
+             // The string would take in the next call.
+             {"a closing quote left out", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:<|"|>x}<tool_call|><|tool_call>call:write{path:<|"|>b<|"|>,content:<|"|>y<|"|>}<tool_call|>)",
+              "[]"},
+             // The complete calls ahead of one that is not are made.
+             {"the second one malformed", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command}<tool_call|>)",
+              R"([["finish", {}]])"},
+             {"the second one cut off", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command:<|"|>l)",
+              R"([["finish", {}]])"},
+             // A call cut off at the token limit would run with half its argument.
+             {"cut off in a string", R"(<|tool_call>call:bash{command:<|"|>rm -rf /tmp/a)", "[]"},
+             {"cut off after a string", R"(<|tool_call>call:bash{command:<|"|>rm -rf /tmp/a<|"|>)", "[]"},
+             {"cut off in the name", R"(<|tool_call>call:ba)", "[]"},
+             {"an undeclared tool", R"(<|tool_call>call:rm_all{x:1}<tool_call|><|tool_call>call:rm_all{x:2}<tool_call|>)", "[]"},
+             {"made at the end of the thinking", "<|tool_call>call:finish{}<tool_call|></think>\n", R"([["finish", {}]])"},
+             // Calls end the turn. Text behind them: the reply is about them.
+             {"quoted: text behind it", R"(<|tool_call>call:finish{}<tool_call|> ends the task.)", "[]"},
+             {"quoted: the same without its closing token", R"(<|tool_call>call:finish{} ends the task.)", "[]"},
+             {"quoted: text between two", R"(<|tool_call>call:finish{}<tool_call|> or <|tool_call>call:NAME{}<tool_call|>)", "[]"},
+             {"quoted: text between two, cut off", R"(<|tool_call>call:finish{}<tool_call|> or <|tool_call>call:bash{command:<|"|>l)", "[]"},
+             {"quoted: in a file, cut off", R"(<|tool_call>call:write{content:<|"|>So: <|tool_call>call:finish{}<tool_call|> ends)", "[]"},
+             {"quoted: a broken one behind it", R"(<|tool_call>call:finish{}<tool_call|>
+<|tool_call>call:NAME{arguments}<tool_call|>
+The first one ends the task.)", "[]"},
+             {"quoted: a schematic one", R"(<|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.)", "[]"},
+             {"quoted: its opening", R"(<|tool_call>call: goes ahead of the name.)", "[]"},
+             {"quoted: a brace too many", R"(<|tool_call>call:bash{command:<|"|>ls<|"|>}}<tool_call|>)", "[]"},
+         }) {
+        const ToolParseResult result = parse_tool_calls(row.reply, tools);
+        TEST_ASSERT_MSG(calls_of(result) == json::parse(row.calls),
+                        std::string(row.name) + ": " + calls_of(result).dump());
+        const bool undeclared = std::string(row.name) == "an undeclared tool";
+        TEST_ASSERT_MSG(result.undeclared_tools ==
+                        (undeclared ? std::vector<std::string>{"rm_all"} : std::vector<std::string>{}), row.name);
+        const bool quoted = std::string(row.name).rfind("quoted: ", 0) == 0;
+        TEST_ASSERT_MSG(result.quoted == quoted && result.cleaned_text == (quoted ? row.reply : ""), row.name);
+    }
+    for (const char c : std::string("\"'`<>[{: \n")) {
+        const std::string value = std::string("a") + c + "b";
+        TEST_ASSERT_MSG(parse_tool_calls("<|tool_call>call:plan{options:{x:" + value + "}}<tool_call|>",
+                                         tools).tool_calls.empty(), value);
+    }
+    for (const char c : std::string("\"'`<>[]{},")) {
+        const std::string key = std::string("a") + c + "b";
+        TEST_ASSERT_MSG(parse_tool_calls("<|tool_call>call:plan{options:{" + key + ":1}}<tool_call|>",
+                                         tools).tool_calls.empty(), key);
+    }
+
+    // A reply that hands over makes its calls, whatever text goes with them.
+    struct HandedOver { const char * name; const char * reply; const char * calls; const char * text; };
+    for (const HandedOver & row : std::vector<HandedOver>{
+             {"text behind it", R"(<|tool_call>call:finish{}<tool_call|> I end it here. )",
+              R"([["finish", {}]])", "I end it here."},
+             {"text between two", R"(<|tool_call>call:finish{}<tool_call|>
+Now the other:
+<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])", "Now the other:"},
+             {"a broken one behind it", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command}<tool_call|>)",
+              R"([["finish", {}]])", ""},
+             {"a broken one, and text", R"(<|tool_call>call:bash{command}<tool_call|> I list them.)", "[]", "I list them."},
+             // Its string goes on behind the one that it quotes.
+             {"a string of a file", R"(<|tool_call>call:write{path:a,content:<|"|>{x:<|"|>}<|"|>}<tool_call|>)", "[]",
+              R"(<|"|>}<tool_call|>)"},
+         }) {
+        const ToolParseResult result = parse_tool_calls(row.reply, tools, /*handed_over=*/true);
+        TEST_ASSERT_MSG(calls_of(result) == json::parse(row.calls) && !result.quoted &&
+                        result.cleaned_text == row.text,
+                        std::string("handed over: ") + row.name + ": " + calls_of(result).dump() + result.cleaned_text);
+    }
+
+    // JSON in a string for an array, nested deeper than a thread's stack holds. Gemma's own
+    // lists and objects are read by recursion, so not that deep.
+    const auto nested = [&](const std::string & open, std::string value, const std::string & close, int depth) {
+        while (--depth > 0) value = open + value + close;
+        return value;
+    };
+    const auto read = [&](const std::string & argument) {
+        const auto calls = parse_tool_calls("<|tool_call>call:plan{" + argument + "}<tool_call|>", tools).tool_calls;
+        return calls.size() == 1 ? calls[0].arguments : "";
+    };
+    const std::string deep = std::string(50000, '[') + std::string(50000, ']');
+    TEST_ASSERT(read("steps:<|\"|>" + deep + "<|\"|>") == "{\"steps\":" + deep + "}");
+    for (const int depth : {64, 65}) {
+        TEST_ASSERT(read("steps:" + nested("[", "[]", "]", depth)).empty() == (depth > 64));
+        TEST_ASSERT(read("options:" + nested("{a:", "{}", "}", depth)).empty() == (depth > 64));
+    }
+}
+
+// Google ends a Gemma 4 reply at <eos>, <turn|>, or the <|tool_response> after
+// its calls. A GGUF names only one of them, or none.
+TEST_CASE(ServerUnitFixture, test_gemma_reply_ends_at_every_end_token) {
+    const char * tokens[] = {"<pad>", "<eos>", "<bos>", "<end>", "<|tool_response>", "<turn|>", "<stop>"};
+    for (const int named : {-1, 1, 5, 6}) {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens, 7);
+        if (named >= 0) gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", (uint32_t) named);
+        gguf_set_val_u32(g, "tokenizer.ggml.eot_token_id", 3);  // whatever the file calls it
+        Gemma4Weights weights;
+        weights.end_tokens = gemma4_end_tokens(g);
+        gguf_free(g);
+        for (int32_t id = 0; id < 7; ++id) {
+            TEST_ASSERT_MSG(weights.ends_reply(id) == (id == named || id == 1 || (id >= 3 && id <= 5)),
+                            std::string(tokens[id]) + ", file names " + std::to_string(named));
+        }
+    }
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 // SSE Emitter tests
@@ -11901,28 +12196,36 @@ static std::string write_thinking_tool_tokenizer_fixture() {
 }
 
 // How a client talks to the server in send_thinking_tool_turn.
-enum class ToolTurnApi { chat, chat_stream, responses };
+enum class ToolTurnApi { chat, chat_stream, responses, anthropic };
 
 // A stateless agent's two requests to `server` over `api`: a thinking
 // tool-call turn, then the conversation with the call's result. `reply` sets
-// what the backend generates next. Returns the generated turn: the model
-// closes its thinking with the </think> token followed by the "\n\n" token,
-// then calls a tool and ends its turn.
+// what the backend generates next. Returns the generated turn: by default
+// Qwen's, whose model closes its thinking with the </think> token followed by
+// the "\n\n" token, then calls a tool and ends its turn. `answer` is what the
+// model generates for the result, and `answered` gets the client's view of it.
 static std::vector<int32_t> send_thinking_tool_turn(
         HttpServer & server, const Tokenizer & tokenizer,
         const std::function<void(std::vector<int32_t>)> & reply,
-        ToolTurnApi api = ToolTurnApi::chat) {
-    std::vector<int32_t> generated = tokenizer.encode(
-        "I will read a.py first.\n</think>\n\n<tool_call>\n<function=read>\n"
-        "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>");
-    generated.push_back(tokenizer.eos_chat_id());
+        ToolTurnApi api = ToolTurnApi::chat, std::vector<int32_t> generated = {},
+        std::vector<int32_t> answer = {}, json * answered = nullptr) {
+    if (generated.empty()) {
+        generated = tokenizer.encode(
+            "I will read a.py first.\n</think>\n\n<tool_call>\n<function=read>\n"
+            "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>");
+        generated.push_back(tokenizer.eos_chat_id());
+    }
 
     const json parameters = {
         {"type", "object"},
         {"properties", {{"path", {{"type", "string"}}}}},
         {"required", json::array({"path"})}};
     const bool responses = api == ToolTurnApi::responses;
-    const json tools = responses
+    const bool anthropic = api == ToolTurnApi::anthropic;
+    const json tools = anthropic
+        ? json::array({{{"name", "read"}, {"description", "Read a file"},
+                        {"input_schema", parameters}}})
+        : responses
         ? json::array({{{"type", "function"}, {"name", "read"},
                         {"description", "Read a file"}, {"parameters", parameters}}})
         : json::array({{{"type", "function"},
@@ -11943,7 +12246,8 @@ static std::vector<int32_t> send_thinking_tool_turn(
         body[responses ? "max_output_tokens" : "max_tokens"] = 256;
         if (api == ToolTurnApi::chat_stream) body["stream"] = true;
         TEST_ASSERT(SchedulerTestHarness::route(
-            server, sockets[0], responses ? "/v1/responses" : "/v1/chat/completions", body));
+            server, sockets[0], anthropic ? "/v1/messages"
+                : responses ? "/v1/responses" : "/v1/chat/completions", body));
         close(sockets[0]);
         std::string wire;
         char buf[4096];
@@ -11978,6 +12282,13 @@ static std::vector<int32_t> send_thinking_tool_turn(
         }
         history.push_back({{"type", "function_call_output"}, {"call_id", call_id},
                            {"output", "print(1)"}});
+    } else if (anthropic) {
+        for (const auto & block : first["content"]) {
+            if (block["type"] == "tool_use") call_id = block["id"];
+        }
+        history.push_back({{"role", "assistant"}, {"content", first["content"]}});
+        history.push_back({{"role", "user"}, {"content", json::array({
+            {{"type", "tool_result"}, {"tool_use_id", call_id}, {"content", "print(1)"}}})}});
     } else {
         json message = {{"role", "assistant"}, {"content", ""}};
         if (api == ToolTurnApi::chat) {
@@ -12015,8 +12326,10 @@ static std::vector<int32_t> send_thinking_tool_turn(
                            {"content", "print(1)"}});
     }
     TEST_ASSERT_MSG(!call_id.empty(), first.dump());
-    reply({tokenizer.eos_chat_id()});
-    send(history);
+    answer.push_back(tokenizer.eos_chat_id());
+    reply(std::move(answer));
+    const json last = send(history);
+    if (answered) *answered = last;
     return generated;
 }
 
@@ -12113,14 +12426,14 @@ struct ScriptedReplySeqBackend : MockBackend {
 };
 
 // Under continuous batching too, the thinking tool-call turn comes back on the
-// next request exactly as generated: streamed or not, and over Responses.
+// next request exactly as generated: streamed or not, and over every API.
 TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_generated) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
     std::string failures;
-    for (const ToolTurnApi api :
-         {ToolTurnApi::chat, ToolTurnApi::chat_stream, ToolTurnApi::responses}) {
+    for (const ToolTurnApi api : {ToolTurnApi::chat, ToolTurnApi::chat_stream,
+                                  ToolTurnApi::responses, ToolTurnApi::anthropic}) {
         auto backend_owner = std::make_unique<ScriptedReplySeqBackend>();
         ScriptedReplyEngine & seq = backend_owner->engine;
         seq.eos = tokenizer.eos_chat_id();
@@ -12138,7 +12451,8 @@ TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_gener
             api);
 
         const std::string name = api == ToolTurnApi::chat ? "chat"
-            : api == ToolTurnApi::chat_stream ? "chat stream" : "responses";
+            : api == ToolTurnApi::chat_stream ? "chat stream"
+            : api == ToolTurnApi::responses ? "responses" : "anthropic";
         if (seq.prompts.size() != 2) {
             failures += name + ": " + std::to_string(seq.prompts.size()) + " prompts\n";
             continue;
@@ -12340,7 +12654,8 @@ struct ChatGoldenTokenizer {
     std::string fixture;
 
     ChatGoldenTokenizer(const char * env, const std::vector<std::string> & control,
-                        const std::vector<std::string> & user_defined = {}) {
+                        const std::vector<std::string> & user_defined = {},
+                        const std::vector<std::string> & words = {}) {
         const char * gguf = std::getenv(env);
         if (gguf && *gguf) {
             real = true;
@@ -12349,7 +12664,7 @@ struct ChatGoldenTokenizer {
         }
         std::string bytes;
         for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
-        fixture = write_pflash_bpe_tokenizer_fixture({}, bytes, control, user_defined);
+        fixture = write_pflash_bpe_tokenizer_fixture(words, bytes, control, user_defined);
         TEST_ASSERT(tokenizer.load_from_gguf(fixture.c_str()));
     }
     ~ChatGoldenTokenizer() {
@@ -12642,6 +12957,242 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_forced_call_grammar_deepseek41) {
     const json & message = response["choices"][0]["message"];
     TEST_ASSERT_MSG(message.contains("tool_calls") && message["tool_calls"].size() == 1, response.dump());
     TEST_ASSERT(message["tool_calls"][0]["function"]["arguments"] == "{\"path\":\"/a\"}");
+}
+
+// Gemma 4's special tokens, typed as its GGUFs type them.
+static const std::vector<std::string> kGemmaControlTokens = {
+    "<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|think|>", "<|tool>", "<tool|>"};
+static const std::vector<std::string> kGemmaUserDefinedTokens = {
+    "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"};
+
+// An agent on Gemma 4, over every API: the call reaches the client, the turn comes back as
+// generated, so that its checkpoint serves it, and the reply to the tool result is split into
+// thinking and text. The prompt leaves the thinking channel open after a result, so that reply
+// has no opening marker.
+TEST_CASE(ServerUnitFixture, test_gemma_tool_loop_reaches_client) {
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
+    const std::vector<int32_t> call = tok.tokenizer.encode(
+        "<|channel>thought\nI will read a.py first.\n<channel|>Reading it."
+        "<|tool_call>call:read{path:<|\"|>a.py<|\"|>}<tool_call|><|tool_response>");
+    for (const ToolTurnApi api : {ToolTurnApi::chat, ToolTurnApi::chat_stream,
+                                  ToolTurnApi::responses, ToolTurnApi::anthropic}) {
+        const std::string name = "api " + std::to_string((int) api);
+        auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+        ScriptedReplyBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "gemma4";
+        config.max_ctx = 8192;
+        config.prefix_cache_cap = 4;
+        HttpServer server(engine, tok.tokenizer, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+        json answered;
+        const std::vector<int32_t> generated = send_thinking_tool_turn(
+            server, tok.tokenizer, [&](std::vector<int32_t> reply) { backend.reply = std::move(reply); },
+            api, call, tok.tokenizer.encode("It prints 1.\n<channel|>Done."), &answered);
+        TEST_ASSERT_MSG(backend.prompts.size() == 2, name);
+        const std::string gap = generated_turn_gap(
+            tok.tokenizer, backend.prompts[0], generated, backend.prompts[1]);
+        TEST_ASSERT_MSG(gap.empty(), name + ": " + gap);
+        // The prefix cache keeps no Anthropic turns.
+        const int turn = (int) (backend.prompts[0].size() + generated.size());
+        TEST_ASSERT_MSG((backend.restored_prefix == turn - 1) == (api != ToolTurnApi::anthropic),
+                        name + ": restored " + std::to_string(backend.restored_prefix));
+
+        std::string thinking, text;
+        const auto add = [](std::string & to, const json & part, const char * key) {
+            if (part.contains(key) && part[key].is_string()) to += part[key].get<std::string>();
+        };
+        if (api == ToolTurnApi::responses) {
+            for (const auto & item : answered["output"]) {
+                for (const auto & part : item.value("summary", json::array())) add(thinking, part, "text");
+                for (const auto & part : item.value("content", json::array())) add(text, part, "text");
+            }
+        } else if (api == ToolTurnApi::anthropic) {
+            for (const auto & block : answered["content"]) {
+                add(thinking, block, "thinking");
+                add(text, block, "text");
+            }
+        } else {
+            for (const auto & event : answered.is_array() ? answered : json::array({answered})) {
+                if (!event.contains("choices") || event["choices"].empty()) continue;
+                const json & choice = event["choices"][0];
+                const json message = choice.value(answered.is_array() ? "delta" : "message", json::object());
+                add(thinking, message, "reasoning_content");
+                add(text, message, "content");
+            }
+        }
+        TEST_ASSERT_MSG(thinking.find("It prints 1.") != std::string::npos &&
+                        thinking.find("Done.") == std::string::npos, name + ": " + answered.dump());
+        TEST_ASSERT_MSG(text == "Done.", name + ": " + answered.dump());
+    }
+}
+
+// tool_choice "required" on Gemma 4: the grammar lets the reply open a call in the model's
+// own format, not answer in text, and the call reads back. No other model may do that.
+TEST_CASE(ServerUnitFixture, test_gemma_forced_call_grammar) {
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
+    struct Capture : ScriptedReplyBackend {
+        std::shared_ptr<OutputConstraint> constraint;
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            if (req.sampler.constraint) constraint = req.sampler.constraint->snapshot();
+            return serve(req, io);
+        }
+    };
+    for (const std::string arch : {"gemma4", "laguna"}) {
+        auto backend_owner = std::make_unique<Capture>();
+        Capture & backend = *backend_owner;
+        backend.reply = tok.tokenizer.encode(
+            "<|tool_call>call:read{path:<|\"|>/a b<|\"|>}<tool_call|>\nIt is made, whatever follows.<turn|>");
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = arch;
+        config.max_ctx = 8192;
+        config.prefix_cache_cap = 0;
+        HttpServer server(engine, tok.tokenizer, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+        const json body = {
+            {"model", "test"}, {"max_tokens", 64}, {"tool_checks", false}, {"tool_choice", "required"},
+            {"tools", json::array({{{"type", "function"}, {"function", {
+                {"name", "read"}, {"parameters", {{"type", "object"}, {"properties", {
+                    {"path", {{"type", "string"}}}}}}}}}}})},
+            {"messages", json::array({{{"role", "user"}, {"content", "Read /a b."}}})}};
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        const bool gemma = arch == "gemma4";
+        TEST_ASSERT_MSG(backend.constraint != nullptr, wire);
+        TEST_ASSERT_MSG(backend.constraint->allows(tok.tokenizer.token_to_id("<|tool_call>")) == gemma, arch);
+        TEST_ASSERT_MSG(!backend.constraint->allows(tok.tokenizer.encode("I").front()), arch);
+        const json response = json::parse(wire.substr(wire.find("\r\n\r\n") + 4));
+        const json calls = response["choices"][0]["message"].value("tool_calls", json::array());
+        TEST_ASSERT_MSG(calls.size() == (gemma ? 1u : 0u), arch + ": " + response.dump());
+        if (gemma) TEST_ASSERT(calls[0]["function"]["arguments"] == "{\"path\":\"/a b\"}");
+    }
+}
+
+// What the client gets of a reply that holds tool tokens.
+TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
+    std::vector<std::string> user_defined = kGemmaUserDefinedTokens;
+    user_defined.push_back("<table>");
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, user_defined);
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "bash"}, {"parameters", {{"type", "object"}, {"properties", {
+            {"command", {{"type", "string"}}}}}}}}}}});
+    const auto call_with = [](const std::string & command) {
+        return "<|tool_call>call:bash{command:<|\"|>" + command + "<|\"|>}<tool_call|>";
+    };
+    const std::string call = call_with("ls"), end = "<|tool_response>";
+    const std::string thinking = "<|channel>thought\nNot " + call + " yet.\n<channel|>";
+    const std::string marked = "  <table>\n'<|turn>' <|tool_call>a <channel|>\n";
+    const std::string unclosed = "Not <|tool_call>call:bash{command:<|\"|>ls yet.\n";
+    enum : unsigned { kNoTools = 1, kNoCalls = 2, kForced = 4, kOtherModel = 8 };
+    struct Row {
+        const char * name;
+        std::string reply;
+        unsigned request;
+        std::vector<std::string> commands;
+        std::string text, reasoning;
+        bool lost = false;  // tool checks ask for the call again
+    };
+    for (const Row & row : std::vector<Row>{
+             {"text, then a call", "Let me look. " + call + end, 0, {"ls"}, "Let me look. ", ""},
+             {"a stray quote, then a call", "Let me<|\"|> look. " + call + end, 0, {"ls"}, "Let me look. ", ""},
+             {"a call, then text", call + "I list them first." + end, 0, {"ls"}, "I list them first.", ""},
+             {"text between two", "First:\n" + call + "\nThen:\n" + call + end, 0, {"ls", "ls"}, "First:\nThen:", ""},
+             {"a string with white space and markers", call_with(marked) + end, 0, {marked}, "", ""},
+             {"a tool's name in tags ahead of it", "A <bash> tag. " + call_with(" ls\n") + end, 0,
+              {" ls\n"}, "A <bash> tag. ", ""},
+             {"the same in the thinking", "<|channel>thought\nA <bash> tag.\n<channel|>" + call_with(" ls\n") + end, 0,
+              {" ls\n"}, "", "thought\nA <bash> tag.\n"},
+             {"made in the thinking", "<|channel>thought\nI list them." + call + end, 0, {"ls"}, "", "thought\nI list them."},
+             {"JSON in it", R"(<|tool_call>{"name": "bash", "arguments": {"command": "ls"}}<tool_call|>)" + end, 0,
+              {"ls"}, "", ""},
+             {"JSON in it, on a line of its own",
+              "<|tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n<tool_call|>" + end, 0,
+              {"ls"}, "", ""},
+             {"cut off", "I list them." + call.substr(0, call.size() - 14), 0, {}, "I list them.", "", true},
+             {"the second one cut off", call + call.substr(0, call.size() - 14), 0, {"ls"}, "", ""},
+             // A call that a reply quotes is not made, and nothing of the reply is lost.
+             {"quoted", "With " + call + " I list files.<turn|>", 0, {}, "With " + call + " I list files.", ""},
+             {"quoted, schematic", "It is <|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.<turn|>",
+              0, {}, "It is <|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.", ""},
+             {"quoted in the thinking, then text", thinking + "Done.<turn|>", 0, {}, "Done.",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, then a call", thinking + call + end, 0, {"ls"}, "",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, cut off", "<|channel>thought\nNot " + call + " yet", 0, {}, "",
+              "thought\nNot " + call + " yet"},
+             {"quoted in the thinking, nothing behind it", "<|channel>thought\nNot " + call + " yet.\n<channel|>" + end, 0, {}, "",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, which hands over", "<|channel>thought\nNot " + call + " yet." + end, 0, {}, "",
+              "thought\nNot " + call + " yet."},
+             {"quoted without its end", "<|channel>thought\n" + unclosed + "<channel|>Done<|\"|>.<turn|>", 0, {}, "Done.",
+              "thought\n" + unclosed},
+             {"its opening alone", "<|channel>thought\nNot <|tool_call><channel|>Done.<turn|>", 0, {}, "Done.", "thought\nNot "},
+             {"quoted without its end, then a call", "<|channel>thought\n" + unclosed + "<channel|>" + call + end, 0,
+              {"ls"}, "", "thought\n" + unclosed},
+             // tool_choice "required" leaves no doubt about a call, unless it is part of the thinking.
+             {"forced, then text", call + "\n\nLet me check.<turn|>", kForced, {"ls"}, "Let me check.", ""},
+             {"forced, but quoted", "<|channel>thought\nNot " + call + " yet", kForced, {}, "",
+              "thought\nNot " + call + " yet"},
+             // Elsewhere these tokens are markers like any other.
+             {"stray tokens", "The token <|tool_call> opens a <|\"|>call<|\"|><tool_call|>.<turn|>", 0, {},
+              "The token  opens a call.", ""},
+             {"no tools", "A " + call + "B<turn|>", kNoTools, {}, "A call:bash{command:ls}B", ""},
+             // tool_choice "none": a call that is made anyway is dropped, a quoted one is text.
+             {"not allowed", "A " + call + end, kNoCalls, {}, "A ", ""},
+             {"not allowed, but quoted", "A " + call + "B<turn|>", kNoCalls, {}, "A " + call + "B", ""},
+             // At a \x01 the reply spells a marker with other tokens.
+             {"spelled out, then a call", "It reads <|tool\x01_call>call:bash{command:x}<tool\x01_call|>. " + call + end, 0,
+              {"ls"}, "It reads <|tool_call>call:bash{command:x}<tool_call|>. ", ""},
+             {"spelled out in another model's call",
+              "{\"name\": \"bash\", \"arguments\": {\"command\": \"<|tool\x01_call>call:x{}\"}}",
+              kOtherModel, {"<|tool_call>call:x{}"}, "", ""},
+         }) {
+        std::vector<int32_t> ids;
+        for (size_t at = 0, mark; at <= row.reply.size(); at = mark + 1) {
+            mark = std::min(row.reply.find('\x01', at), row.reply.size());
+            for (const int32_t id : tok.tokenizer.encode(row.reply.substr(at, mark - at))) ids.push_back(id);
+        }
+        for (const bool stream : {false, true}) {
+            SseEmitter emitter(ApiFormat::OPENAI_CHAT, "id", "model", 1,
+                               row.request & kNoTools ? json::array() : tools, nullptr, {}, false,
+                               !(row.request & kNoCalls));
+            emitter.set_think_tags_are_tokens(true);
+            emitter.set_gemma_tool_calls(!(row.request & kOtherModel), (row.request & kForced) != 0);
+            // Without a stream the server classifies the tokens as they come, then again.
+            for (const int32_t id : ids) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tok.tokenizer, emitter, id, piece);
+                if (stream && delivery != TokenDelivery::kSkip) {
+                    emitter.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+                }
+            }
+            if (stream) {
+                emitter.emit_finish((int) ids.size(), nullptr, 4096, true);
+            } else {
+                feed_non_streaming_tokens(ids, tok.tokenizer, emitter, 4096, /*ignore_eos=*/false);
+            }
+            const std::string name = row.name + std::string(stream ? ", streamed" : "");
+            std::vector<std::string> commands;
+            for (const ToolCall & made : emitter.tool_calls()) {
+                commands.push_back(json::parse(made.arguments).value("command", "?"));
+            }
+            TEST_ASSERT_MSG(commands == row.commands, name + ": " + json(commands).dump());
+            TEST_ASSERT_MSG(emitter.accumulated_text() == row.text, name + ": " + emitter.accumulated_text());
+            TEST_ASSERT_MSG(emitter.reasoning_text() == row.reasoning, name + ": " + emitter.reasoning_text());
+            TEST_ASSERT_MSG(emitter.dropped_tool_call() == row.lost, name);
+        }
+    }
 }
 
 // Tool checks (on by default) serve a request through inner requests; their prompt must still
@@ -17341,6 +17892,135 @@ TEST_CASE(ServerUnitFixture,
 }
 
 }  // namespace
+
+#if !defined(_WIN32)  // socketpair()
+// The single-request engine: generates `reply` for every request and keeps the
+// snapshots that go to the disk cache.
+struct ScriptedDiskBackend : DiskPayloadBackend {
+    std::vector<int32_t> reply;
+
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        if (req.snap_slot >= 0 && req.snap_pos > 0) put(req.snap_slot, req.snap_pos);
+        GenerateResult result;
+        result.succeed();
+        for (const int32_t token : reply) {
+            result.tokens.push_back(token);
+            if (io.on_token && !io.on_token(token)) break;
+        }
+        live_position = (int) (req.prompt.size() + result.tokens.size()) - 1;
+        return result;
+    }
+    GenerateResult restore_and_generate_impl(int, const GenerateRequest & req,
+                                             const DaemonIO & io) override {
+        return generate_impl(req, io);
+    }
+};
+
+// A model can leave a character unfinished: most emoji are three tokens in
+// Qwen's vocabulary, each of them sampled. The client gets U+FFFD in its place.
+// What the server keeps of the turn holds the bytes as generated, and an
+// exception over them on the serving thread ends the server for every client.
+TEST_CASE(ServerUnitFixture, test_unfinished_character_in_a_tool_call) {
+    struct Model {
+        const char * arch, * codec;
+        std::vector<std::string> control, user_defined;
+        std::string before, after;  // the call around its argument
+        std::vector<std::string> words = {};
+    };
+    const std::string qwen_open = "</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n",
+                      qwen_close = "\n</parameter>\n</function>\n</tool_call>";
+    const Model models[] = {
+        {"qwen35", "qwen3.5", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"qwen35", "qwen3.8", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"deepseek41", "deepseek4.1", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
+         {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"},
+         "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+         "<｜DSML｜ parameter name=\"command\" string=\"true\">",
+         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"},
+        {"muse_glimmer", "muse-glimmer",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"}, {},
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+         "<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", {" to", "assistant"}},
+        {"laguna", "", {"<pad>", "</assistant>", "<assistant>", "<user>", "</user>", "<system>", "</system>"},
+         {"<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>",
+          "<arg_value>", "</arg_value>"},
+         "</think>\n<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>",
+         "</arg_value>\n</tool_call>"},
+    };
+    const json parameters = {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}};
+    const std::string dir = test_tmp_path("luce_test_unfinished_character").string();
+    std::string bytes;
+    for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
+
+    for (const Model & m : models) {
+        const std::string path = write_pflash_bpe_tokenizer_fixture(m.words, bytes, m.control, m.user_defined);
+        Tokenizer tokenizer;
+        TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto turn = [&](const std::string & text) {
+            std::vector<int32_t> ids = tokenizer.encode(text);
+            TEST_ASSERT(tokenizer.decode(ids) == text);
+            ids.push_back(tokenizer.eos_id());
+            return ids;
+        };
+        for (int variant = 0; variant < 4; ++variant) {
+            const bool concurrent = variant & 1, stream = variant & 2;
+            const std::string name = std::string(m.arch) + " " + m.codec +
+                (concurrent ? ", concurrent" : "") + (stream ? ", stream" : "");
+            rm_rf(dir);
+            auto single = std::make_unique<ScriptedDiskBackend>();
+            auto batch = std::make_unique<ScriptedReplySeqBackend>();
+            batch->engine.eos = tokenizer.eos_id();
+            std::vector<int32_t> & reply = concurrent ? batch->engine.reply : single->reply;
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) backend = std::move(batch);
+            else backend = std::move(single);
+            LuceEngine engine(std::move(backend));
+            ServerConfig config = disk_session_config(dir);
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 4096;
+            config.admission_coalesce_ms = 0;
+            HttpServer server(engine, tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            json messages = json::array({{{"role", "user"}, {"content", "Say ok."}}});
+            const auto send = [&](const std::string & generated) {
+                reply = turn(generated);
+                int sockets[2] = {-1, -1};
+                TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+                TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", {
+                    {"model", "test"}, {"max_tokens", 512}, {"stream", stream}, {"tool_checks", false},
+                    {"messages", messages},
+                    {"tools", json::array({{{"type", "function"},
+                                            {"function", {{"name", "bash"}, {"parameters", parameters}}}}})}}));
+                close(sockets[0]);
+                std::string wire;
+                char buf[4096];
+                for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+                close(sockets[1]);
+                return wire;
+            };
+            const std::string called = send(m.before + "echo \xF0\x9F ok" + m.after);
+            const size_t id_at = called.find("\"call_") + 1;
+            TEST_ASSERT_MSG(id_at != 0 && called.find("\xEF\xBF\xBD") != std::string::npos, name + ": " + called);
+
+            // The client sends the call back as it got it, with its result.
+            const std::string id = called.substr(id_at, called.find('"', id_at) - id_at);
+            messages.push_back({{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+                {{"id", id}, {"type", "function"},
+                 {"function", {{"name", "bash"},
+                               {"arguments", "{\"command\": \"echo \xEF\xBF\xBD\xEF\xBF\xBD ok\"}"}}}}})}});
+            messages.push_back({{"role", "tool"}, {"tool_call_id", id}, {"content", "ok"}});
+            const std::string answered = send("Done.");
+            TEST_ASSERT_MSG(answered.find("Done.") != std::string::npos, name + ": " + answered);
+        }
+    }
+    rm_rf(dir);
+}
+#endif  // !defined(_WIN32)
 
 TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reuse_without_disk_key) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -22557,6 +23237,161 @@ static std::string stop_sequence_response(HttpServer & server, int cap, bool ant
     const size_t body_at = wire.find("\r\n\r\n");
     TEST_ASSERT_MSG(body_at != std::string::npos, wire);
     return wire.substr(body_at + 4);
+}
+
+// The single-request engine: writes `reply` as far as the thinking budget lets it.
+struct BudgetedReplyBackend : MockBackend {
+    std::vector<int32_t> reply;
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        GenerateResult result;
+        result.succeed();
+        ThinkingBudget budget(req.budget_hook, req.n_gen);
+        for (size_t i = 0; i < reply.size() && budget.remaining() > 0; ++i) {
+            result.tokens.push_back(budget.apply(reply[i]).token);
+            if (!io.on_token(result.tokens.back())) break;
+        }
+        return result;
+    }
+};
+
+// The budget closes thinking that leaves max_tokens no room for the answer. These models decide
+// themselves whether to think: a reply that begins with its answer, a call or the JSON a grammar
+// asks for has nothing to close, and the close would land in the middle of it.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
+TEST_CASE(ServerUnitFixture, test_thinking_budget_leaves_answers_and_calls_alone) {
+    struct Model {
+        const char * arch, * codec, * gguf;
+        std::vector<std::string> control;
+        const char * marker, * hint;   // the model card's
+        std::string think;             // opens its thinking
+        std::string answer, call, call_end, end;
+        std::vector<std::string> words = {};
+    };
+    const Model models[] = {
+        {"gemma4", "", "LUCE_CHAT_GOLDEN_GEMMA4_GGUF",
+         {"<bos>", "<turn|>", "<|turn>", "<|channel>", "<channel|>", "<|think|>", "<|tool_response>"},
+         "", "<channel|>\n\n", "<|channel>thought\n", "", "", "", "<turn|>"},
+        {"muse_glimmer", "muse-glimmer", "LUCE_CHAT_GOLDEN_MUSE_GGUF",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"},
+         "", "", " to=self<|message|>", " to=user<|message|>",
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", "<|eot|>", {" to", "assistant"}},
+        {"inkling2", "inkling2", "LUCE_CHAT_GOLDEN_INKLING2_GGUF",
+         {"<|begin_of_text|>", "<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>",
+          "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+          "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|content_xml|>"},
+         "<|end_message|>", "<|end_message|><|message_model|><|content_text|>",
+         "<|message_model|><|content_thinking|>", "<|message_model|><|content_text|>",
+         "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"",
+         "\"}}<|end_message|>", "<|content_model_end_sampling|>"},
+    };
+    std::string text = "Line 1";
+    for (int i = 2; i < 60; ++i) text += ", line " + std::to_string(i);
+
+    const json question = {{"role", "user"}, {"content", "List the lines."}};
+    const json called = {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+        {{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{}"}}}}})}};
+    const json result = {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "ok"}};
+    const std::string quoted = json(text).dump();
+    const json string_schema = {{"type", "json_schema"}, {"json_schema", {{"name", "lines"}, {"schema", {{"type", "string"}}}}}};
+
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok(m.gguf, m.control, {}, m.words);
+        enum Want { whole_answer, whole_call, closed };
+        struct Reply {
+            const char * name;
+            std::string text;
+            Want want;
+            json messages, format = nullptr;
+        };
+        std::vector<Reply> replies = {
+            {"answer", m.answer + text, whole_answer, json::array({question})},
+            {"JSON answer", quoted, whole_answer, json::array({question}), string_schema},
+            {"thinking", m.think + text, closed, json::array({question})},
+        };
+        if (!m.call.empty()) {
+            replies.push_back({"call", m.call + text + m.call_end, whole_call, json::array({question})});
+        } else {
+            // After a tool result Gemma's prompt has opened the thinking.
+            replies.push_back({"thinking after a tool result", text, closed, json::array({question, called, result})});
+        }
+        for (const Reply & reply : replies) for (const bool concurrent : {false, true}) {
+            const std::vector<int32_t> tokens = tok.tokenizer.encode(reply.text + m.end);
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) {
+                auto owner = std::make_unique<ScriptedReplySeqBackend>();
+                owner->engine.eos = tokens.back();
+                owner->engine.reply = tokens;
+                backend = std::move(owner);
+            } else {
+                auto owner = std::make_unique<BudgetedReplyBackend>();
+                owner->reply = tokens;
+                backend = std::move(owner);
+            }
+            LuceEngine engine(std::move(backend));
+            ServerConfig config;
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 16384;
+            config.prefix_cache_cap = 0;
+            config.admission_coalesce_ms = 0;
+            config.effort_tiers.medium = 4096;
+            http_detail::configure_thinking_markers(config, tok.tokenizer, m.marker, m.hint);
+            HttpServer server(engine, tok.tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            int sockets[2] = {-1, -1};
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+            json body = {
+                {"model", "test"}, {"messages", reply.messages}, {"reasoning_effort", "medium"},
+                {"max_tokens", tokens.size() + 8}, {"tool_checks", false},
+                {"tools", json::array({{{"type", "function"}, {"function", {{"name", "bash"}, {"parameters", {
+                    {"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}}}}}}})}};
+            if (!reply.format.is_null()) body["response_format"] = reply.format;
+            TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", body));
+            close(sockets[0]);
+            std::string wire;
+            char buf[4096];
+            for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+            close(sockets[1]);
+            const size_t body_at = wire.find("\r\n\r\n");
+            TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200", 0) == 0 && body_at != std::string::npos, wire);
+
+            const json message = json::parse(wire.substr(body_at + 4))["choices"][0]["message"];
+            const auto string_of = [&](const char * key) {
+                const json value = message.value(key, json());
+                return value.is_string() ? value.get<std::string>() : std::string();
+            };
+            const std::string content = string_of("content"), reasoning = string_of("reasoning_content");
+            const json calls = message.value("tool_calls", json::array());
+            bool ok = false;
+            switch (reply.want) {
+                case whole_answer:
+                    ok = content == (reply.format.is_null() ? text : quoted) && reasoning.empty() && calls.empty();
+                    break;
+                case whole_call:
+                    ok = calls.size() == 1 && content.empty() &&
+                         json::parse(calls[0]["function"]["arguments"].get<std::string>()) == json{{"command", text}};
+                    break;
+                case closed: {
+                    // Thinking up to the budget (behind the name of Gemma's channel), then the answer.
+                    const size_t at = reasoning.find("Line 1,");
+                    const std::string thought = at == std::string::npos ? "" : reasoning.substr(at);
+                    ok = !thought.empty() && text.rfind(thought, 0) == 0 && calls.empty() && !content.empty() &&
+                         thought.size() + content.size() <= text.size() &&
+                         text.compare(text.size() - content.size(), content.size(), content) == 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                failures += std::string(m.arch) + ", " + reply.name + (concurrent ? ", concurrent" : "") +
+                            ": " + message.dump().substr(0, 400) + "\n";
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at

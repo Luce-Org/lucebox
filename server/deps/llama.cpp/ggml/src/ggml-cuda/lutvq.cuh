@@ -11,8 +11,9 @@
 #include "common.cuh"
 
 // Maximum token batch width for which GGML_TYPE_LUCE_LUTVQ MUL_MAT_ID nodes
-// are eligible for CUDA/HIP graph capture (covers decode and spec-decode verify).
-static constexpr int LUTVQ_GRAPH_MAX_TOKENS = 16;
+// are eligible for CUDA/HIP graph capture (covers decode and batched spec verify
+// up to DEEPSEEK4_MAX_GATHERED_ROWS = 64).
+static constexpr int LUTVQ_GRAPH_MAX_TOKENS = 64;
 
 // Monotonic generation bumped on every LUT-VQ registry install/replace/unregister.
 // Tracked by ggml_cuda_graph so cached CUDA/HIP graphs invalidate cleanly if
@@ -71,3 +72,8 @@ bool ggml_cuda_lutvq_registered_slice(const void * vx);
 
 // Shared eligibility predicate for `ggml_backend_cuda_device_supports_op` and runtime dispatch.
 bool ggml_cuda_lutvq_supports_op(int device, const ggml_tensor * op);
+
+// True when a GGML_TYPE_LUCE_LUTVQ MUL_MAT_ID node stays on the stream-sync-free
+// L0 decode/verify path (<= LUTVQ_GRAPH_MAX_TOKENS and not WMMA prefill), so it
+// is safe to capture and replay in a CUDA/HIP graph.
+bool ggml_cuda_lutvq_graph_compatible(int device, const ggml_tensor * op);

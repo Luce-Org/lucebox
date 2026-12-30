@@ -6,6 +6,7 @@
 #include "ggml-cuda/dequantize.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-fused-combine.cuh"
+#include "ggml-cuda/fattn.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -540,6 +541,204 @@ static __global__ void ds4_peer_copy_f32_kernel(
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         dst[i] = src[i];
+    }
+}
+
+static __global__ void ds4_peer_copy_f32_vec4_kernel(
+        const float4 * __restrict__ src,
+        float4 * __restrict__ dst,
+        const int64_t n4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; j + 3 * stride < n4; j += 4 * stride) {
+        const float4 a = src[j];
+        const float4 b = src[j + stride];
+        const float4 c = src[j + 2 * stride];
+        const float4 d = src[j + 3 * stride];
+        dst[j] = a;
+        dst[j + stride] = b;
+        dst[j + 2 * stride] = c;
+        dst[j + 3 * stride] = d;
+    }
+    for (; j < n4; j += stride) {
+        dst[j] = src[j];
+    }
+}
+
+// Batched ratio-2 compressor state update + 2-row per-dim softmax pool + RMSNorm.
+// One block per independent slot group runs chronological tokens for that slot
+// in parallel across all slots, keeping state in registers when D <= 512.
+static __global__ void __launch_bounds__(256) ds4_comp2_pool_norm_kernel(
+        const float * __restrict__ prep_kv, int64_t prep_kv_s1,
+        const float * __restrict__ prep_sc, int64_t prep_sc_s1,
+        float * __restrict__ state_kv, int64_t st_kv_s1, int64_t st_kv_s2,
+        float * __restrict__ state_sc, int64_t st_sc_s1, int64_t st_sc_s2,
+        const void * __restrict__ norm_w, bool norm_w_f16,
+        const int32_t * __restrict__ meta,
+        float * __restrict__ dst, int64_t dst_s1,
+        int D, int q, float rms_eps) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = 256 / warp_size;
+    __shared__ float s_wsum[n_warps];
+
+    const int g     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int start = meta[q + 3 * g + 0];
+    const int len   = meta[q + 3 * g + 1];
+    const int slot  = meta[q + 3 * g + 2];
+
+    float * skv_base = state_kv + (int64_t) slot * st_kv_s2;
+    float * ssc_base = state_sc + (int64_t) slot * st_sc_s2;
+
+    if (D <= 512) {
+        const int d0 = tid;
+        const int d1 = tid + 256;
+        const bool v0 = d0 < D;
+        const bool v1 = d1 < D;
+
+        float kv0_a = v0 ? skv_base[d0] : 0.0f;
+        float kv1_a = v0 ? skv_base[st_kv_s1 + d0] : 0.0f;
+        float sc0_a = v0 ? ssc_base[d0] : 0.0f;
+        float sc1_a = v0 ? ssc_base[st_sc_s1 + d0] : 0.0f;
+
+        float kv0_b = v1 ? skv_base[d1] : 0.0f;
+        float kv1_b = v1 ? skv_base[st_kv_s1 + d1] : 0.0f;
+        float sc0_b = v1 ? ssc_base[d1] : 0.0f;
+        float sc1_b = v1 ? ssc_base[st_sc_s1 + d1] : 0.0f;
+
+        const float w_a = v0 ? (norm_w_f16 ? __half2float(((const half *) norm_w)[d0]) : ((const float *) norm_w)[d0]) : 0.0f;
+        const float w_b = v1 ? (norm_w_f16 ? __half2float(((const half *) norm_w)[d1]) : ((const float *) norm_w)[d1]) : 0.0f;
+
+        for (int k = 0; k < len; ++k) {
+            const int t = start + k;
+            const int r = meta[t] & 1;
+            if (v0) {
+                const float nk = prep_kv[(int64_t) t * prep_kv_s1 + d0];
+                const float ns = prep_sc[(int64_t) t * prep_sc_s1 + d0];
+                if (r == 0) { kv0_a = nk; sc0_a = ns; } else { kv1_a = nk; sc1_a = ns; }
+            }
+            if (v1) {
+                const float nk = prep_kv[(int64_t) t * prep_kv_s1 + d1];
+                const float ns = prep_sc[(int64_t) t * prep_sc_s1 + d1];
+                if (r == 0) { kv0_b = nk; sc0_b = ns; } else { kv1_b = nk; sc1_b = ns; }
+            }
+
+            float pa = 0.0f;
+            float pb = 0.0f;
+            if (v0) {
+                const float m   = fmaxf(sc0_a, sc1_a);
+                const float e0  = expf(sc0_a - m);
+                const float e1  = expf(sc1_a - m);
+                const float inv = 1.0f / (e0 + e1);
+                pa = (e0 * inv) * kv0_a + (e1 * inv) * kv1_a;
+            }
+            if (v1) {
+                const float m   = fmaxf(sc0_b, sc1_b);
+                const float e0  = expf(sc0_b - m);
+                const float e1  = expf(sc1_b - m);
+                const float inv = 1.0f / (e0 + e1);
+                pb = (e0 * inv) * kv0_b + (e1 * inv) * kv1_b;
+            }
+
+            float s2 = warp_reduce_sum<warp_size>(pa * pa + pb * pb);
+            if ((tid % warp_size) == 0) {
+                s_wsum[tid / warp_size] = s2;
+            }
+            __syncthreads();
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < n_warps; ++w) {
+                tot += s_wsum[w];
+            }
+            __syncthreads();
+            const float scale = rsqrtf(tot / (float) D + rms_eps);
+            if (v0) dst[(int64_t) t * dst_s1 + d0] = pa * scale * w_a;
+            if (v1) dst[(int64_t) t * dst_s1 + d1] = pb * scale * w_b;
+        }
+
+        if (v0) {
+            skv_base[d0]            = kv0_a;
+            skv_base[st_kv_s1 + d0] = kv1_a;
+            ssc_base[d0]            = sc0_a;
+            ssc_base[st_sc_s1 + d0] = sc1_a;
+        }
+        if (v1) {
+            skv_base[d1]            = kv0_b;
+            skv_base[st_kv_s1 + d1] = kv1_b;
+            ssc_base[d1]            = sc0_b;
+            ssc_base[st_sc_s1 + d1] = sc1_b;
+        }
+        return;
+    }
+
+    // General fallback for D > 512.
+    for (int k = 0; k < len; ++k) {
+        const int t = start + k;
+        const int r = meta[t] & 1;
+        float thread_s2 = 0.0f;
+        for (int d = tid; d < D; d += 256) {
+            const float nk = prep_kv[(int64_t) t * prep_kv_s1 + d];
+            const float ns = prep_sc[(int64_t) t * prep_sc_s1 + d];
+            skv_base[(int64_t) r * st_kv_s1 + d] = nk;
+            ssc_base[(int64_t) r * st_sc_s1 + d] = ns;
+            const float kv0 = skv_base[d];
+            const float kv1 = skv_base[st_kv_s1 + d];
+            const float sc0 = ssc_base[d];
+            const float sc1 = ssc_base[st_sc_s1 + d];
+            const float m   = fmaxf(sc0, sc1);
+            const float e0  = expf(sc0 - m);
+            const float e1  = expf(sc1 - m);
+            const float inv = 1.0f / (e0 + e1);
+            const float p   = (e0 * inv) * kv0 + (e1 * inv) * kv1;
+            dst[(int64_t) t * dst_s1 + d] = p;
+            thread_s2 += p * p;
+        }
+        float s2 = warp_reduce_sum<warp_size>(thread_s2);
+        if ((tid % warp_size) == 0) {
+            s_wsum[tid / warp_size] = s2;
+        }
+        __syncthreads();
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < n_warps; ++w) {
+            tot += s_wsum[w];
+        }
+        __syncthreads();
+        const float scale = rsqrtf(tot / (float) D + rms_eps);
+        for (int d = tid; d < D; d += 256) {
+            const float w_d = norm_w_f16 ? __half2float(((const half *) norm_w)[d]) : ((const float *) norm_w)[d];
+            dst[(int64_t) t * dst_s1 + d] *= scale * w_d;
+        }
+    }
+}
+
+// Chronological per-group row scatter into F16/F32 cache without intra-slot write races.
+static __global__ void __launch_bounds__(256) ds4_set_rows_grouped_kernel(
+        void * __restrict__ cache, bool cache_f16, int64_t cache_s1, int64_t max_rows,
+        const float * __restrict__ values, int64_t val_s1,
+        const int64_t * __restrict__ rows,
+        const int32_t * __restrict__ meta,
+        int D, int q) {
+    const int g     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int start = meta[q + 3 * g + 0];
+    const int len   = meta[q + 3 * g + 1];
+    for (int k = 0; k < len; ++k) {
+        const int t = start + k;
+        const int64_t r = rows[t];
+        if (r < 0 || r >= max_rows) continue;
+        const float * vrow = values + (int64_t) t * val_s1;
+        if (cache_f16) {
+            half * crow = (half *) cache + r * cache_s1;
+            for (int d = tid; d < D; d += 256) {
+                crow[d] = __float2half(vrow[d]);
+            }
+        } else {
+            float * crow = (float *) cache + r * cache_s1;
+            for (int d = tid; d < D; d += 256) {
+                crow[d] = vrow[d];
+            }
+        }
     }
 }
 
@@ -1492,9 +1691,64 @@ void ggml_cuda_op_moe_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         // kernel is exact with both eager execution and HIP graph replay.
         const int64_t n = ggml_nelements(dst);
         const int block = 256;
-        const int grid = (int) ((n + block - 1) / block);
-        ds4_peer_copy_f32_kernel<<<grid, block, 0, ctx.stream()>>>(
-            (const float *) source_data, (float *) dst->data, n);
+        if ((((uintptr_t) source_data | (uintptr_t) dst->data) & 15) == 0 && (n & 3) == 0) {
+            const int64_t n4 = n / 4;
+            const int grid = (int) std::min<int64_t>(64, std::max<int64_t>(1, (n4 + block - 1) / block));
+            ds4_peer_copy_f32_vec4_kernel<<<grid, block, 0, ctx.stream()>>>(
+                (const float4 *) source_data, (float4 *) dst->data, n4);
+        } else {
+            const int grid = (int) ((n + block - 1) / block);
+            ds4_peer_copy_f32_kernel<<<grid, block, 0, ctx.stream()>>>(
+                (const float *) source_data, (float *) dst->data, n);
+        }
+        return;
+    }
+    if (mode == GGML_MOE_FUSED_COMP2_POOL_NORM) {
+        const ggml_tensor * prep_kv  = dst->src[0];
+        const ggml_tensor * prep_sc  = dst->src[1];
+        ggml_tensor * state_kv       = dst->src[2];
+        ggml_tensor * state_sc       = dst->src[3];
+        const ggml_tensor * norm_w   = dst->src[4];
+        const ggml_tensor * meta_i32 = dst->src[5];
+        const int n_groups = ggml_get_op_params_i32(dst, 1);
+        const float rms_eps = ggml_get_op_params_f32(dst, 2);
+        GGML_ASSERT(prep_kv && prep_sc && state_kv && state_sc && norm_w && meta_i32);
+        GGML_ASSERT(prep_kv->nb[0] == sizeof(float) && prep_sc->nb[0] == sizeof(float));
+        GGML_ASSERT(state_kv->nb[0] == sizeof(float) && state_sc->nb[0] == sizeof(float));
+        GGML_ASSERT(dst->nb[0] == sizeof(float));
+        ds4_comp2_pool_norm_kernel<<<n_groups, 256, 0, ctx.stream()>>>(
+            (const float *) prep_kv->data, (int64_t) (prep_kv->nb[1] / sizeof(float)),
+            (const float *) prep_sc->data, (int64_t) (prep_sc->nb[1] / sizeof(float)),
+            (float *) state_kv->data, (int64_t) (state_kv->nb[1] / sizeof(float)), (int64_t) (state_kv->nb[2] / sizeof(float)),
+            (float *) state_sc->data, (int64_t) (state_sc->nb[1] / sizeof(float)), (int64_t) (state_sc->nb[2] / sizeof(float)),
+            norm_w->data, norm_w->type == GGML_TYPE_F16,
+            (const int32_t *) meta_i32->data,
+            (float *) dst->data, (int64_t) (dst->nb[1] / sizeof(float)),
+            (int) prep_kv->ne[0], (int) prep_kv->ne[1], rms_eps);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (mode == GGML_MOE_FUSED_MLA_PAGED_BATCH) {
+        ggml_cuda_op_ds4_mla_paged_batch(ctx, dst);
+        return;
+    }
+    if (mode == GGML_MOE_FUSED_SET_ROWS_GROUPED) {
+        ggml_tensor * cache          = dst->src[0];
+        const ggml_tensor * values   = dst->src[1];
+        const ggml_tensor * rows_i64 = dst->src[2];
+        const ggml_tensor * meta_i32 = dst->src[3];
+        const int n_groups = ggml_get_op_params_i32(dst, 1);
+        GGML_ASSERT(cache && values && rows_i64 && meta_i32);
+        const bool cache_f16 = cache->type == GGML_TYPE_F16;
+        const size_t cache_es = cache_f16 ? sizeof(half) : sizeof(float);
+        GGML_ASSERT(cache->nb[0] == cache_es && values->nb[0] == sizeof(float));
+        ds4_set_rows_grouped_kernel<<<n_groups, 256, 0, ctx.stream()>>>(
+            cache->data, cache_f16, (int64_t) (cache->nb[1] / cache_es), cache->ne[1],
+            (const float *) values->data, (int64_t) (values->nb[1] / sizeof(float)),
+            (const int64_t *) rows_i64->data,
+            (const int32_t *) meta_i32->data,
+            (int) values->ne[0], (int) values->ne[1]);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (mode == GGML_MOE_FUSED_OWNER) {

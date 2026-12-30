@@ -19,6 +19,10 @@ uint64_t dspark_drafter_generation();
 // cache hit or miss without reaching into the cache).
 uint64_t dspark_chain_graph_build_count();
 
+// Releases thread-local cached batched Markov chain graphs and allocators so
+// temporary device buffers return to the backend before large prefill passes.
+void dspark_release_batched_head_cache();
+
 bool dspark_markov_correct_greedy_chain(const DraftWeights & dw,
                                         ggml_backend_t backend,
                                         DFlashTarget & target,
@@ -47,6 +51,31 @@ bool dspark_markov_correct_greedy_chain_fused(const DraftWeights & dw,
                                               std::vector<float> * confidence_out = nullptr,
                                               const float * confidence_hidden = nullptr,
                                               std::vector<float> * logit_margin_out = nullptr);
+
+// Multi-slot batched fused Markov chain: projects all `n_slots * (q_len - 1)`
+// candidate hidden columns in ONE `lm_head` matmul and runs `q_len - 1`
+// batched Markov correction steps across all `n_slots` simultaneously.
+// `candidate_hidden_depth_major`: [hdim, n_slots, q_len - 1] (depth-major:
+//   column `(d * n_slots + s)` is candidate depth `d` (0..q_len-2) for slot `s`).
+// `seeds`: [n_slots] committed seed token id per slot.
+// `draft_tokens_out`: filled with [n_slots * q_len] slot-major tokens:
+//   `draft_tokens_out[s * q_len + 0] = seeds[s]`,
+//   `draft_tokens_out[s * q_len + 1 + d] = candidate d of slot s`.
+// `confidence_out`: optional [n_slots * (q_len - 1)] slot-major confidence scores.
+bool dspark_markov_correct_greedy_chain_fused_batched(
+    const DraftWeights & dw,
+    ggml_backend_t backend,
+    ggml_tensor * lm_head,
+    const float * candidate_hidden_depth_major,
+    int n_slots,
+    int q_len,
+    const int32_t * seeds,
+    std::vector<int32_t> & draft_tokens_out,
+    std::vector<float> * confidence_out = nullptr,
+    const float * confidence_hidden_depth_major = nullptr,
+    const ggml_tensor * dev_hidden_slot_major = nullptr,
+    const ggml_tensor * dev_confidence_hidden_slot_major = nullptr,
+    int dev_block_stride = 0);
 
 // The fused chain with the vocabulary split across ranks that run the same
 // graph in lockstep (a cluster's head and workers). Each rank projects rows

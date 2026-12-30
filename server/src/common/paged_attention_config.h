@@ -24,30 +24,22 @@ inline constexpr int DEEPSEEK4_MAX_STREAMED_PAGED_SEQUENCES =
     DEEPSEEK4_MAX_PAGED_SEQUENCES < 8 ? DEEPSEEK4_MAX_PAGED_SEQUENCES : 8;
 // Monolithic exact serving packs chronological prompt rows into the gathered
 // graph, sharing this row budget between decode and prompt sequences.
-inline constexpr int DEEPSEEK4_MAX_GATHERED_ROWS = 16;
+// Sized to 64 so batched DSpark speculative verification scales cleanly
+// through C=8..10 concurrent slots at full q=5 (e.g. 8 slots x q=5 = 40 rows,
+// 10 slots x q=5 = 50 rows) in a single gathered graph.
+inline constexpr int DEEPSEEK4_MAX_GATHERED_ROWS = 64;
 // Routed-expert part width for packed steps: the RDNA3 MUL_MAT_ID MMVQ ceiling.
 inline constexpr int DEEPSEEK4_MAX_MOE_ROWS_PER_PART = 8;
 
-// Expert-owner switches paged DeepSeek V4.1 serving is not qualified with:
-// they were on when paged serving faulted the GPU in September
-// (server/docs/DS41.md, Reliability). Under
-// --paged-attention a launch profile's default for one of them is left out;
-// one the operator sets is refused by the backend. LUCE_DS4_TP_NATIVE_ROUTE_WIDTH
-// is not listed: every paged step runs what it selects (see the routed FFN in
-// deepseek4_fused_verify.inc), so it changes nothing there. LUCE_MMID_GROUPED
-// and LUCE_DS4_TP_GROUPED_MMVQ / LUCE_MOE_TP_GROUPED_MMVQ stay listed for their
-// history, though a paged split step already does what they select wherever it
-// keeps each row exact: each owner runs its rows together and asks for the
-// grouped kernel per product (moe_overlap.h, 3). LUCE_MOE_Q8_HANDOFF
-// is listed because paged steps were never qualified with it (it hands the
-// secondary owner Q8_1 rows of the input).
+// Expert-owner switches paged DeepSeek V4.1 serving leaves out by default.
+// Device join, route prefork, main route weights, masked routes, and batched
+// peer copies are qualified on resident dual-GPU V4.1 (e.g. LuceDS41-128G
+// LUT-VQ) and cut scheduler splits from 201 to 81 per step. Legacy ROCmFP2
+// coarse-owner and Q8 handoff switches remain excluded here.
 inline constexpr const char * DEEPSEEK41_PAGED_UNQUALIFIED_ENV[] = {
     "LUCE_DS4_TP_GROUPED_MMVQ", "LUCE_MOE_TP_GROUPED_MMVQ", "LUCE_MMID_GROUPED",
-    "LUCE_DS4_TP_MASKED_ROUTES",
-    "LUCE_DS4_TP_BATCH_SPLIT_COPIES", "GGML_CUDA_BATCH_PEER_COPIES", "GGML_BATCH_PEER_COPIES",
-    "LUCE_DS4_TP_DEVICE_JOIN", "LUCE_MOE_TP_DEVICE_JOIN", "LUCE_DS4_TP_DEVICE_JOIN_SPLIT",
-    "LUCE_DS4_TP_FUSED_HC_JOIN", "LUCE_DS4_TP_ROUTE_PREFORK", "LUCE_MOE_TP_ROUTE_PREFORK",
-    "LUCE_DS4_TP_COARSE_OWNER", "LUCE_MOE_TP_COARSE_OWNER", "LUCE_DS4_TP_MAIN_ROUTE_WEIGHTS",
+    "LUCE_DS4_TP_FUSED_HC_JOIN",
+    "LUCE_DS4_TP_COARSE_OWNER", "LUCE_MOE_TP_COARSE_OWNER",
     "LUCE_CUDA_MMVQ_MOE_ROWS_PER_BLOCK", "LUCE_MOE_Q8_HANDOFF",
 };
 

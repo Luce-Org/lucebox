@@ -406,6 +406,12 @@ TokenDelivery classify_generated_token(
     if (ink == 2) return TokenDelivery::kText;
     if (ink == 3) return TokenDelivery::kThinkTag;
 
+    // Gemma 4 tool calls. Ahead of the thinking channel: the text a call
+    // carries may hold the channel's tokens.
+    const int gemma = emitter.consume_gemma_call_token(raw, piece, text);
+    if (gemma == 1) return TokenDelivery::kSkip;
+    if (gemma == 2) return TokenDelivery::kText;
+
     // Gemma4 thinking channel (<|channel> / <channel|>) and Qwen3.6
     // thinking markers share one mapped dialect. The Qwen markers
     // <think> (id 248068) and </think> (id 248069) are SINGLE special
@@ -440,18 +446,18 @@ TokenDelivery classify_generated_token(
         return TokenDelivery::kText;
     }
 
-    // Other special/control tokens are internal chat control markers.
-    // Byte-fallback tokens such as <0xAB> are text and must still reach the
-    // emitter.
+    // Other control tokens are internal chat markers, and so are the added
+    // tokens spelled <|...> or <...>. A token the vocabulary types as normal
+    // is text however it is spelled: `<>`, `<?>` and `<()>` are single tokens
+    // in most vocabularies. Byte-fallback tokens such as <0xAB> are text too.
     if (tokenizer.is_control_token(token)) {
         return TokenDelivery::kSkip;
     }
-    if (raw.size() >= 2 && raw[0] == '<' && raw[1] == '|') {
-        return TokenDelivery::kSkip;
-    }
-    if (raw.size() >= 2 && raw[0] == '<' && raw.back() == '>' &&
-        !(raw.size() == 6 && raw[1] == '0' && raw[2] == 'x')) {
-        return TokenDelivery::kSkip;
+    if (raw.size() >= 2 && raw[0] == '<' && !tokenizer.is_normal_token(token)) {
+        const bool byte_fallback = raw.size() == 6 && raw[1] == '0' && raw[2] == 'x';
+        if (raw[1] == '|' || (raw.back() == '>' && !byte_fallback)) {
+            return TokenDelivery::kSkip;
+        }
     }
 
     text = piece;

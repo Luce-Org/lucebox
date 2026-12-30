@@ -8,6 +8,7 @@
 #include "deepseek4_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -26,9 +27,11 @@ struct DeepSeek4StagedPrefill {
     std::vector<int32_t> prompt;
     int prefix = 0;
     DeepSeek4Cache * staging = nullptr;
+    bool deferred_start = false; // queued for the shared text staging cache
     int done = 0;        // leading prompt rows already in `staging`
     int restored = 0;    // of those, the rows a prefix checkpoint restored
     std::vector<int> cuts;  // rows a chunk must end at (restore points), ascending
+    std::vector<float> captured_features; // trailing <= n_swa DSpark features
     std::string error;   // set once the request cannot finish
     bool finished() const { return !error.empty() || done >= prefix; }
     // Where the next chunk must end.
@@ -125,6 +128,7 @@ private:
         struct Member {
             int slot = -1;
             ImagePromptHandle images;  // keeps the pass's image rows alive
+            DeepSeek4Cache * staging = nullptr;
             uint64_t request_id = 0;   // identifies the request (text too)
             int rows = 0;
         };
@@ -135,6 +139,7 @@ private:
     };
     std::unique_ptr<StagedPass> staged_pass_;
     bool staging_in_flight(int slot) const;
+    bool shared_staging_busy() const;
     PendingImage * pending_image(int slot);
     void advance_pending_images(bool decoding, bool idle);
 
@@ -161,6 +166,54 @@ private:
     // Per slot: the outcome of its capture, reported with the slot's next
     // planned prefill output (a step may only answer planned slots).
     std::vector<PrefixStoreEvent> capture_events_;
+    // Batched DSpark speculative decode state for paged concurrency.
+    static constexpr int kMaxSpecRollbackTokens = 6;
+    struct SlotSpecState {
+        std::vector<float> feat_win;  // [2 * n_swa * feat_row] sliding buffer
+        int feat_start = 0;           // oldest valid row index in feat_win
+        int feat_len = 0;             // valid rows in feat_win (0..n_swa)
+        const float * feat_data(size_t feat_row) const {
+            return feat_len > 0 ? (feat_win.data() + (size_t) feat_start * feat_row) : nullptr;
+        }
+        void reset() {
+            feat_start = 0;
+            feat_len = 0;
+        }
+    };
+    void trim_decode_graphs_if_low_vram(int rows);
+    bool spec_active() const;
+    int spec_verify_width(const StepPlan & plan) const;
+    void append_slot_features(int slot, const float * src, int n_rows);
+    void reset_slot_spec(int slot);
+    bool ensure_raw_rollback_buffer();
+    StepResult batched_dspark_step(const StepPlan & plan, int q_cap);
+
+    std::vector<SlotSpecState> slot_spec_;
+    ggml_backend_buffer_t raw_rb_buf_ = nullptr;
+    uint8_t * raw_rb_base_ = nullptr;
+    size_t raw_rb_layer_stride_ = 0;
+    size_t raw_rb_slot_stride_ = 0;
+    size_t raw_rb_row_bytes_ = 0;
+    // Batched DSpark per-step scratch buffers.
+    std::vector<int32_t> spec_slot_ids_;
+    std::vector<int32_t> spec_seeds_;
+    std::vector<int> spec_committed_;
+    std::vector<int> spec_ctx_lens_;
+    std::vector<const float *> spec_ctx_ptrs_;
+    std::vector<int32_t> spec_noise_ids_;
+    std::vector<float> spec_noise_embed_;
+    std::vector<float> spec_draft_hidden_;
+    std::vector<float> spec_cand_hidden_;
+    std::vector<int32_t> spec_draft_tokens_;
+    std::vector<float> spec_capture_out_;
+    Ds4VerifyWindowRows spec_window_rows_;
+    std::vector<BatchSlotManager::StepAppend> spec_appends_;
+    std::vector<int> spec_verify_pos_;
+    std::vector<int> spec_lane_base_;
+    std::vector<std::vector<std::pair<float, int>>> spec_dist_rows_;
+    std::vector<int32_t> spec_row_hist_;
+    std::vector<float> plain_capture_out_;
+
     // Reused per-step scratch buffers to avoid hot-loop heap churn.
     struct PrefillLane {
         int slot = -1;

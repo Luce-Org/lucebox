@@ -430,7 +430,7 @@ static size_t ds4_fused_verify_hybrid_slot_limit() {
         // slot); each built slot also keeps its 32 MiB host metadata arena,
         // so a fully populated q5 cache holds up to 768 MiB of host memory.
         const long default_slots = ds4_env_flag("LUCE_DS4_Q5_VERIFY")
-            ? (long) Ds4FusedVerifyCache::kSlotCount : 8;
+            ? (long) Ds4FusedVerifyCache::kSlotCount : 24;
         const long requested = raw ? std::strtol(raw, nullptr, 10)
                                    : default_slots;
         return (size_t) std::max<long>(
@@ -535,14 +535,17 @@ static bool ds4_build_fused_verify_graph(
         Ds4EngramAsync * engram_upload = nullptr,
         // Pinned staging for the expert LUT uploads; nullptr copies them one
         // blocking set at a time.
-        PinnedStage * lut_stage = nullptr) {
+        PinnedStage * lut_stage = nullptr,
+        // Optional parent cache supplying shared GPU scratch buffers across
+        // serially-executed paged hybrid slots.
+        Ds4FusedVerifyCache * shared_vc = nullptr) {
     const bool report_build_timing =
         ds4_env_flag("LUCE_DS4_VERIFY_BUILD_TIMING");
     const auto build_t0 = Ds4TimingClock::now();
     const bool paged_mode = paged_cache && paged_rows;
     if (!paged_mode && !cache) return false;
     if (paged_mode) {
-        if (q < 1 || q > 16 ||
+        if (q < 1 || q > DEEPSEEK4_MAX_GATHERED_ROWS ||
             paged_rows->size() != (size_t) w.n_layer) {
             return false;
         }
@@ -583,7 +586,7 @@ static bool ds4_build_fused_verify_graph(
         }
     }
     const size_t lora_extra = lora_extra_graph_nodes(w.lora.get()) * (size_t) std::max(2, 2 * q + 2);
-    const size_t graph_capacity = (q > 8 ? 131072u : 65536u) + lora_extra;
+    const size_t graph_capacity = (q > 32 ? 262144u : (q > 16 ? 196608u : (q > 8 ? 131072u : 65536u))) + lora_extra;
     std::array<ggml_backend_t, 3> sched_backends{};
     if (hybrid) {
         sched_backends = {backend, hybrid->cold_backend, hybrid->cpu_backend};
@@ -632,7 +635,7 @@ static bool ds4_build_fused_verify_graph(
     // metadata.  Keeping 32 MiB leaves nearly 5x headroom while avoiding the
     // cost (and retained UMA footprint) of zero-filling 256 MiB for every
     // compressor-boundary shape in the cache.
-    const size_t arena_size = 32u * 1024 * 1024 +
+    const size_t arena_size = (q > 32 ? 64u : (q > 16 ? 48u : 32u)) * 1024 * 1024 +
                               lora_extra * ggml_tensor_overhead() * 4 +
                               (lora_extra > 0 ? ggml_graph_overhead_custom(lora_extra, false) : 0);
     if (fg.sg.meta_arena.size() < arena_size) fg.sg.meta_arena.resize(arena_size);
@@ -661,6 +664,7 @@ static bool ds4_build_fused_verify_graph(
     }
     // Engram tables live on rank 0; its decoded rows reach the other ranks.
     ggml_tensor * engram_keys_all = ex.engram_keys;
+    std::vector<ggml_tensor *> engram_keys_layers(engram ? (size_t) engram->n_layers() : 0u, nullptr);
     // Split verify nodes the scheduler keeps on the target: the keys upload and
     // the Engram projection chunks.
     std::vector<ggml_tensor *> target_nodes;
@@ -668,19 +672,45 @@ static bool ds4_build_fused_verify_graph(
         engram_keys_all = ds4_cluster_broadcast_node(ctx, ex.engram_keys, *cluster_rt);
         if (!engram_keys_all) return false;
         cluster_nodes.push_back(engram_keys_all);
+    } else if (hybrid && engram_upload && engram_keys_all && engram &&
+               engram->n_layers() > 0 && engram->n_layers() <= Ds4EngramAsync::kMaxLayers) {
+        // One box: upload each Engram layer's slice independently right before
+        // its first consumer so Layer 1 never waits on Layer 14's SSD reads.
+        for (int e = 0; e < engram->n_layers(); ++e) {
+            ggml_tensor * slice_e = ggml_view_2d(
+                ctx, ex.engram_keys, ex.engram_keys->ne[0], q,
+                ex.engram_keys->nb[1], (size_t) e * ex.engram_keys->nb[2]);
+            ggml_tensor * uploaded = ggml_cluster_allreduce_inplace(
+                ctx, slice_e, &Ds4EngramAsync::upload_layer_node, engram_upload->layer_handle(e));
+            engram_keys_layers[(size_t) e] = uploaded;
+            target_nodes.push_back(uploaded);
+        }
+        ex.engram_upload = true;
+        ex.engram_upload_layers = engram->n_layers();
     } else if (hybrid && engram_upload && engram_keys_all) {
-        // One box: the keys arrive through a node the graph meets right ahead
-        // of layer 1's Engram, its first consumer, so the table read overlaps
-        // the input fill, the launch and layer 0.
         engram_keys_all = ggml_cluster_allreduce_inplace(ctx, ex.engram_keys, &Ds4EngramAsync::upload_node,
                                                          engram_upload);
         target_nodes.push_back(engram_keys_all);
         ex.engram_upload = true;
+        ex.engram_upload_layers = 0;
+    }
+    if (engram && engram_keys_all) {
+        for (int e = 0; e < engram->n_layers(); ++e) {
+            if (!engram_keys_layers[(size_t) e]) {
+                engram_keys_layers[(size_t) e] = ggml_view_2d(
+                    ctx, engram_keys_all, engram_keys_all->ne[0], q,
+                    engram_keys_all->nb[1], (size_t) e * engram_keys_all->nb[2]);
+            }
+        }
     }
     ex.q = q;
     ex.pos_q = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, q);  ggml_set_input(ex.pos_q);
     ex.neg_q = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, q);  ggml_set_input(ex.neg_q);
     ex.rawrows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, q); ggml_set_input(ex.rawrows);
+    if (paged_mode) {
+        ex.flat_rawrows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, q);
+        ggml_set_input(ex.flat_rawrows);
+    }
     ex.saved_rawrows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, q);
     ggml_set_input(ex.saved_rawrows);
     if (!paged_mode && q > 1) {
@@ -713,6 +743,131 @@ static bool ds4_build_fused_verify_graph(
     fg.i64_bundle = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, comp_slots);
     ggml_set_input(fg.i64_bundle);
 
+    // Detect contiguous per-slot multi-row runs for paged lane-batch attention
+    // (V4.1 shared_index_topk, ratio > 0): replaces per-lane raw_history
+    // get_rows/concat/cast/set_rows and 1-query flash_attn_ext with direct
+    // in-place F16 ring reads and 1 q-query split-KV flash_attn_ext per slot.
+    std::vector<Ds4FusedVerifyCache::Extra::PagedSlotGroup> paged_groups;
+    bool paged_groups_ok = false;
+    if (paged_mode && paged_history_buckets && w.shared_index_topk &&
+        w.head_dim == 512 && w.n_rot == 64 &&
+        ds4_lane_batch_enabled() && ds4_segmented_kv_enabled(w) &&
+        !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
+        !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV")) {
+        paged_groups_ok = true;
+        int t = 0;
+        while (t < q) {
+            const auto & r0 = (*paged_rows)[0][(size_t) t];
+            if (r0.slot < 0) { paged_groups_ok = false; break; }
+            int len = 1;
+            while (t + len < q && len < 16) {
+                const auto & rk = (*paged_rows)[0][(size_t) (t + len)];
+                if (rk.slot != r0.slot || rk.position != r0.position + len) break;
+                ++len;
+            }
+            for (int u = t + len; u < q; ++u) {
+                if ((*paged_rows)[0][(size_t) u].slot == r0.slot) {
+                    paged_groups_ok = false;
+                    break;
+                }
+            }
+            if (!paged_groups_ok) break;
+            paged_groups.push_back({t, len, r0.slot});
+            t += len;
+        }
+        bool any_multi = false;
+        for (const auto & g : paged_groups) if (g.len >= 2) any_multi = true;
+        if (!any_multi) paged_groups_ok = false;
+    }
+    int first_ratio0_layer = -1;
+    if (paged_mode) {
+        ex.paged_batch_layers.assign((size_t) w.n_layer, {});
+        if (paged_groups_ok) {
+            for (int il = 0; il < w.n_layer; ++il) {
+                const int ratio = (int) w.compress_ratios[il];
+                if (ratio != 0 && ratio != 1 && ratio != 2) continue;
+                const DeepSeek4PagedLayerCache & plc = paged_cache->layers[(size_t) il];
+                if (!plc.raw_kv || plc.raw_kv->type != GGML_TYPE_F16 ||
+                    plc.raw_kv->ne[1] != w.n_swa) {
+                    continue;
+                }
+                if (ratio == 0) {
+                    if (plc.raw_kv->nb[2] != (size_t) DS4_PAGE_TOKENS * plc.raw_kv->nb[1] ||
+                        (w.n_head % 4) != 0) {
+                        continue;
+                    }
+                    Ds4FusedVerifyCache::Extra::PagedBatchLayer pbl;
+                    pbl.active = true;
+                    pbl.is_kv_src = (first_ratio0_layer < 0);
+                    if (first_ratio0_layer < 0) first_ratio0_layer = il;
+                    pbl.ratio = 0;
+                    pbl.groups.reserve(paged_groups.size());
+                    for (const auto & pg : paged_groups) {
+                        Ds4FusedVerifyCache::Extra::PagedBatchLayer::Group grp{};
+                        grp.start = pg.start;
+                        grp.len = pg.len;
+                        grp.slot = pg.slot;
+                        grp.comp_base_n = 0;
+                        grp.n_emit = 0;
+                        grp.comp_n = 0;
+                        grp.n_attn = (int64_t) w.n_swa;
+                        pbl.groups.push_back(grp);
+                    }
+                    ex.paged_batch_layers[(size_t) il] = std::move(pbl);
+                    continue;
+                }
+                const DeepSeek4PagedLayerCache & cplc = ds4_comp_cache(*paged_cache, w, il);
+                if (!cplc.comp_kv || cplc.comp_kv->type != GGML_TYPE_F16) {
+                    continue;
+                }
+                bool ok = true;
+                Ds4FusedVerifyCache::Extra::PagedBatchLayer pbl;
+                pbl.active = true;
+                pbl.is_kv_src = deepseek4_is_kv_source(w, il);
+                pbl.ratio = ratio;
+                pbl.groups.reserve(paged_groups.size());
+                for (const auto & pg : paged_groups) {
+                    const size_t base_n = (*paged_rows)[(size_t) il][(size_t) pg.start].compressed_history.size();
+                    Ds4FusedVerifyCache::Extra::PagedBatchLayer::Group grp{};
+                    grp.start = pg.start;
+                    grp.len = pg.len;
+                    grp.slot = pg.slot;
+                    grp.comp_base_n = (int64_t) base_n;
+                    for (int k = 0; k < pg.len; ++k) {
+                        const auto & r = (*paged_rows)[(size_t) il][(size_t) (pg.start + k)];
+                        if (r.slot != pg.slot || r.compressed_history.size() != base_n) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    // Fixed parity-invariant emit capacity = pg.len: non-emitting
+                    // ratio=2 lanes write to their unpublished physical row and
+                    // are masked -inf for all queries.
+                    grp.n_emit = pg.len;
+                    grp.comp_n = grp.comp_base_n + grp.n_emit;
+                    if (grp.comp_n <= 1) { ok = false; break; }
+                    if (grp.comp_n > w.n_indexer_top_k && !cplc.index_comp_kv) { ok = false; break; }
+                    grp.n_attn = (int64_t) w.n_swa + grp.comp_n;
+                    pbl.groups.push_back(grp);
+                }
+                if (ok) {
+                    ex.paged_batch_layers[(size_t) il] = std::move(pbl);
+                }
+            }
+            // Ensure every reader agrees with its kv_source layer's batch mode.
+            for (int il = 0; il < w.n_layer; ++il) {
+                if (!ex.paged_batch_layers[(size_t) il].active) continue;
+                if (ex.paged_batch_layers[(size_t) il].ratio == 0) continue;
+                const int kv_src = deepseek4_kv_source_layer(w, il);
+                if (kv_src < 0 || kv_src >= w.n_layer ||
+                    !ex.paged_batch_layers[(size_t) kv_src].active) {
+                    ex.paged_batch_layers[(size_t) il] = {};
+                }
+            }
+        }
+    }
+
     // Mask bundle: q>1 preserves the q ring rows that the batch overwrites,
     // so its attention span is [n_swa + padded + q].  q=1 reads the current
     // row through the in-graph ring update and has no preserved-row suffix,
@@ -720,6 +875,14 @@ static bool ds4_build_fused_verify_graph(
     int64_t mask_total = 0;
     if (paged_mode && paged_history_buckets) {
         for (int il = 0; il < w.n_layer; ++il) {
+            if (ex.paged_batch_layers[(size_t) il].active) {
+                if (ex.paged_batch_layers[(size_t) il].is_kv_src) {
+                    for (const auto & g : ex.paged_batch_layers[(size_t) il].groups) {
+                        mask_total += g.n_attn * g.len;
+                    }
+                }
+                continue;
+            }
             const int ratio = (int) w.compress_ratios[il];
             for (int t = 0; t < q; ++t) {
                 const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
@@ -762,6 +925,7 @@ static bool ds4_build_fused_verify_graph(
     // Back every gathered lane's scalar and index inputs with shared
     // tensors. Their sizes are fixed by the prepared history shape key.
     int64_t paged_gather_total = 0;
+    bool paged_has_multi_row = false;
     if (paged_mode) {
         std::vector<uint8_t> counted_kv_src((size_t) w.n_layer, 0);
         for (int il = 0; il < w.n_layer; ++il) {
@@ -769,6 +933,7 @@ static bool ds4_build_fused_verify_graph(
             bool layer_independent = true;
             for (int t = 0; t < q && layer_independent; ++t) {
                 const int s = (*paged_rows)[(size_t) il][(size_t) t].slot;
+                if (s < 0) continue;
                 for (int prior = 0; prior < t; ++prior) {
                     if (s == (*paged_rows)[(size_t) il][(size_t) prior].slot) {
                         layer_independent = false;
@@ -776,10 +941,21 @@ static bool ds4_build_fused_verify_graph(
                     }
                 }
             }
+            if (!layer_independent) paged_has_multi_row = true;
+            if (ex.paged_batch_layers[(size_t) il].active) {
+                if (ex.paged_batch_layers[(size_t) il].is_kv_src) {
+                    for (const auto & g : ex.paged_batch_layers[(size_t) il].groups) {
+                        paged_gather_total += g.comp_n;
+                    }
+                }
+                continue;
+            }
             const int kv_src = layer_ratio > 0 ? deepseek4_kv_source_layer(w, il) : -1;
-            const bool share_comp = layer_independent && kv_src >= 0 &&
-                kv_src < w.n_layer && counted_kv_src[(size_t) kv_src] != 0;
-            if (layer_independent && kv_src >= 0 && kv_src < w.n_layer) {
+            const bool is_src = layer_ratio > 0 && deepseek4_is_kv_source(w, il);
+            const bool can_share_stage = kv_src >= 0 && kv_src < w.n_layer &&
+                (layer_independent || !is_src);
+            const bool share_comp = can_share_stage && counted_kv_src[(size_t) kv_src] != 0;
+            if (can_share_stage) {
                 counted_kv_src[(size_t) kv_src] = 1;
             }
             for (int t = 0; t < q; ++t) {
@@ -792,7 +968,32 @@ static bool ds4_build_fused_verify_graph(
                 }
             }
         }
-        ex.paged_i32_n = (int64_t) 5 * w.n_layer * q;
+        int64_t paged_i32_extra = 0;
+        if (paged_groups_ok && !paged_groups.empty()) {
+            ex.raw_group_meta_off = (int64_t) 5 * w.n_layer * q + paged_i32_extra;
+            ex.raw_group_meta.assign((size_t) q + 3 * paged_groups.size(), 0);
+            for (size_t gi = 0; gi < paged_groups.size(); ++gi) {
+                const size_t base = (size_t) q + gi * 3;
+                ex.raw_group_meta[base + 0] = paged_groups[gi].start;
+                ex.raw_group_meta[base + 1] = paged_groups[gi].len;
+                ex.raw_group_meta[base + 2] = paged_groups[gi].slot;
+            }
+            paged_i32_extra += (int64_t) ex.raw_group_meta.size();
+        }
+        for (int il = 0; il < w.n_layer; ++il) {
+            auto & pbl = ex.paged_batch_layers[(size_t) il];
+            if (pbl.active && pbl.is_kv_src && pbl.ratio == 2 && !pbl.groups.empty()) {
+                pbl.comp2_pos_off = (int64_t) 5 * w.n_layer * q + paged_i32_extra;
+                paged_i32_extra += q;
+                pbl.comp2_meta_off = (int64_t) 5 * w.n_layer * q + paged_i32_extra;
+                paged_i32_extra += q + 3 * (int64_t) pbl.groups.size();
+            }
+            if (pbl.active && !pbl.groups.empty()) {
+                pbl.mla_meta_off = (int64_t) 5 * w.n_layer * q + paged_i32_extra;
+                paged_i32_extra += 8 * (int64_t) pbl.groups.size();
+            }
+        }
+        ex.paged_i32_n = (int64_t) 5 * w.n_layer * q + paged_i32_extra;
         ex.paged_i64_n = (int64_t) 8 * w.n_layer * q;
         ex.paged_gather_n = std::max<int64_t>(paged_gather_total, 1);
         ex.paged_i32 = ggml_new_tensor_1d(
@@ -818,12 +1019,21 @@ static bool ds4_build_fused_verify_graph(
 
     std::vector<ggml_tensor *> capture_layers(capture_ids.size(), nullptr);
     std::vector<ggml_tensor *> attention_contexts;
-    // Tokenwise lanes record every token's compressor window row so a
-    // rejected suffix can be rolled back (Ds4VerifyWindowRows).
+    // Tokenwise lanes (and multi-row-per-slot paged speculative batches) record
+    // every token's compressor window row so a rejected suffix can be rolled
+    // back on-device (Ds4VerifyWindowRows).
     std::vector<ggml_tensor *> window_kv_rows, window_score_rows;
-    if (n_lanes > 1) {
+    if (!paged_mode && n_lanes > 1) {
         for (int il = 0; il < w.n_layer; ++il) {
             if (deepseek4_is_window_state(cache->layers[(size_t) il].attn_compressor,
+                                          (int) w.compress_ratios[il])) {
+                ex.window_layers.push_back(il);
+            }
+        }
+    } else if (paged_mode && paged_has_multi_row) {
+        for (int il = 0; il < w.n_layer; ++il) {
+            if (deepseek4_is_kv_source(w, il) &&
+                deepseek4_is_window_state(paged_cache->layers[(size_t) il].attn_compressor,
                                           (int) w.compress_ratios[il])) {
                 ex.window_layers.push_back(il);
             }
@@ -844,10 +1054,20 @@ static bool ds4_build_fused_verify_graph(
         std::vector<int64_t> lane_comp_off;
         std::vector<int64_t> lane_comp_n;
         std::vector<ggml_tensor *> lane_comp_gather;
+        // Per-slot batch stage slices (one gather + one mask slice per slot across all reader layers).
+        bool slot_batched = false;
+        std::vector<int64_t> group_comp_off;
+        std::vector<int64_t> group_comp_n;
+        std::vector<int64_t> group_mask_off;
     };
     std::vector<PagedKvSourceStage> paged_source_stages(
         paged_mode ? (size_t) w.n_layer : 0u);
     std::vector<ggml_tensor *> lane_selection((size_t) (paged_mode ? q : n_lanes), nullptr);
+    std::vector<ggml_tensor *> paged_slot_carriers(paged_groups.size(), nullptr);
+    std::vector<std::tuple<int64_t, int, ggml_tensor *>> paged_identity_cache;
+    if (paged_mode) {
+        ex.paged.resize((size_t) w.n_layer * (size_t) q);
+    }
     // Lane batch: the batched ops' selections, shared across layers, and the
     // latest index source's selection for all lanes (lane_selection's twin).
     Ds4LaneBatchSelections lane_batch_selections;
@@ -884,8 +1104,7 @@ static bool ds4_build_fused_verify_graph(
             const int64_t r0 = (int64_t) (il - (il_e - n_chunks)) * chunk_rows;
             if (r0 < 0 || r0 >= rows || r0 != engram_kv_done[(size_t) e]) continue;
             const int64_t n = std::min<int64_t>(chunk_rows, rows - r0);
-            ggml_tensor * keys_e = ggml_view_2d(ctx, engram_keys_all, engram_keys_all->ne[0], q,
-                                                engram_keys_all->nb[1], (size_t) e * engram_keys_all->nb[2]);
+            ggml_tensor * keys_e = engram_keys_layers[(size_t) e];
             ggml_tensor * part = ggml_mul_mat(ctx,
                 ggml_view_2d(ctx, Le.engram_wkv, Le.engram_wkv->ne[0], n,
                              Le.engram_wkv->nb[1], (size_t) r0 * Le.engram_wkv->nb[1]),
@@ -911,13 +1130,11 @@ static bool ds4_build_fused_verify_graph(
 
         const int lane_q = q;
         const int lane_start = 0;
-        const int lane_kv_start = kv_start + lane_start;
         const size_t hybrid_idx = (size_t) il;
 
         // ── Engram: the n-gram memory enters the residual copies ──
         if (const int e = engram ? engram->layer_index(il) : -1; e >= 0) {
-            ggml_tensor * keys = ggml_view_2d(ctx, engram_keys_all, engram_keys_all->ne[0], q,
-                                              engram_keys_all->nb[1], (size_t) e * engram_keys_all->nb[2]);
+            ggml_tensor * keys = engram_keys_layers[(size_t) e];
             ggml_tensor * h3 = ggml_reshape_3d(ctx, ggml_cont(ctx, hc_cur), n_embd, n_hc, q);
             ggml_tensor * kv_pre = engram_kv_pre[(size_t) e];
             if (kv_pre) {
@@ -974,6 +1191,8 @@ static bool ds4_build_fused_verify_graph(
             // preserves each column's arithmetic through sixteen rows.
             // Only projections are shared: same-slot compressor mutations
             // remain chronological inside each lane below.
+            const bool slot_batch_layer = ex.paged_batch_layers[(size_t) il].active;
+            const bool is_kv_src_layer = ratio > 0 && deepseek4_is_kv_source(w, il);
             if (!hybrid && q > 1 && ratio > 0 && L.attn_compressor_kv &&
                 L.attn_compressor_gate &&
                 L.attn_compressor_kv->type == GGML_TYPE_Q4_0_ROCMFP4_FAST &&
@@ -982,17 +1201,525 @@ static bool ds4_build_fused_verify_graph(
                     ctx, L.attn_compressor_kv, attn_normed, projection_columns, w.lora.get());
                 batched_proj.compressor_score = ds4_mul_mat_columns(
                     ctx, L.attn_compressor_gate, attn_normed, projection_columns, w.lora.get());
+            } else if (hybrid && q > 1 && ratio > 0 && is_kv_src_layer &&
+                       !(slot_batch_layer && ratio == 1) &&
+                       L.attn_compressor_kv &&
+                       L.attn_compressor_kv->type == GGML_TYPE_F16 &&
+                       (!L.attn_compressor_gate ||
+                        L.attn_compressor_gate->type == GGML_TYPE_F16)) {
+                batched_proj.compressor_kv = lora_mul_mat(
+                    ctx, w.lora.get(), L.attn_compressor_kv, attn_normed);
+                if (L.attn_compressor_gate) {
+                    batched_proj.compressor_score = lora_mul_mat(
+                        ctx, w.lora.get(), L.attn_compressor_gate, attn_normed);
+                }
             }
             build_mla_qkv_rope(
                 ctx, batched_proj, w, ds4_rope_params(w, ratio), q,
                 ex.pos_q, /*fuse_q_rope=*/false);
-            ggml_tensor * contexts = ggml_new_tensor_2d(
+            const int paged_window_idx = [&] {
+                const auto it = std::find(ex.window_layers.begin(), ex.window_layers.end(), il);
+                return it == ex.window_layers.end() ? -1 : (int) (it - ex.window_layers.begin());
+            }();
+            auto assign_group_mask_off = [&](PagedKvSourceStage & stg, bool is_src, size_t gi, auto & g) {
+                if (is_src) {
+                    g.mask_off = mask_off;
+                    mask_off += g.n_attn * g.len;
+                    stg.group_mask_off.push_back(g.mask_off);
+                } else {
+                    GGML_ASSERT(gi < stg.group_mask_off.size());
+                    g.mask_off = stg.group_mask_off[gi];
+                }
+            };
+            auto emit_paged_batch_mla_and_raw_scatter = [&](auto & pbl,
+                    ggml_tensor * comp_f16, ggml_tensor * all_sel, int max_sel_cap) {
+                const int n_groups = (int) pbl.groups.size();
+                ggml_tensor * all_lane_kv_f16 = ggml_cast(ctx, batched_proj.kv, GGML_TYPE_F16);
+                ggml_tensor * mla_meta_view = ggml_view_1d(
+                    ctx, ex.paged_i32, (int64_t) n_groups * 8,
+                    (size_t) pbl.mla_meta_off * sizeof(int32_t));
+                ggml_tensor * out = ggml_ds4_mla_paged_batch(
+                    ctx, batched_proj.q, plc.raw_kv, comp_f16,
+                    fg.mask_bundle_f16, mla_meta_view, all_sel,
+                    ex.saved_rawrows, all_lane_kv_f16, L.attn_sinks,
+                    n_groups, max_sel_cap, 1.0f / sqrtf((float) w.head_dim));
+                ggml_build_forward_expand(gf, out);
+
+                ggml_tensor * raw_kv_2d = ggml_view_2d(
+                    ctx, plc.raw_kv, w.head_dim,
+                    (int64_t) DS4_PAGE_TOKENS * plc.raw_kv->ne[2],
+                    plc.raw_kv->nb[1], 0);
+                ggml_tensor * raw_group_meta_view = ggml_view_1d(
+                    ctx, ex.paged_i32, (int64_t) ex.raw_group_meta.size(),
+                    (size_t) ex.raw_group_meta_off * sizeof(int32_t));
+                ggml_tensor * kv_rows_all = ggml_is_contiguous(batched_proj.kv)
+                    ? batched_proj.kv : ggml_cont(ctx, batched_proj.kv);
+                ggml_build_forward_expand(
+                    gf, ggml_ds4_set_rows_grouped(
+                        ctx, raw_kv_2d, kv_rows_all, ex.flat_rawrows,
+                        raw_group_meta_view, n_groups));
+                return out;
+            };
+            ggml_tensor * contexts = nullptr;
+            if (slot_batch_layer && ex.paged_batch_layers[(size_t) il].ratio == 0) {
+                auto & pbl = ex.paged_batch_layers[(size_t) il];
+                PagedKvSourceStage & src_stage = paged_source_stages[(size_t) first_ratio0_layer];
+                const int n_groups = (int) pbl.groups.size();
+                if (pbl.is_kv_src) {
+                    src_stage.group_mask_off.clear();
+                    src_stage.group_mask_off.reserve((size_t) n_groups);
+                }
+                pbl.mla_meta.assign((size_t) n_groups * 8, 0);
+                for (size_t gi = 0; gi < pbl.groups.size(); ++gi) {
+                    auto & g = pbl.groups[gi];
+                    assign_group_mask_off(src_stage, pbl.is_kv_src, gi, g);
+                    const size_t mb = gi * 8;
+                    pbl.mla_meta[mb + 0] = g.slot;
+                    pbl.mla_meta[mb + 1] = g.start;
+                    pbl.mla_meta[mb + 2] = g.len;
+                    pbl.mla_meta[mb + 5] = (int32_t) g.mask_off;
+                    pbl.mla_meta[mb + 6] = -1;
+                }
+                contexts = emit_paged_batch_mla_and_raw_scatter(pbl, plc.raw_kv, ex.saved_rawrows, /*max_sel_cap=*/0);
+                if (hybrid && contexts) attention_contexts.push_back(contexts);
+            } else if (slot_batch_layer) {
+                auto & pbl = ex.paged_batch_layers[(size_t) il];
+                const int kv_src = deepseek4_kv_source_layer(w, il);
+                PagedKvSourceStage & src_stage = paged_source_stages[(size_t) kv_src];
+
+                // Step 1: at kv_source layers, run compressor updates and gather
+                // each slot's compressed history ONCE into F16 for all reader layers.
+                if (pbl.is_kv_src) {
+                    for (int t = 0; t < q; ++t) {
+                        auto & px = ex.paged[(size_t) il * q + t];
+                        const int64_t lane_idx = (int64_t) il * q + t;
+                        px.i32_base = lane_idx * 5;
+                        px.i64_base = lane_idx * 7;
+                        auto scalar_i32 = [&](int slot_idx) {
+                            return ggml_view_1d(ctx, ex.paged_i32, 1,
+                                (size_t) (px.i32_base + slot_idx) * sizeof(int32_t));
+                        };
+                        auto scalar_i64 = [&](int slot_idx) {
+                            return ggml_view_1d(ctx, ex.paged_i64, 1,
+                                (size_t) (px.i64_base + slot_idx) * sizeof(int64_t));
+                        };
+                        px.pos = scalar_i32(0);
+                        px.neg_pos = scalar_i32(1);
+                        px.comp_write = scalar_i64(1);
+                        px.state_row = scalar_i64(2);
+                        px.comp_read = scalar_i32(2);
+                        px.ape = scalar_i32(3);
+                        px.comp_pos = scalar_i32(4);
+                    }
+                    ggml_tensor * comp_kv_cur = cplc.comp_kv;
+                    ggml_tensor * index_kv_cur = cplc.index_comp_kv;
+                    const DeepSeek4Layer * latent_index =
+                        (L.indexer_k && cplc.index_comp_kv) ? &L : nullptr;
+                    if (ratio == 1 && L.attn_compressor_kv) {
+                        ggml_tensor * comp_writes_all = ggml_view_1d(
+                            ctx, ex.paged_i64, q,
+                            (size_t) (7 * w.n_layer * q + il * q) * sizeof(int64_t));
+                        ggml_tensor * last_col = ggml_view_2d(
+                            ctx, attn_normed, n_embd, 1, attn_normed->nb[1],
+                            (size_t) (q - 1) * attn_normed->nb[1]);
+                        DeepSeek4CompressorState dummy_state{};
+                        std::vector<DeepSeek4I64ArrayBinding> bi64;
+                        std::vector<DeepSeek4I32ArrayBinding> bi32;
+                        build_compressor_step(
+                            ctx, gf, last_col,
+                            L.attn_compressor_ape, L.attn_compressor_kv,
+                            L.attn_compressor_gate, L.attn_compressor_norm,
+                            dummy_state, comp_kv_cur, ratio, w.head_dim,
+                            0, w.n_rot, w.rms_eps,
+                            w.compress_rope_freq_base, w.rope_scale_factor,
+                            w.rope_yarn_beta_fast, w.rope_yarn_beta_slow,
+                            (int) w.rope_orig_ctx,
+                            nullptr, nullptr, comp_writes_all, ex.pos_q,
+                            bi64, bi32, &comp_kv_cur, nullptr,
+                            attn_normed, q, 0, false, nullptr,
+                            /*paged_physical_row=*/true,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            latent_index, index_kv_cur, &index_kv_cur,
+                            w.lora.get());
+                        if (!bi32.empty() || !bi64.empty()) {
+                            std::fprintf(stderr,
+                                "[deepseek4-paged] layer %d slot-batch ratio-1 compressor took dynamic inputs\n", il);
+                            return false;
+                        }
+                    } else if (ratio == 2 && L.attn_compressor_kv && L.attn_compressor_gate &&
+                               L.attn_compressor_norm && !L.attn_compressor_ape &&
+                               batched_proj.compressor_kv && batched_proj.compressor_score &&
+                               cplc.attn_compressor.state_kv && cplc.attn_compressor.state_score &&
+                               cplc.attn_compressor.state_kv->type == GGML_TYPE_F32 &&
+                               cplc.attn_compressor.state_score->type == GGML_TYPE_F32 &&
+                               cplc.attn_compressor.state_kv->ne[0] == w.head_dim &&
+                               cplc.attn_compressor.state_kv->ne[1] == 2 &&
+                               pbl.comp2_pos_off >= 0 && pbl.comp2_meta_off >= 0 &&
+                               !pbl.groups.empty()) {
+                        // Fused batched ratio-2 KV-source compressor: replaces q per-token
+                        // build_compressor_step subgraphs (~18*q launches) with 1 batched
+                        // state+pool+norm kernel, batched RoPE + indexer_k, and chronological
+                        // per-group scatter (~8 launches total, 100% parity-invariant).
+                        const int n_groups = (int) pbl.groups.size();
+                        ggml_tensor * comp_pos_all = ggml_view_1d(
+                            ctx, ex.paged_i32, q,
+                            (size_t) pbl.comp2_pos_off * sizeof(int32_t));
+                        ggml_tensor * comp_meta_all = ggml_view_1d(
+                            ctx, ex.paged_i32, q + 3 * (int64_t) n_groups,
+                            (size_t) pbl.comp2_meta_off * sizeof(int32_t));
+                        ggml_tensor * comp_writes_all = ggml_view_1d(
+                            ctx, ex.paged_i64, q,
+                            (size_t) (7 * w.n_layer * q + il * q) * sizeof(int64_t));
+
+                        ggml_tensor * pooled = ggml_ds4_comp2_pool_norm(
+                            ctx, batched_proj.compressor_kv, batched_proj.compressor_score,
+                            cplc.attn_compressor.state_kv, cplc.attn_compressor.state_score,
+                            L.attn_compressor_norm, comp_meta_all, n_groups, w.rms_eps);
+
+                        const float rope_scale = w.rope_scale_factor > 0.0f ? (1.0f / w.rope_scale_factor) : 1.0f;
+                        float rope_attn = 1.0f;
+                        if (rope_scale > 0.0f) {
+                            rope_attn /= (1.0f + 0.1f * logf(1.0f / rope_scale));
+                        }
+                        ggml_tensor * index_key = nullptr;
+                        if (latent_index && latent_index->indexer_k &&
+                            latent_index->indexer_k_norm && index_kv_cur) {
+                            const int index_dim = (int) index_kv_cur->ne[0];
+                            index_key = lora_mul_mat(ctx, w.lora.get(), latent_index->indexer_k, pooled);
+                            index_key = build_rms_norm(ctx, index_key, latent_index->indexer_k_norm, w.rms_eps);
+                            index_key = build_tail_rope_2d(
+                                ctx, index_key, comp_pos_all, w.n_rot, index_dim, q,
+                                w.compress_rope_freq_base, rope_scale, 1.0f, rope_attn,
+                                w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, (int) w.rope_orig_ctx);
+                            index_key = ggml_ds4_indexer_qat_plain(ctx, ggml_cont(ctx, index_key));
+                        }
+                        pooled = build_tail_rope_2d(
+                            ctx, pooled, comp_pos_all, w.n_rot, w.head_dim, q,
+                            w.compress_rope_freq_base, rope_scale, 1.0f, rope_attn,
+                            w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, (int) w.rope_orig_ctx);
+                        comp_kv_cur = ggml_ds4_set_rows_grouped(
+                            ctx, comp_kv_cur, pooled, comp_writes_all, comp_meta_all, n_groups);
+                        ggml_build_forward_expand(gf, comp_kv_cur);
+                        if (index_key) {
+                            index_kv_cur = ggml_ds4_set_rows_grouped(
+                                ctx, index_kv_cur, index_key, comp_writes_all, comp_meta_all, n_groups);
+                            ggml_build_forward_expand(gf, index_kv_cur);
+                        }
+                        if (paged_window_idx >= 0) {
+                            // Column t of compressor_kv / compressor_score IS the exact row written
+                            // into state_kv[slot, pos % 2] / state_score[slot, pos % 2]; keep the
+                            // batched projection outputs alive and expose zero-kernel views for rollback.
+                            ggml_set_output(batched_proj.compressor_kv);
+                            ggml_set_output(batched_proj.compressor_score);
+                            for (const auto & g : pbl.groups) {
+                                for (int k = 0; k < g.len; ++k) {
+                                    const int t = g.start + k;
+                                    ggml_tensor * kv_row = ggml_view_2d(
+                                        ctx, batched_proj.compressor_kv,
+                                        batched_proj.compressor_kv->ne[0], 1,
+                                        batched_proj.compressor_kv->nb[1],
+                                        (size_t) t * batched_proj.compressor_kv->nb[1]);
+                                    ggml_tensor * sc_row = ggml_view_2d(
+                                        ctx, batched_proj.compressor_score,
+                                        batched_proj.compressor_score->ne[0], 1,
+                                        batched_proj.compressor_score->nb[1],
+                                        (size_t) t * batched_proj.compressor_score->nb[1]);
+                                    ggml_set_output(kv_row);
+                                    ggml_set_output(sc_row);
+                                    ggml_build_forward_expand(gf, kv_row);
+                                    ggml_build_forward_expand(gf, sc_row);
+                                    window_kv_rows.push_back(kv_row);
+                                    window_score_rows.push_back(sc_row);
+                                }
+                            }
+                        }
+                    } else if (L.attn_compressor_kv) {
+                        for (const auto & g : pbl.groups) {
+                            DeepSeek4CompressorState attn_state{};
+                            const size_t st_off = (size_t) g.slot * cplc.attn_compressor.state_kv->nb[2];
+                            attn_state.state_kv = ggml_view_2d(ctx, cplc.attn_compressor.state_kv,
+                                cplc.attn_compressor.state_kv->ne[0], cplc.attn_compressor.state_kv->ne[1],
+                                cplc.attn_compressor.state_kv->nb[1], st_off);
+                            attn_state.state_score = ggml_view_2d(ctx, cplc.attn_compressor.state_score,
+                                cplc.attn_compressor.state_score->ne[0], cplc.attn_compressor.state_score->ne[1],
+                                cplc.attn_compressor.state_score->nb[1], st_off);
+                            for (int k = 0; k < g.len; ++k) {
+                                const int t = g.start + k;
+                                const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
+                                const auto & px = ex.paged[(size_t) il * q + t];
+                                ggml_tensor * col = ggml_view_2d(ctx, attn_normed, n_embd, 1,
+                                    attn_normed->nb[1], (size_t) t * attn_normed->nb[1]);
+                                ggml_tensor * prep_kv = batched_proj.compressor_kv
+                                    ? ggml_view_2d(ctx, batched_proj.compressor_kv,
+                                        batched_proj.compressor_kv->ne[0], 1,
+                                        batched_proj.compressor_kv->nb[1],
+                                        (size_t) t * batched_proj.compressor_kv->nb[1]) : nullptr;
+                                ggml_tensor * prep_sc = batched_proj.compressor_score
+                                    ? ggml_view_2d(ctx, batched_proj.compressor_score,
+                                        batched_proj.compressor_score->ne[0], 1,
+                                        batched_proj.compressor_score->nb[1],
+                                        (size_t) t * batched_proj.compressor_score->nb[1]) : nullptr;
+                                std::vector<DeepSeek4I64ArrayBinding> bi64;
+                                std::vector<DeepSeek4I32ArrayBinding> bi32;
+                                build_compressor_step(
+                                    ctx, gf, col,
+                                    L.attn_compressor_ape, L.attn_compressor_kv,
+                                    L.attn_compressor_gate, L.attn_compressor_norm,
+                                    attn_state, comp_kv_cur, ratio, w.head_dim,
+                                    (int) rows.position, w.n_rot, w.rms_eps,
+                                    w.compress_rope_freq_base, w.rope_scale_factor,
+                                    w.rope_yarn_beta_fast, w.rope_yarn_beta_slow,
+                                    (int) w.rope_orig_ctx,
+                                    px.ape, px.state_row, px.comp_write, px.comp_pos,
+                                    bi64, bi32, &comp_kv_cur, nullptr,
+                                    nullptr, 1, -1, false, nullptr,
+                                    /*paged_physical_row=*/true,
+                                    prep_kv, prep_sc, nullptr, nullptr, nullptr, nullptr,
+                                    latent_index, index_kv_cur, &index_kv_cur,
+                                    w.lora.get(), /*force_pool=*/true);
+                                if (!bi32.empty() || !bi64.empty()) {
+                                    std::fprintf(stderr,
+                                        "[deepseek4-paged] layer %d lane %d slot-batch compressor took dynamic inputs\n", il, t);
+                                    return false;
+                                }
+                                if (paged_window_idx >= 0) {
+                                    // Runtime-indexed capture via px.ape (pos % 2) keeps the
+                                    // window rollback graph 100% parity-independent.
+                                    window_kv_rows.push_back(ggml_get_rows(
+                                        ctx, attn_state.state_kv, px.ape));
+                                    window_score_rows.push_back(ggml_get_rows(
+                                        ctx, attn_state.state_score, px.ape));
+                                    ggml_set_output(window_kv_rows.back());
+                                    ggml_set_output(window_score_rows.back());
+                                    ggml_build_forward_expand(gf, window_kv_rows.back());
+                                    ggml_build_forward_expand(gf, window_score_rows.back());
+                                }
+                            }
+                        }
+                    }
+                    const int64_t gather_begin = paged_gather_off;
+                    int64_t total_slot_comp = 0;
+                    src_stage.group_comp_off.clear();
+                    src_stage.group_comp_n.clear();
+                    for (auto & g : pbl.groups) {
+                        g.comp_gather_off = paged_gather_off;
+                        src_stage.group_comp_off.push_back(total_slot_comp);
+                        src_stage.group_comp_n.push_back(g.comp_n);
+                        paged_gather_off += g.comp_n;
+                        total_slot_comp += g.comp_n;
+                    }
+                    ggml_tensor * all_idx = ggml_view_1d(
+                        ctx, ex.paged_gather, total_slot_comp,
+                        (size_t) gather_begin * sizeof(int32_t));
+                    ggml_tensor * comp_f32 = ggml_get_rows(ctx, comp_kv_cur, all_idx);
+                    ggml_tensor * comp_f16 = ggml_cast(ctx, comp_f32, GGML_TYPE_F16);
+                    ggml_build_forward_expand(gf, comp_f16);
+                    ggml_tensor * index_f16 = nullptr;
+                    if (index_kv_cur) {
+                        ggml_tensor * idx_f32 = ggml_get_rows(ctx, index_kv_cur, all_idx);
+                        index_f16 = ggml_cast(ctx, idx_f32, GGML_TYPE_F16);
+                        ggml_build_forward_expand(gf, index_f16);
+                    }
+                    src_stage.slot_batched = true;
+                    src_stage.comp_kv = cplc.comp_kv;
+                    src_stage.index_comp_kv = cplc.index_comp_kv;
+                    src_stage.comp_stage = comp_f32;
+                    src_stage.comp_stage_f16 = comp_f16;
+                    src_stage.index_stage_f16 = index_f16;
+                    src_stage.comp_begin = gather_begin;
+                    src_stage.comp_count = total_slot_comp;
+                }
+                if (!src_stage.slot_batched || !src_stage.comp_stage_f16 ||
+                    src_stage.group_comp_off.size() != pbl.groups.size()) {
+                    return false;
+                }
+
+                // Step 2: per-slot selection + batched multi-slot split-KV MLA
+                // directly over each slot's in-place [head_dim, n_swa] F16 ring.
+                if (pbl.is_kv_src) {
+                    src_stage.group_mask_off.clear();
+                    src_stage.group_mask_off.reserve(pbl.groups.size());
+                }
+                const bool use_mla_paged_batch =
+                    !pbl.groups.empty() &&
+                    pbl.mla_meta_off >= 0 &&
+                    ex.flat_rawrows != nullptr &&
+                    ex.raw_group_meta_off >= 0 &&
+                    fg.identity_rows != nullptr &&
+                    w.head_dim == 512 &&
+                    (w.n_head % 4) == 0 &&
+                    plc.raw_kv->nb[2] == (size_t) DS4_PAGE_TOKENS * plc.raw_kv->nb[1];
+                auto build_group_selection = [&](size_t gi, auto & g, ggml_tensor *& out_sel) -> bool {
+                    assign_group_mask_off(src_stage, pbl.is_kv_src, gi, g);
+                    if (g.comp_n <= w.n_indexer_top_k) {
+                        paged_slot_carriers[gi] = nullptr;
+                        out_sel = nullptr;
+                        return true;
+                    }
+                    const int64_t g_comp_off = src_stage.group_comp_off[gi];
+                    ggml_tensor * slot_index_f16 = src_stage.index_stage_f16
+                        ? ggml_view_2d(ctx, src_stage.index_stage_f16,
+                            src_stage.index_stage_f16->ne[0], g.comp_n,
+                            src_stage.index_stage_f16->nb[1],
+                            (size_t) g_comp_off * src_stage.index_stage_f16->nb[1])
+                        : nullptr;
+                    ggml_tensor * vis = deepseek4_is_index_source(w, il)
+                        ? ggml_cont(ctx, ggml_view_2d(
+                              ctx, fg.mask_bundle, g.comp_n, g.len,
+                              (size_t) g.n_attn * sizeof(float),
+                              (size_t) (g.mask_off + w.n_swa) * sizeof(float)))
+                        : nullptr;
+                    const bool full = (g.start == 0 && g.len == q);
+                    ggml_tensor * qr_g = full ? batched_proj.normalized_q_lora
+                        : ggml_cont(ctx, ggml_view_2d(
+                              ctx, batched_proj.normalized_q_lora,
+                              batched_proj.normalized_q_lora->ne[0], g.len,
+                              batched_proj.normalized_q_lora->nb[1],
+                              (size_t) g.start * batched_proj.normalized_q_lora->nb[1]));
+                    ggml_tensor * cur_g = full ? attn_normed
+                        : ggml_cont(ctx, ggml_view_2d(
+                              ctx, attn_normed, n_embd, g.len,
+                              attn_normed->nb[1],
+                              (size_t) g.start * attn_normed->nb[1]));
+                    ggml_tensor * pos_g = full ? ex.pos_q
+                        : ggml_view_1d(ctx, ex.pos_q, g.len, (size_t) g.start * sizeof(int32_t));
+                    const int eff_kv_start = std::max<int>(
+                        (int) (*paged_rows)[(size_t) il][(size_t) g.start].position,
+                        ratio * (w.n_indexer_top_k + 1));
+                    out_sel = ds4_lane_batch_shared_selection(
+                        ctx, w, L, il, qr_g, cur_g, slot_index_f16,
+                        (int) g.comp_n, eff_kv_start, pos_g, vis,
+                        &paged_slot_carriers[gi]);
+                    if (!out_sel) {
+                        std::fprintf(stderr,
+                            "[deepseek4-paged] layer %d slot %d batch selection failed\n",
+                            il, g.slot);
+                        return false;
+                    }
+                    return true;
+                };
+                if (use_mla_paged_batch) {
+                    const int n_groups = (int) pbl.groups.size();
+                    pbl.mla_meta.assign((size_t) n_groups * 8, 0);
+                    std::vector<ggml_tensor *> sel_1d;
+                    int64_t sel_cursor = 0;
+                    int max_sel_cap = 1;
+                    bool batch_caps_ok = true;
+                    for (size_t gi = 0; gi < pbl.groups.size(); ++gi) {
+                        auto & g = pbl.groups[gi];
+                        ggml_tensor * selection = nullptr;
+                        if (!build_group_selection(gi, g, selection)) return false;
+                        int sel_off = -1;
+                        int sel_cap = (int) g.comp_n;
+                        if (selection) {
+                            sel_cap = (int) selection->ne[0];
+                            sel_off = (int) sel_cursor;
+                            sel_cursor += (int64_t) sel_cap * g.len;
+                            ggml_tensor * sel_flat = ggml_reshape_1d(
+                                ctx, ggml_is_contiguous(selection) ? selection : ggml_cont(ctx, selection),
+                                (int64_t) sel_cap * g.len);
+                            sel_1d.push_back(sel_flat);
+                        }
+                        if (sel_cap > 1024 || g.len > 16) batch_caps_ok = false;
+                        max_sel_cap = std::max(max_sel_cap, sel_cap);
+                        const size_t mb = gi * 8;
+                        pbl.mla_meta[mb + 0] = g.slot;
+                        pbl.mla_meta[mb + 1] = g.start;
+                        pbl.mla_meta[mb + 2] = g.len;
+                        pbl.mla_meta[mb + 3] = (int32_t) src_stage.group_comp_off[gi];
+                        pbl.mla_meta[mb + 4] = (int32_t) g.comp_n;
+                        pbl.mla_meta[mb + 5] = (int32_t) g.mask_off;
+                        pbl.mla_meta[mb + 6] = sel_off;
+                        pbl.mla_meta[mb + 7] = sel_cap;
+                    }
+                    GGML_ASSERT(batch_caps_ok);
+                    // Balanced concatenation of non-identity selections (zero copies when all identity).
+                    ggml_tensor * all_selection = fg.identity_rows;
+                    if (!sel_1d.empty()) {
+                        while (sel_1d.size() > 1) {
+                            std::vector<ggml_tensor *> next;
+                            next.reserve((sel_1d.size() + 1) / 2);
+                            for (size_t i = 0; i < sel_1d.size(); i += 2) {
+                                next.push_back(i + 1 < sel_1d.size()
+                                    ? ggml_concat(ctx, sel_1d[i], sel_1d[i + 1], 0) : sel_1d[i]);
+                            }
+                            sel_1d = std::move(next);
+                        }
+                        all_selection = sel_1d[0];
+                    }
+                    contexts = emit_paged_batch_mla_and_raw_scatter(
+                        pbl, src_stage.comp_stage_f16, all_selection, max_sel_cap);
+                } else {
+                for (size_t gi = 0; gi < pbl.groups.size(); ++gi) {
+                    auto & g = pbl.groups[gi];
+                    ggml_tensor * selection = nullptr;
+                    if (!build_group_selection(gi, g, selection)) return false;
+                    const int64_t g_comp_off = src_stage.group_comp_off[gi];
+                    ggml_tensor * slot_comp_f16 = ggml_view_2d(
+                        ctx, src_stage.comp_stage_f16, w.head_dim, g.comp_n,
+                        src_stage.comp_stage_f16->nb[1],
+                        (size_t) g_comp_off * src_stage.comp_stage_f16->nb[1]);
+                    ggml_tensor * slot_mask_f16 = ggml_view_2d(
+                        ctx, fg.mask_bundle_f16, g.n_attn, g.len,
+                        (size_t) g.n_attn * sizeof(ggml_fp16_t),
+                        (size_t) g.mask_off * sizeof(ggml_fp16_t));
+                    if (!selection) {
+                        for (const auto & e : paged_identity_cache) {
+                            if (std::get<0>(e) == g.comp_n && std::get<1>(e) == g.len) {
+                                selection = std::get<2>(e);
+                                break;
+                            }
+                        }
+                        if (!selection) {
+                            ggml_tensor * id_col = ggml_view_2d(
+                                ctx, fg.identity_rows, g.comp_n, 1,
+                                (size_t) g.comp_n * sizeof(int32_t), 0);
+                            selection = (g.len == 1) ? id_col
+                                : ggml_repeat(ctx, id_col,
+                                      ggml_new_tensor_2d(ctx, GGML_TYPE_I32, g.comp_n, g.len));
+                            paged_identity_cache.emplace_back(g.comp_n, g.len, selection);
+                        }
+                    }
+
+                    ggml_tensor * slot_raw_kv = ggml_view_2d(
+                        ctx, plc.raw_kv, w.head_dim, DS4_PAGE_TOKENS,
+                        plc.raw_kv->nb[1], (size_t) g.slot * plc.raw_kv->nb[2]);
+                    ggml_tensor * slot_q = (g.start == 0 && g.len == q)
+                        ? batched_proj.q
+                        : ggml_view_3d(ctx, batched_proj.q, w.head_dim, w.n_head, g.len,
+                              batched_proj.q->nb[1], batched_proj.q->nb[2],
+                              (size_t) g.start * batched_proj.q->nb[2]);
+                    ggml_tensor * slot_kv = (g.start == 0 && g.len == q)
+                        ? batched_proj.kv
+                        : ggml_view_2d(ctx, batched_proj.kv, w.head_dim, g.len,
+                              batched_proj.kv->nb[1],
+                              (size_t) g.start * batched_proj.kv->nb[1]);
+                    ggml_tensor * slot_ring_i32 = (g.start == 0 && g.len == q)
+                        ? ex.saved_rawrows
+                        : ggml_view_1d(ctx, ex.saved_rawrows, g.len,
+                              (size_t) g.start * sizeof(int32_t));
+                    ggml_tensor * slot_ring_i64 = (g.start == 0 && g.len == q)
+                        ? ex.rawrows
+                        : ggml_view_1d(ctx, ex.rawrows, g.len,
+                              (size_t) g.start * sizeof(int64_t));
+                    ggml_tensor * slot_ctx = build_mla_lane_batch_attention(
+                        ctx, gf, w, L, slot_raw_kv, slot_q, slot_kv,
+                        slot_ring_i32, slot_ring_i64, slot_mask_f16,
+                        selection, slot_comp_f16, (int) g.comp_n);
+                    if (!slot_ctx) return false;
+                    contexts = contexts ? ggml_concat(ctx, contexts, slot_ctx, 1) : slot_ctx;
+                }
+                }
+                if (hybrid && contexts) attention_contexts.push_back(contexts);
+            } else {
+            contexts = ggml_new_tensor_2d(
                 ctx, GGML_TYPE_F32, (int64_t) w.head_dim * w.n_head, q);
             if (hybrid) attention_contexts.push_back(contexts);
             bool independent = true;
             int64_t raw_count = 0, comp_count = 0;
             for (int t = 0; t < q; ++t) {
                 const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
+                if (rows.slot < 0) continue;
                 for (int prior = 0; prior < t; ++prior) {
                     if (rows.slot == (*paged_rows)[(size_t) il][(size_t) prior].slot)
                         independent = false;
@@ -1005,8 +1732,10 @@ static bool ds4_build_fused_verify_graph(
                 if (ratio > 0) comp_count += std::max<size_t>(rows.compressed_history.size(), 1);
             }
             const int kv_src = ratio > 0 ? deepseek4_kv_source_layer(w, il) : -1;
+            const bool is_src = ratio > 0 && deepseek4_is_kv_source(w, il);
+            const bool can_use_comp_stage = independent || !is_src;
             PagedKvSourceStage * src_stage =
-                (independent && kv_src >= 0 && kv_src < w.n_layer)
+                (can_use_comp_stage && kv_src >= 0 && kv_src < w.n_layer)
                     ? &paged_source_stages[(size_t) kv_src] : nullptr;
             bool reuse_source_comp = false;
             if (src_stage && src_stage->comp_stage &&
@@ -1031,7 +1760,7 @@ static bool ds4_build_fused_verify_graph(
             std::vector<int64_t> lane_comp_off_used((size_t) q, -1);
             for (int t = 0; t < q; ++t) {
                 const auto & rows = (*paged_rows)[(size_t) il][(size_t) t];
-                auto & px = ex.paged.emplace_back();
+                auto & px = ex.paged[(size_t) il * q + t];
                 const int64_t lane_idx = (int64_t) il * q + t;
                 px.i32_base = lane_idx * 5;
                 px.i64_base = lane_idx * 7;
@@ -1100,48 +1829,48 @@ static bool ds4_build_fused_verify_graph(
                     (size_t) (7 * w.n_layer * q + il * q) * sizeof(int64_t));
                 raw_stage = ggml_set_rows(ctx, raw_stage, ggml_cont(ctx, batched_proj.kv), current_rows);
                 ggml_build_forward_expand(gf, raw_stage);
-                if (comp_count > 0) {
-                    if (reuse_source_comp) {
-                        comp_stage = src_stage->comp_stage;
-                        comp_stage_f16 = src_stage->comp_stage_f16;
-                        index_stage_f16 = src_stage->index_stage_f16;
-                    } else {
-                        indices = ggml_view_1d(ctx, ex.paged_gather, comp_count,
-                            (size_t) comp_begin * sizeof(int32_t));
-                        comp_stage = ggml_get_rows(ctx, cplc.comp_kv, indices);
-                        ggml_build_forward_expand(gf, comp_stage);
-                        if (w.shared_index_topk) {
-                            comp_stage_f16 = ggml_cast(ctx, comp_stage, GGML_TYPE_F16);
-                            ggml_build_forward_expand(gf, comp_stage_f16);
-                        }
-                        if (src_stage) {
-                            src_stage->comp_kv = cplc.comp_kv;
-                            src_stage->index_comp_kv = cplc.index_comp_kv;
-                            src_stage->comp_stage = comp_stage;
-                            src_stage->comp_stage_f16 = comp_stage_f16;
-                            src_stage->comp_begin = comp_begin;
-                            src_stage->comp_count = comp_count;
-                            src_stage->lane_comp_off = lane_comp_off_used;
-                            src_stage->lane_comp_n.resize((size_t) q);
-                            src_stage->lane_comp_gather.resize((size_t) q);
-                            for (int t = 0; t < q; ++t) {
-                                const auto & px = ex.paged[(size_t) il * q + t];
-                                src_stage->lane_comp_n[(size_t) t] = px.comp_n;
-                                src_stage->lane_comp_gather[(size_t) t] = px.comp_gather;
-                            }
+            }
+            if (can_use_comp_stage && comp_count > 0) {
+                if (reuse_source_comp) {
+                    comp_stage = src_stage->comp_stage;
+                    comp_stage_f16 = src_stage->comp_stage_f16;
+                    index_stage_f16 = src_stage->index_stage_f16;
+                } else {
+                    ggml_tensor * indices = ggml_view_1d(ctx, ex.paged_gather, comp_count,
+                        (size_t) comp_begin * sizeof(int32_t));
+                    comp_stage = ggml_get_rows(ctx, cplc.comp_kv, indices);
+                    ggml_build_forward_expand(gf, comp_stage);
+                    if (w.shared_index_topk) {
+                        comp_stage_f16 = ggml_cast(ctx, comp_stage, GGML_TYPE_F16);
+                        ggml_build_forward_expand(gf, comp_stage_f16);
+                    }
+                    if (src_stage) {
+                        src_stage->comp_kv = cplc.comp_kv;
+                        src_stage->index_comp_kv = cplc.index_comp_kv;
+                        src_stage->comp_stage = comp_stage;
+                        src_stage->comp_stage_f16 = comp_stage_f16;
+                        src_stage->comp_begin = comp_begin;
+                        src_stage->comp_count = comp_count;
+                        src_stage->lane_comp_off = lane_comp_off_used;
+                        src_stage->lane_comp_n.resize((size_t) q);
+                        src_stage->lane_comp_gather.resize((size_t) q);
+                        for (int t = 0; t < q; ++t) {
+                            const auto & px = ex.paged[(size_t) il * q + t];
+                            src_stage->lane_comp_n[(size_t) t] = px.comp_n;
+                            src_stage->lane_comp_gather[(size_t) t] = px.comp_gather;
                         }
                     }
-                    if (w.shared_index_topk && deepseek4_is_index_source(w, il) &&
-                        cplc.index_comp_kv && !index_stage_f16) {
-                        ggml_tensor * idx_indices = ggml_view_1d(
-                            ctx, ex.paged_gather, comp_count,
-                            (size_t) comp_begin * sizeof(int32_t));
-                        ggml_tensor * idx_f32 = ggml_get_rows(
-                            ctx, cplc.index_comp_kv, idx_indices);
-                        index_stage_f16 = ggml_cast(ctx, idx_f32, GGML_TYPE_F16);
-                        if (src_stage) {
-                            src_stage->index_stage_f16 = index_stage_f16;
-                        }
+                }
+                if (w.shared_index_topk && deepseek4_is_index_source(w, il) &&
+                    cplc.index_comp_kv && !index_stage_f16) {
+                    ggml_tensor * idx_indices = ggml_view_1d(
+                        ctx, ex.paged_gather, comp_count,
+                        (size_t) comp_begin * sizeof(int32_t));
+                    ggml_tensor * idx_f32 = ggml_get_rows(
+                        ctx, cplc.index_comp_kv, idx_indices);
+                    index_stage_f16 = ggml_cast(ctx, idx_f32, GGML_TYPE_F16);
+                    if (src_stage) {
+                        src_stage->index_stage_f16 = index_stage_f16;
                     }
                 }
             }
@@ -1158,11 +1887,19 @@ static bool ds4_build_fused_verify_graph(
                         rows.compressed_history.size(), comp_stage->nb[1],
                         (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * comp_stage->nb[1])
                     : ggml_get_rows(ctx, cplc.comp_kv, px.comp_gather);
+                // When multiple chronological lanes share a slot, force this
+                // lane's history gathers ahead of its in-place cache writes.
+                if (!independent) {
+                    if (raw_history) ggml_build_forward_expand(gf, raw_history);
+                    if (comp_history && !comp_stage) ggml_build_forward_expand(gf, comp_history);
+                }
                 ggml_tensor * comp_history_f16 = rows.compressed_history.empty() ? nullptr
                     : comp_stage_f16 ? ggml_view_2d(ctx, comp_stage_f16, w.head_dim,
                         rows.compressed_history.size(), comp_stage_f16->nb[1],
                         (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * comp_stage_f16->nb[1])
-                    : nullptr;
+                    : (w.shared_index_topk && comp_history
+                        ? ggml_cast(ctx, comp_history, GGML_TYPE_F16)
+                        : nullptr);
                 // V4.1 index sources score the index keys of the same rows.
                 ggml_tensor * index_history = (w.shared_index_topk &&
                         deepseek4_is_index_source(w, il) && cplc.index_comp_kv &&
@@ -1171,8 +1908,11 @@ static bool ds4_build_fused_verify_graph(
                            index_stage_f16->ne[0], rows.compressed_history.size(),
                            index_stage_f16->nb[1],
                            (size_t) (lane_comp_off_used[(size_t) t] - comp_begin) * index_stage_f16->nb[1])
-                       : ggml_get_rows(ctx, cplc.index_comp_kv, px.comp_gather))
+                       : ggml_cast(ctx, ggml_get_rows(ctx, cplc.index_comp_kv, px.comp_gather), GGML_TYPE_F16))
                     : nullptr;
+                if (!independent && index_history && !index_stage_f16) {
+                    ggml_build_forward_expand(gf, index_history);
+                }
                 // Stateless (ratio-1) sources carry no pooling state to view.
                 DeepSeek4CompressorState attn_state{}, index_state{};
                 if (ratio > 0 && rows.slot >= 0 && cplc.attn_compressor.state_kv) {
@@ -1273,11 +2013,32 @@ static bool ds4_build_fused_verify_graph(
                 // Complete the chronological read before a later prompt row
                 // mutates this slot's raw ring or compressor state.
                 ggml_build_forward_expand(gf, lane_context);
+                if (paged_window_idx >= 0) {
+                    if (rows.slot >= 0 && attn_state.state_kv && attn_state.state_score) {
+                        const size_t row_off =
+                            (size_t) ds4_compressor_state_row(ratio, (int) rows.position) *
+                            attn_state.state_kv->nb[1];
+                        window_kv_rows.push_back(ggml_cont(ctx, ggml_view_2d(
+                            ctx, attn_state.state_kv, attn_state.state_kv->ne[0], 1,
+                            attn_state.state_kv->nb[1], row_off)));
+                        window_score_rows.push_back(ggml_cont(ctx, ggml_view_2d(
+                            ctx, attn_state.state_score, attn_state.state_score->ne[0], 1,
+                            attn_state.state_score->nb[1], row_off)));
+                        ggml_set_output(window_kv_rows.back());
+                        ggml_set_output(window_score_rows.back());
+                        ggml_build_forward_expand(gf, window_kv_rows.back());
+                        ggml_build_forward_expand(gf, window_score_rows.back());
+                    } else {
+                        window_kv_rows.push_back(nullptr);
+                        window_score_rows.push_back(nullptr);
+                    }
+                }
                 ggml_tensor * destination = ggml_view_2d(
                     ctx, contexts, (int64_t) w.head_dim * w.n_head, 1, contexts->nb[1],
                     (size_t) t * contexts->nb[1]);
                 ggml_build_forward_expand(gf, ggml_cpy(ctx, lane_context, destination));
             }
+            } // !slot_batch_layer
             const auto rope = ds4_rope_params(w, ratio);
             attn_out = build_tail_rope_3d(
                 ctx, ggml_reshape_3d(ctx, contexts, w.head_dim, w.n_head, q),
@@ -2214,129 +2975,246 @@ static bool ds4_build_fused_verify_graph(
             ggml_backend_sched_set_eval_callback(
                 fg.sched, ds4_fused_verify_trace_node, nullptr);
         }
-        auto pin_main = [&](ggml_tensor * tensor) {
-            if (tensor) {
-                ggml_backend_sched_set_tensor_backend(fg.sched, tensor, backend);
+        auto pin_sched_graph = [&]() {
+            auto pin_main = [&](ggml_tensor * tensor) {
+                if (tensor) {
+                    ggml_backend_sched_set_tensor_backend(fg.sched, tensor, backend);
+                }
+            };
+            auto pin_peer = [&](ggml_tensor * tensor) {
+                if (tensor && peer) {
+                    ggml_backend_sched_set_tensor_backend(fg.sched, tensor, peer);
+                }
+            };
+            for (ggml_tensor * context : attention_contexts) pin_main(context);
+            // The communicator lives on the primary GPU (ROCm 7.2.4's RCCL has
+            // no gfx1151 kernels): every collective node runs on its stream.
+            for (ggml_tensor * node : cluster_nodes) pin_main(node);
+            for (ggml_tensor * node : target_nodes) pin_main(node);
+            pin_main(fg.inp_embed);
+            pin_main(ex.engram_keys);
+            pin_main(ex.pos_q);
+            pin_main(ex.neg_q);
+            pin_main(ex.rawrows);
+            pin_main(ex.flat_rawrows);
+            pin_main(ex.saved_rawrows);
+            pin_main(ex.pos_rows);
+            for (const auto & rows : ex.ratio_rows) {
+                pin_main(rows.ape);
+                pin_main(rows.state);
             }
-        };
-        auto pin_peer = [&](ggml_tensor * tensor) {
-            if (tensor && peer) {
-                ggml_backend_sched_set_tensor_backend(fg.sched, tensor, peer);
+            pin_main(fg.i32_bundle);
+            pin_main(fg.i64_bundle);
+            pin_main(fg.mask_bundle);
+            if (fg.identity_rows) pin_main(fg.identity_rows);
+            if (fg.mask_bundle_f16) pin_main(fg.mask_bundle_f16);
+            pin_main(ex.paged_i32);
+            pin_main(ex.paged_i64);
+            pin_main(ex.paged_gather);
+            for (const auto & px : ex.paged) {
+                pin_main(px.pos); pin_main(px.neg_pos); pin_main(px.raw_gather); pin_main(px.comp_gather);
+                pin_main(px.index_gather);
+                pin_main(px.raw_write); pin_main(px.comp_write); pin_main(px.comp_read); pin_main(px.ape);
+                pin_main(px.state_row); pin_main(px.comp_pos);
             }
-        };
-        for (ggml_tensor * context : attention_contexts) pin_main(context);
-        // The communicator lives on the primary GPU (ROCm 7.2.4's RCCL has
-        // no gfx1151 kernels): every collective node runs on its stream.
-        for (ggml_tensor * node : cluster_nodes) pin_main(node);
-        for (ggml_tensor * node : target_nodes) pin_main(node);
-        pin_main(fg.inp_embed);
-        pin_main(ex.engram_keys);
-        pin_main(ex.pos_q);
-        pin_main(ex.neg_q);
-        pin_main(ex.rawrows);
-        pin_main(ex.saved_rawrows);
-        pin_main(ex.pos_rows);
-        for (const auto & rows : ex.ratio_rows) {
-            pin_main(rows.ape);
-            pin_main(rows.state);
-        }
-        pin_main(fg.i32_bundle);
-        pin_main(fg.i64_bundle);
-        pin_main(fg.mask_bundle);
-        if (fg.identity_rows) pin_main(fg.identity_rows);
-        if (fg.mask_bundle_f16) pin_main(fg.mask_bundle_f16);
-        pin_main(ex.paged_i32);
-        pin_main(ex.paged_i64);
-        pin_main(ex.paged_gather);
-        for (const auto & px : ex.paged) {
-            pin_main(px.pos); pin_main(px.neg_pos); pin_main(px.raw_gather); pin_main(px.comp_gather);
-            pin_main(px.index_gather);
-            pin_main(px.raw_write); pin_main(px.comp_write); pin_main(px.comp_read); pin_main(px.ape);
-            pin_main(px.state_row); pin_main(px.comp_pos);
-        }
-        for (ggml_tensor * hids : fg.hash_ids) pin_main(hids);
-        for (ggml_tensor * post : fg.stream_predict_posts) pin_peer(post);
-        for (const MoeHybridGraphInputs & inputs : fg.hybrid_inputs) {
-            if (mixed_policy.pin_route_weights) {
-                for (ggml_tensor * node : inputs.router_nodes) {
+            for (ggml_tensor * hids : fg.hash_ids) pin_main(hids);
+            for (ggml_tensor * post : fg.stream_predict_posts) pin_peer(post);
+            for (const MoeHybridGraphInputs & inputs : fg.hybrid_inputs) {
+                if (mixed_policy.pin_route_weights) {
+                    for (ggml_tensor * node : inputs.router_nodes) {
+                        pin_main(node);
+                    }
+                    pin_main(inputs.router_weights);
+                }
+                if (moe_policy.route_prefork) {
+                    for (ggml_tensor * node : inputs.route_prefork_nodes) {
+                        pin_main(node);
+                    }
+                }
+                pin_main(inputs.hot_local_lut);
+                pin_main(inputs.hot_valid_lut);
+                // The LUT is already q-batched and consumed only by the cold
+                // remap, so keep it with that owner for every verifier width.
+                pin_peer(inputs.cold_local_lut);
+                pin_peer(inputs.cold_valid_lut);
+                pin_peer(inputs.stream_local_lut);
+                pin_peer(inputs.stream_valid_lut);
+                for (ggml_tensor * node : inputs.hot_remap_nodes) {
                     pin_main(node);
                 }
-                pin_main(inputs.router_weights);
-            }
-            if (moe_policy.route_prefork) {
-                for (ggml_tensor * node : inputs.route_prefork_nodes) {
+                for (ggml_tensor * node : inputs.cold_remap_nodes) {
+                    pin_peer(node);
+                }
+                for (ggml_tensor * node : inputs.hot_nodes) {
                     pin_main(node);
                 }
-            }
-            pin_main(inputs.hot_local_lut);
-            pin_main(inputs.hot_valid_lut);
-            // The LUT is already q-batched and consumed only by the cold
-            // remap, so keep it with that owner for every verifier width.
-            pin_peer(inputs.cold_local_lut);
-            pin_peer(inputs.cold_valid_lut);
-            pin_peer(inputs.stream_local_lut);
-            pin_peer(inputs.stream_valid_lut);
-            for (ggml_tensor * node : inputs.hot_remap_nodes) {
-                pin_main(node);
-            }
-            for (ggml_tensor * node : inputs.cold_remap_nodes) {
-                pin_peer(node);
-            }
-            for (ggml_tensor * node : inputs.hot_nodes) {
-                pin_main(node);
-            }
-            for (ggml_tensor * node : inputs.cold_nodes) {
-                pin_peer(node);
-            }
-            for (ggml_tensor * node : inputs.join_nodes) {
-                pin_main(node);
-                if (inputs.overlap_owners) {
-                    // Overlapping owners: the main GPU's split ends at the join.
-                    moe_overlap_mark_join(fg.sched, node);
-                } else if (targeted_join_split) {
-                    ggml_backend_sched_add_late_cross_input_split_node(
+                for (ggml_tensor * node : inputs.cold_nodes) {
+                    pin_peer(node);
+                }
+                for (ggml_tensor * node : inputs.join_nodes) {
+                    pin_main(node);
+                    if (inputs.overlap_owners) {
+                        // Overlapping owners: the main GPU's split ends at the join.
+                        moe_overlap_mark_join(fg.sched, node);
+                    } else if (targeted_join_split) {
+                        ggml_backend_sched_add_late_cross_input_split_node(
+                            fg.sched, node);
+                    }
+                }
+                for (ggml_tensor * node : inputs.deferred_peer_copy_nodes) {
+                    pin_main(node);
+                    ggml_backend_sched_add_deferred_peer_copy_node(
                         fg.sched, node);
                 }
+                pin_main(inputs.main_output);
+                pin_main(inputs.peer_output);
+                pin_main(inputs.output);
             }
-            for (ggml_tensor * node : inputs.deferred_peer_copy_nodes) {
-                pin_main(node);
-                ggml_backend_sched_add_deferred_peer_copy_node(
-                    fg.sched, node);
-            }
-            pin_main(inputs.main_output);
-            pin_main(inputs.peer_output);
-            pin_main(inputs.output);
-        }
-        for (const auto & route : fg.authoritative_routes) {
-            pin_main(route.selected);
-            pin_main(route.weights);
-        }
-        if (mixed_policy.preserve_routes_for_diagnostics) {
-            // Preserve the unsplit authoritative route and weight matrices.
-            // Reading the pre-fork list is insufficient in the legacy 4+2
-            // lowering because its second build overwrites the per-layer
-            // bookkeeping with padded IDs.
             for (const auto & route : fg.authoritative_routes) {
-                ggml_set_output(route.selected);
-                ggml_set_output(route.weights);
+                pin_main(route.selected);
+                pin_main(route.weights);
             }
-        }
-        pin_main(fg.logits);
-        pin_main(ex.argmax);
-        pin_main(ex.capture);
-        for (const DeepSeek4SpecBoundaryCheckpointLayer & checkpoint :
-             ex.boundary_checkpoint.layers) {
-            pin_main(checkpoint.attn_kv_src);
-            pin_main(checkpoint.attn_kv_dst);
-            pin_main(checkpoint.attn_score_src);
-            pin_main(checkpoint.attn_score_dst);
-            pin_main(checkpoint.index_kv_src);
-            pin_main(checkpoint.index_kv_dst);
-            pin_main(checkpoint.index_score_src);
-            pin_main(checkpoint.index_score_dst);
+            if (mixed_policy.preserve_routes_for_diagnostics) {
+                // Preserve the unsplit authoritative route and weight matrices.
+                // Reading the pre-fork list is insufficient in the legacy 4+2
+                // lowering because its second build overwrites the per-layer
+                // bookkeeping with padded IDs.
+                for (const auto & route : fg.authoritative_routes) {
+                    ggml_set_output(route.selected);
+                    ggml_set_output(route.weights);
+                }
+            }
+            pin_main(fg.logits);
+            pin_main(ex.argmax);
+            pin_main(ex.capture);
+            for (ggml_tensor * t : ex.window_kv_rows) pin_main(t);
+            for (ggml_tensor * t : ex.window_score_rows) pin_main(t);
+            for (const DeepSeek4SpecBoundaryCheckpointLayer & checkpoint :
+                 ex.boundary_checkpoint.layers) {
+                pin_main(checkpoint.attn_kv_src);
+                pin_main(checkpoint.attn_kv_dst);
+                pin_main(checkpoint.attn_score_src);
+                pin_main(checkpoint.attn_score_dst);
+                pin_main(checkpoint.index_kv_src);
+                pin_main(checkpoint.index_kv_dst);
+                pin_main(checkpoint.index_score_src);
+                pin_main(checkpoint.index_score_dst);
+            }
+        };
+        pin_sched_graph();
+
+        // When a parent cache supplies shared GPU scratch buffers across slots,
+        // place static per-slot MoE LUT tensors (~120 KiB/GPU) in tiny dedicated
+        // buffers so cached slots never overwrite each other's LUTs, then bind
+        // the shared compute scratch buffers (growing cleanly on demand).
+        auto alloc_slot_luts = [&](ggml_backend_t dev_b, ggml_backend_buffer_t & out_buf,
+                                   const std::vector<ggml_tensor *> & tensors) -> bool {
+            if (!dev_b || tensors.empty()) return true;
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(dev_b);
+            const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 64);
+            size_t total = 0;
+            for (ggml_tensor * t : tensors) {
+                if (t && !t->data) total += (ggml_backend_buft_get_alloc_size(buft, t) + align - 1) & ~(align - 1);
+            }
+            if (total == 0) return true;
+            out_buf = ggml_backend_buft_alloc_buffer(buft, total);
+            if (!out_buf) return false;
+            ggml_tallocr ta = ggml_tallocr_new(out_buf);
+            for (ggml_tensor * t : tensors) {
+                if (t && !t->data && ggml_tallocr_alloc(&ta, t) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_buffer_free(out_buf);
+                    out_buf = nullptr;
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool use_shared_scratch = shared_vc && !single_gpu_hybrid && peer != nullptr;
+        if (use_shared_scratch) {
+            std::vector<ggml_tensor *> main_luts, peer_luts;
+            for (const MoeHybridGraphInputs & inputs : fg.hybrid_inputs) {
+                if (inputs.hot_local_lut) main_luts.push_back(inputs.hot_local_lut);
+                if (inputs.hot_valid_lut) main_luts.push_back(inputs.hot_valid_lut);
+                if (inputs.cold_local_lut) peer_luts.push_back(inputs.cold_local_lut);
+                if (inputs.cold_valid_lut) peer_luts.push_back(inputs.cold_valid_lut);
+                if (inputs.stream_local_lut) peer_luts.push_back(inputs.stream_local_lut);
+                if (inputs.stream_valid_lut) peer_luts.push_back(inputs.stream_valid_lut);
+            }
+            if (!alloc_slot_luts(backend, fg.lut_main_buf, main_luts) ||
+                !alloc_slot_luts(peer, fg.lut_peer_buf, peer_luts)) {
+                std::fprintf(stderr, "[ds4-fused-verify] failed to alloc dedicated LUT buffers\n");
+                return false;
+            }
+            auto ensure_shared = [](ggml_backend_t b, ggml_backend_buffer_t & buf, size_t & bytes) {
+                if (buf) return;
+                constexpr size_t kInit = 128u * 1024u * 1024u;
+                buf = ggml_backend_alloc_buffer(b, kInit);
+                bytes = buf ? kInit : 0;
+            };
+            ensure_shared(backend, shared_vc->shared_main_buf, shared_vc->shared_main_bytes);
+            ensure_shared(peer, shared_vc->shared_peer_buf, shared_vc->shared_peer_bytes);
+            if (shared_vc->shared_main_buf && shared_vc->shared_peer_buf) {
+                ggml_backend_sched_set_shared_buffer(fg.sched, backend, shared_vc->shared_main_buf);
+                ggml_backend_sched_set_shared_buffer(fg.sched, peer, shared_vc->shared_peer_buf);
+            } else {
+                if (shared_vc->shared_main_buf) {
+                    ggml_backend_buffer_free(shared_vc->shared_main_buf);
+                    shared_vc->shared_main_buf = nullptr;
+                    shared_vc->shared_main_bytes = 0;
+                }
+                if (shared_vc->shared_peer_buf) {
+                    ggml_backend_buffer_free(shared_vc->shared_peer_buf);
+                    shared_vc->shared_peer_buf = nullptr;
+                    shared_vc->shared_peer_bytes = 0;
+                }
+            }
         }
 
-        if (!ggml_backend_sched_alloc_graph(fg.sched, fg.sg.gf)) {
+        bool sched_ok = ggml_backend_sched_alloc_graph(fg.sched, fg.sg.gf);
+        if (!sched_ok && use_shared_scratch &&
+            shared_vc->shared_main_buf && shared_vc->shared_peer_buf) {
+            const size_t req_main = ggml_backend_sched_get_required_buffer_size(fg.sched, backend);
+            const size_t req_peer = ggml_backend_sched_get_required_buffer_size(fg.sched, peer);
+            if (req_main > shared_vc->shared_main_bytes || req_peer > shared_vc->shared_peer_bytes) {
+                ggml_backend_synchronize(backend);
+                ggml_backend_synchronize(peer);
+                // Retire all sibling slots (and their HIP graphs) before growing the shared buffer.
+                for (size_t si = 0; si < Ds4FusedVerifyCache::kSlotCount; ++si) {
+                    if (&shared_vc->slots[si] == &fg) continue;
+                    if (shared_vc->slots[si].built()) {
+                        shared_vc->slots[si].destroy(shared_vc->backend, shared_vc->peer_backend);
+                        shared_vc->extra[si].reset();
+                    }
+                }
+                ggml_backend_sched_set_shared_buffer(fg.sched, backend, nullptr);
+                ggml_backend_sched_set_shared_buffer(fg.sched, peer, nullptr);
+                auto grow_buf = [](ggml_backend_t b, ggml_backend_buffer_t & buf,
+                                   size_t & cur_bytes, size_t req) -> bool {
+                    if (req <= cur_bytes) return true;
+                    if (buf) { ggml_backend_buffer_free(buf); buf = nullptr; cur_bytes = 0; }
+                    constexpr size_t kGran = 16u * 1024u * 1024u;
+                    const size_t padded = ((req + kGran - 1) / kGran) * kGran;
+                    buf = ggml_backend_alloc_buffer(b, padded);
+                    if (buf) { cur_bytes = padded; return true; }
+                    buf = ggml_backend_alloc_buffer(b, req);
+                    if (buf) { cur_bytes = req; return true; }
+                    return false;
+                };
+                if (grow_buf(backend, shared_vc->shared_main_buf, shared_vc->shared_main_bytes, req_main) &&
+                    grow_buf(peer, shared_vc->shared_peer_buf, shared_vc->shared_peer_bytes, req_peer)) {
+                    // The failed ggml_backend_sched_alloc_graph already ran
+                    // split_graph and populated hv_tensor_copies / deferred
+                    // peer copies; reset and re-pin cleanly before re-allocating.
+                    ggml_backend_sched_reset(fg.sched);
+                    pin_sched_graph();
+                    ggml_backend_sched_set_shared_buffer(fg.sched, backend, shared_vc->shared_main_buf);
+                    ggml_backend_sched_set_shared_buffer(fg.sched, peer, shared_vc->shared_peer_buf);
+                    ggml_backend_sched_replan(fg.sched);
+                    sched_ok = ggml_backend_sched_alloc_graph(fg.sched, fg.sg.gf);
+                }
+            }
+        }
+        if (!sched_ok) {
             std::fprintf(stderr,
                          "[ds4-fused-verify] scheduler graph alloc failed\n");
             return false;
@@ -2397,6 +3275,7 @@ static bool ds4_build_fused_verify_graph(
 // buffers on the peer device, which gets the same check.
 static void ds4_fused_cache_make_room(Ds4FusedVerifyCache & vc, size_t slot_limit,
                                       ggml_backend_t backend) {
+    if (vc.shared_main_buf != nullptr && vc.shared_peer_buf != nullptr) return;
     for (ggml_backend_t b : {backend, vc.peer_backend}) {
         if (!b) continue;
         size_t largest = 0;
@@ -2923,8 +3802,8 @@ static int ds4_try_fused_verify_step(
         Ds4ClusterRuntime * rt;
         ~BroadcastHook() { if (rt) rt->before_broadcast = nullptr; }
     } broadcast_hook{nullptr};
-    // One box: the graph's upload node queues the upload behind the word.
-    if (engram_async && ex->engram_upload) vc.engram_async->arm_upload();
+    // One box: the graph's upload node(s) queue the upload behind the worker word(s).
+    if (engram_async && ex->engram_upload) vc.engram_async->arm_upload(ex->engram_upload_layers);
     if (engram_async && engram_rt) {
         Ds4EngramAsync * reader = vc.engram_async.get();
         const int rank = engram_rt->rank();

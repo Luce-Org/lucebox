@@ -366,7 +366,6 @@ static __global__ void mmq_zero_masked_dst_kernel(
         const int32_t * __restrict__ ids,
         const int32_t * __restrict__ expert_bounds,
         float * __restrict__ dst,
-        float * __restrict__ dst_pair,
         const int n_experts,
         const int64_t ne01,
         const int64_t n_expert_used,
@@ -388,12 +387,6 @@ static __global__ void mmq_zero_masked_dst_kernel(
             for (int64_t r = threadIdx.x; r < ne01; r += blockDim.x) {
                 col0[r] = 0.0f;
             }
-            if (dst_pair) {
-                float * col1 = dst_pair + off;
-                for (int64_t r = threadIdx.x; r < ne01; r += blockDim.x) {
-                    col1[r] = 0.0f;
-                }
-            }
         }
     }
 }
@@ -402,10 +395,8 @@ static __global__ void mmq_zero_masked_dst_kernel(
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     ++g_mmq_launch_count;
-    const bool skip_routed_big =
-        args.expert_bounds != nullptr &&
-        (args.type_x == GGML_TYPE_Q4_K || args.type_x == GGML_TYPE_Q5_K || args.type_x == GGML_TYPE_Q6_K);
-    if (!skip_routed_big && lucebox_mmq_big_tile_take(args.type_x, args.ncols_dst)) {
+    // Routed MoE uses density-aware tiling + compact GPU queue in the parent MMQ path.
+    if (args.expert_bounds == nullptr && lucebox_mmq_big_tile_take(args.type_x, args.ncols_dst)) {
         switch (args.type_x) {
             case GGML_TYPE_IQ4_XS: mul_mat_q_case_big_iq4_xs(ctx, &args, stream); return;
             case GGML_TYPE_Q4_K:   mul_mat_q_case_big_q4_k  (ctx, &args, stream); return;
@@ -516,7 +507,8 @@ static void ggml_cuda_mul_mat_q_impl(
         const ggml_tensor * src1,
         const ggml_tensor * ids,
         ggml_tensor * dst,
-        ggml_tensor * dst_pair) {
+        ggml_tensor * dst_pair,
+        const mmq_q8_1_act_args & act = {}) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -577,7 +569,10 @@ static void ggml_cuda_mul_mat_q_impl(
         }
     }
 
-    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const bool has_act = act.op != MMQ_Q8_1_ACT_NONE;
+    const int64_t act_k = has_act ? ne00 : ne10;
+    const float * act_x = (has_act && act.x_gate != nullptr) ? act.x_gate : src1_d;
+    const int64_t ne10_padded = GGML_PAD(act_k, MATRIX_ROW_PADDING);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s1  =  dst->nb[1] / ts_dst;
@@ -642,6 +637,7 @@ static void ggml_cuda_mul_mat_q_impl(
         // into, or is already in, that entry.
         const luce_glue_q8_ref glue_q8 = luce_glue_q8_acquire(
             ctx, src0, src1, dst, nbytes_src1_q8_1,
+            has_act          ? "fused activation (its own quantizer)" :
             grouped_src      ? "grouped-source activation (its own quantizer)" :
             use_native_mxfp4 ? "native FP4 activation (its own quantizer)" :
             src0_pair        ? "paired projection (one quantize already)" : nullptr);
@@ -655,7 +651,11 @@ static void ggml_cuda_mul_mat_q_impl(
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
-            if (grouped_src) {
+            if (has_act) {
+                GGML_ASSERT(!grouped_src && !use_native_mxfp4);
+                quantize_mmq_q8_1_act_cuda(act_x, nullptr, src1_q8, src0->type, act_k, s11, s12, s13,
+                                           ne10_padded, ne11, ne12, ne13, act, stream);
+            } else if (grouped_src) {
                 quantize_mmq_q8_1_grouped_cuda(
                     src1_d, src1_q8, src0->type,
                     ne10, grouped_width,
@@ -753,7 +753,11 @@ static void ggml_cuda_mul_mat_q_impl(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
 
-        if (use_native_mxfp4) {
+        if (has_act) {
+            GGML_ASSERT(!use_native_mxfp4);
+            quantize_mmq_q8_1_act_cuda(act_x, ids_src1.get(), src1_q8_1.get(), src0->type, act_k, s11, s12, s13,
+                                       ne10_padded, ne11_flat, ne12_flat, ne13_flat, act, stream);
+        } else if (use_native_mxfp4) {
             quantize_mmq_mxfp4_cuda(src1_d, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                     ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         } else if (ne11 == 1 && ne13 == 1 && nb12 == nb11 && ne02 <= 1024 && ne_get_rows >= 2 * ne12 && ne12 >= 32) {
@@ -797,12 +801,14 @@ static void ggml_cuda_mul_mat_q_impl(
     // element of dst (and dst_pair), so only masked route columns need zeroing.
     const bool fast_dst_zero = (s1 == ne01 && s2 == ne1 * s1) &&
         (!dst_pair || (dst_pair->nb[1] == dst->nb[1] && dst_pair->nb[2] == dst->nb[2]));
+    const int zero_blocks = (int) std::min<int64_t>(ne_get_rows, 64);
     if (fast_dst_zero) {
-        const int zero_blocks = (int) std::min<int64_t>(ne_get_rows, 64);
         if (zero_blocks > 0) {
+            // Clear only dst_d before the first multiply so a recycled src0 buffer
+            // aliased by dst_pair->data is never overwritten before args executes.
             mmq_zero_masked_dst_kernel<<<zero_blocks, 256, 0, stream>>>(
                 (const int32_t *) ids->data, expert_bounds.get(),
-                dst_d, src0_pair ? (float *) dst_pair->data : nullptr,
+                dst_d,
                 ne02, ne01, n_expert_used, ne12, si1, s1, s2);
         }
     } else {
@@ -817,7 +823,14 @@ static void ggml_cuda_mul_mat_q_impl(
         pair_args.stride_channel_x = src0_pair->nb[2] / ggml_type_size(src0_pair->type);
         pair_args.stride_sample_x = src0_pair->nb[3] / ggml_type_size(src0_pair->type);
         pair_args.dst = (float *) dst_pair->data;
-        if (!fast_dst_zero) {
+        if (fast_dst_zero) {
+            if (zero_blocks > 0) {
+                mmq_zero_masked_dst_kernel<<<zero_blocks, 256, 0, stream>>>(
+                    (const int32_t *) ids->data, expert_bounds.get(),
+                    pair_args.dst,
+                    ne02, ne01, n_expert_used, ne12, si1, s1, s2);
+            }
+        } else {
             CUDA_CHECK(cudaMemsetAsync(pair_args.dst, 0, ggml_nbytes(dst_pair), stream));
         }
         ggml_cuda_mul_mat_q_switch_type(ctx, pair_args, stream);
@@ -831,6 +844,16 @@ void ggml_cuda_mul_mat_q(
         const ggml_tensor * ids,
         ggml_tensor * dst) {
     ggml_cuda_mul_mat_q_impl(ctx, src0, nullptr, src1, ids, dst, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_act(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst,
+        const mmq_q8_1_act_args & act) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, nullptr, src1, ids, dst, nullptr, act);
 }
 
 void ggml_cuda_mul_mat_q_pair(

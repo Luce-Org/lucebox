@@ -2753,6 +2753,9 @@ extern "C" {
         GGML_MOE_FUSED_COMBINE_LANES      = -16,
         GGML_MOE_FUSED_SPEC_BUDGET        = -17,
         GGML_MOE_FUSED_SPEC_RENORM        = -18,
+        GGML_MOE_FUSED_COMP2_POOL_NORM    = -19,
+        GGML_MOE_FUSED_SET_ROWS_GROUPED   = -20,
+        GGML_MOE_FUSED_MLA_PAGED_BATCH    = -21,
     };
 
     // Word offsets in ggml_tensor::op_params for the host mailbox pair. All
@@ -2822,6 +2825,45 @@ extern "C" {
             struct ggml_tensor      * a,
             ggml_cluster_allreduce_fn fn,
             void                    * user);
+
+    // Fused batched ratio-2 KV compressor step across independent chronological
+    // slot groups: updates state_kv/state_score in place per group, computes
+    // 2-row per-dim softmax pooling and RMSNorm into a [D, q] F32 latent.
+    GGML_API struct ggml_tensor * ggml_ds4_comp2_pool_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * prep_kv,
+            struct ggml_tensor  * prep_sc,
+            struct ggml_tensor  * state_kv,
+            struct ggml_tensor  * state_score,
+            struct ggml_tensor  * norm_weight,
+            struct ggml_tensor  * meta_i32,
+            int                   n_groups,
+            float                 rms_eps);
+
+    // Chronological per-group scatter from F32 values [D, q] into F16/F32 cache
+    // [D, n_rows] using rows_i64 [q] and group descriptors in meta_i32.
+    GGML_API struct ggml_tensor * ggml_ds4_set_rows_grouped(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cache,
+            struct ggml_tensor  * values,
+            struct ggml_tensor  * rows_i64,
+            struct ggml_tensor  * meta_i32,
+            int                   n_groups);
+
+    GGML_API struct ggml_tensor * ggml_ds4_mla_paged_batch(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * raw_kv,
+            struct ggml_tensor  * comp_stage_f16,
+            struct ggml_tensor  * mask_bundle_f16,
+            struct ggml_tensor  * group_meta,
+            struct ggml_tensor  * all_selection,
+            struct ggml_tensor  * saved_rawrows,
+            struct ggml_tensor  * lane_kv_f16,
+            struct ggml_tensor  * sinks,
+            int                   n_groups,
+            int                   max_sel_cap,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_laguna_moe_combine(
             struct ggml_context * ctx,
@@ -3899,6 +3941,17 @@ extern "C" {
     GGML_API void ggml_gated_delta_net_set_skip_intermediate(
             struct ggml_tensor * tensor,
             bool                 skip_intermediate);
+
+    // Optional structural sparsity metadata for chain-mode GDN:
+    // - active_v (1..S_v): rows [active_v, S_v) carry identically zero V and
+    //   zero recurrent state, so backends may skip computing them.
+    // - readout_stride (> 1): only steps where (t + 1) % readout_stride == 0
+    //   read Q and emit consumed output rows; intermediate steps still update
+    //   recurrent state identically.
+    GGML_API void ggml_gated_delta_net_set_sparse_layout(
+            struct ggml_tensor * tensor,
+            int32_t              active_v,
+            int32_t              readout_stride);
 
     // CUDA/HIP fixed-chain replay log in compact F32 [J,H,T,B] layout:
     // scalar gate J=2*S_v+1 stores [g | k | delta], while KDA J=3*S_v

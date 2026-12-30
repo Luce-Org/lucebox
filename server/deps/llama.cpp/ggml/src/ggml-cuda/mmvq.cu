@@ -1179,6 +1179,7 @@ static bool mmid_grouped_type_ok(ggml_type type) {
             return (mask & 2) != 0;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_NL:
             return (mask & 4) != 0;
@@ -1230,13 +1231,15 @@ static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0)
     }
 #ifdef GGML_USE_HIP
     const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
-        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+        (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+    const bool rdna4_q2k = ncols_dst >= 2 && GGML_CUDA_CC_IS_RDNA4(cc) &&
+        type == GGML_TYPE_Q2_K;
     const bool rdna35_wide_q4k = ncols_dst >= 8 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
         type == GGML_TYPE_Q4_K;
     return (type == GGML_TYPE_Q5_1 && GGML_CUDA_CC_IS_RDNA3_5(cc)) ||
            ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) &&
             (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) ||
-           rdna4_wide_k || rdna35_wide_q4k;
+           rdna4_wide_k || rdna4_q2k || rdna35_wide_q4k;
 #else
     GGML_UNUSED(ncols_dst);
     return mmid_grouped_type_ok(type);
@@ -1272,7 +1275,9 @@ bool ggml_cuda_mmvq_mmid_grouped_enabled(
     if (type == GGML_TYPE_Q5_0) {
         return false;
     }
-    return ncols_dst >= 2 && ncols_dst <= MMVQ_MAX_MOE_BATCH_SIZE &&
+    const int64_t max_cols = (type == GGML_TYPE_Q2_K && GGML_CUDA_CC_IS_RDNA4(cc))
+        ? MMVQ_MAX_GROUPED_MOE_BATCH_SIZE : MMVQ_MAX_MOE_BATCH_SIZE;
+    return ncols_dst >= 2 && ncols_dst <= max_cols &&
         routed_pairs <= MMID_GROUPED_MAX_PAIRS && mmid_grouped_selected(type, cc, ncols_dst);
 }
 
@@ -1280,7 +1285,8 @@ bool ggml_cuda_mmvq_mmid_grouped_fuses(ggml_type type, int cc) {
 #ifdef GGML_USE_HIP
     return type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
            type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K ||
-           (GGML_CUDA_CC_IS_RDNA4(cc) && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K));
+           (GGML_CUDA_CC_IS_RDNA4(cc) &&
+            (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K));
 #else
     GGML_UNUSED_VARS(type, cc);
     return false;
@@ -4253,8 +4259,8 @@ static __global__ void mul_mat_vec_q_moe_k_exp_batched(
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
-    static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K,
-                  "exp_batched K-quant kernel only supports Q4_K, Q5_K, Q6_K");
+    static_assert(type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K,
+                  "exp_batched K-quant kernel only supports Q2_K, Q4_K, Q5_K, Q6_K");
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
@@ -4375,7 +4381,93 @@ static __global__ void mul_mat_vec_q_moe_k_exp_batched(
         float tmp[c_m_chunk][c_rows_per_wave] = {{0.0f}};
         float tmp_gate[has_fusion ? c_m_chunk : 1][has_fusion ? c_rows_per_wave : 1] = {{0.0f}};
 
-        if constexpr (type == GGML_TYPE_Q4_K) {
+        if constexpr (type == GGML_TYPE_Q2_K) {
+            const int iqs = vdr * (threadIdx.x % (qi/vdr));
+            const int bq8_offset = QR2_K * (iqs / QI8_1);
+            const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
+            const int q8_iqs = iqs % QI8_1;
+            const block_q2_K * x_base = (const block_q2_K *) vx + kbx_offset;
+            const block_q2_K * g_base = load_gate ? (const block_q2_K *) vgate + kbx_offset : x_base;
+
+            for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                int     vx_q[c_rows_per_wave];
+                uint8_t scx[c_rows_per_wave][QR2_K];
+                half2   dmx[c_rows_per_wave];
+                int     vg_q[has_fusion ? c_rows_per_wave : 1];
+                uint8_t scg[has_fusion ? c_rows_per_wave : 1][QR2_K];
+                half2   dmg[has_fusion ? c_rows_per_wave : 1];
+
+#pragma unroll
+                for (int r = 0; r < c_rows_per_wave; ++r) {
+                    const block_q2_K * bx = x_base + r*stride_row_x + kbx;
+                    vx_q[r] = get_int_b4(bx->qs, iqs);
+                    const uint8_t * sptr = bx->scales + scale_offset;
+#pragma unroll
+                    for (int i = 0; i < QR2_K; ++i) {
+                        scx[r][i] = sptr[2*i];
+                    }
+                    dmx[r] = bx->dm;
+                    if constexpr (has_fusion) {
+                        if (load_gate) {
+                            const block_q2_K * bg = g_base + r*stride_row_x + kbx;
+                            vg_q[r] = get_int_b4(bg->qs, iqs);
+                            const uint8_t * gsptr = bg->scales + scale_offset;
+#pragma unroll
+                            for (int i = 0; i < QR2_K; ++i) {
+                                scg[r][i] = gsptr[2*i];
+                            }
+                            dmg[r] = bg->dm;
+                        }
+                    }
+                }
+
+                for (int u = 0; u < m_this; ++u) {
+                    const block_q8_1 * by = y_ptrs[u] + kbx*(qk/QK8_1) + bq8_offset;
+                    int   uq[QR2_K];
+                    float d8[QR2_K];
+#pragma unroll
+                    for (int i = 0; i < QR2_K; ++i) {
+                        uq[i] = get_int_b4(by[i].qs, q8_iqs);
+                        d8[i] = __low2float(by[i].ds);
+                    }
+#pragma unroll
+                    for (int r = 0; r < c_rows_per_wave; ++r) {
+                        float sumf_d = 0.0f;
+                        float sumf_m = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < QR2_K; ++i) {
+                            const int sc = scx[r][i];
+                            const int vi = (vx_q[r] >> (2*i)) & 0x03030303;
+                            sumf_d += d8[i] * (ggml_cuda_dp4a(vi, uq[i], 0) * (sc & 0xF));
+                            int m = sc >> 4;
+                            m |= m << 8;
+                            m |= m << 16;
+                            sumf_m += d8[i] * ggml_cuda_dp4a(m, uq[i], 0);
+                        }
+                        const float2 dm2f = __half22float2(dmx[r]);
+                        tmp[u][r] += dm2f.x*sumf_d - dm2f.y*sumf_m;
+                        if constexpr (has_fusion) {
+                            if (load_gate) {
+                                float gsumf_d = 0.0f;
+                                float gsumf_m = 0.0f;
+#pragma unroll
+                                for (int i = 0; i < QR2_K; ++i) {
+                                    const int sc = scg[r][i];
+                                    const int vi = (vg_q[r] >> (2*i)) & 0x03030303;
+                                    gsumf_d += d8[i] * (ggml_cuda_dp4a(vi, uq[i], 0) * (sc & 0xF));
+                                    int m = sc >> 4;
+                                    m |= m << 8;
+                                    m |= m << 16;
+                                    gsumf_m += d8[i] * ggml_cuda_dp4a(m, uq[i], 0);
+                                }
+                                const float2 gdm2f = __half22float2(dmg[r]);
+                                tmp_gate[u][r] += gdm2f.x*gsumf_d - gdm2f.y*gsumf_m;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q4_K) {
             const int iqs = vdr * (threadIdx.x % (qi/vdr));
             const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
             const int q4_byte = 16*bq8_offset + 4*((iqs/2) % 4);
@@ -4973,6 +5065,17 @@ static bool mul_mat_vec_q_grouped_dispatch(
             return true;
         case GGML_TYPE_Q8_0:
             mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_Q8_0>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
+            return true;
+        case GGML_TYPE_Q2_K:
+            if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
+                mul_mat_vec_q_moe_k_exp_batched_launch<GGML_TYPE_Q2_K>(
+                    vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    max_groups, warp_size, stream)) {
+                return true;
+            }
+            mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_Q2_K>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
             return true;
         case GGML_TYPE_Q4_K:
@@ -7073,7 +7176,7 @@ static bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmv
     }
     switch (type) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_NL:
             break;
         default:
             return false;
@@ -7102,6 +7205,7 @@ static bool mmid_grouped_matches_decode(const ggml_tensor * src0, int cc) {
         case GGML_TYPE_Q5_0:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q5_0>(cc, (int) src0->ne[0], table_id, warp_size);
         case GGML_TYPE_Q5_1:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q5_1>(cc, (int) src0->ne[0], table_id, warp_size);
         case GGML_TYPE_Q8_0:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q8_0>(cc, (int) src0->ne[0], table_id, warp_size);
+        case GGML_TYPE_Q2_K:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q2_K>(cc, (int) src0->ne[0], table_id, warp_size);
         case GGML_TYPE_Q4_K:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q4_K>(cc, (int) src0->ne[0], table_id, warp_size);
         case GGML_TYPE_Q5_K:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q5_K>(cc, (int) src0->ne[0], table_id, warp_size);
         case GGML_TYPE_Q6_K:   return mmvq_rdna4_moe_short_rows<GGML_TYPE_Q6_K>(cc, (int) src0->ne[0], table_id, warp_size);
@@ -8110,7 +8214,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_MOE_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_GROUPED_MOE_BATCH_SIZE);
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -8434,7 +8538,7 @@ void ggml_cuda_mul_mat_vec_q(
                 (tokenwise_mmid || mmid_invariant_tokenwise(src0->type, cc, ncols_dst)) ? "tokenwise" :
                 (moe_kernel || ncols_dst > MMVQ_MAX_BATCH_SIZE) ? "moe" : "generic";
             const char * reason =
-                ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE ? "width_gt_16" :
+                ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE ? "width_gt_32" :
                 (int) (nchannels_dst*ncols_dst) > MMID_GROUPED_MAX_PAIRS ? "pairs_gt_256" :
                 !mmid_grouped_arch_ok(cc) ? "unsupported_arch" :
                 !mmid_grouped_device_ok() ? "device_filtered" :
@@ -8456,6 +8560,20 @@ void ggml_cuda_mul_mat_vec_q(
     }
     const bool rdna4_rows = !ids && src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT &&
                             dst->op_params[kMulMatRdna4RowsParam] == kMulMatRdna4Rows;
+    if (ids && ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE) {
+        const size_t y_col_bytes = (size_t) stride_col_y * (vy_is_f32 ? sizeof(float) : sizeof(block_q8_1));
+        for (int64_t off = 0; off < ncols_dst; off += MMVQ_MAX_MOE_BATCH_SIZE) {
+            const int64_t chunk = std::min<int64_t>(MMVQ_MAX_MOE_BATCH_SIZE, ncols_dst - off);
+            mul_mat_vec_q_switch_type(
+                src0->data, src0->type,
+                (const char *) src1_q8_d + (size_t) off * y_col_bytes,
+                ids_d + off * ids_stride, fusion_local, dst_d + off * stride_col_dst, ne00,
+                ne01, chunk, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03, ne3, s03, s13, s3, ids_stride, stream, kb_off, rdna4_rows, vy_is_f32);
+        }
+        return;
+    }
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
@@ -172,12 +173,44 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
     }
 }
 
-template <mmq_q8_1_ds_layout ds_layout>
+static __device__ __forceinline__ float mmq_q8_1_eval_act(
+        const float g, const float u, const mmq_q8_1_act_op op,
+        const float p0, const float p1, const float p2, const float p3) {
+    switch (op) {
+        case MMQ_Q8_1_ACT_RELU_SQR: {
+            float v = p0 > 0.0f ? tanhf(g / p0) * p0 : g;
+            v = v > 0.0f ? v : 0.0f;
+            return v * v;
+        }
+        case MMQ_Q8_1_ACT_SWIGLU:
+            return ggml_cuda_op_silu_single(g) * u;
+        case MMQ_Q8_1_ACT_SWIGLU_DS4:
+            return ggml_cuda_op_swiglu_ds4_single(g, u, p0);
+        case MMQ_Q8_1_ACT_GEGLU:
+            return ggml_cuda_op_gelu_single(g) * u;
+        case MMQ_Q8_1_ACT_GEGLU_ERF:
+            return ggml_cuda_op_gelu_erf_single(g) * u;
+        case MMQ_Q8_1_ACT_GEGLU_QUICK:
+            return ggml_cuda_op_gelu_quick_single(g) * u;
+        case MMQ_Q8_1_ACT_REGLU:
+            return fmaxf(g, 0.0f) * u;
+        case MMQ_Q8_1_ACT_SITU: {
+            const float act = p0 * tanhf(g * p1) * ggml_cuda_op_sigmoid_single(g);
+            const float lin = p2 > 0.0f ? (p2 * tanhf(u * p3)) : u;
+            return act * lin;
+        }
+        default:
+            return g;
+    }
+}
+
+template <mmq_q8_1_ds_layout ds_layout, bool has_act = false>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2,
-        const int64_t group_width, const int64_t group_stride) {
+        const int64_t group_width, const int64_t group_stride,
+        const mmq_q8_1_act_args act = {}) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -217,9 +250,20 @@ static __global__ void quantize_mmq_q8_1(
     }
     const int64_t src_index =
         i03*s03 + i02*s02 + i01*s01 + src_group_offset + src_i00;
-    const float4 xi = i0 < ne00
+    float4 xi = i0 < ne00
         ? x4[src_index/4]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (has_act) {
+        if (i0 < ne00) {
+            const float4 xu = act.x_up
+                ? ((const float4 *) act.x_up)[src_index/4]
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            xi.x = mmq_q8_1_eval_act(xi.x, xu.x, act.op, act.p0, act.p1, act.p2, act.p3);
+            xi.y = mmq_q8_1_eval_act(xi.y, xu.y, act.op, act.p0, act.p1, act.p2, act.p3);
+            xi.z = mmq_q8_1_eval_act(xi.z, xu.z, act.op, act.p0, act.p1, act.p2, act.p3);
+            xi.w = mmq_q8_1_eval_act(xi.w, xu.w, act.op, act.p0, act.p1, act.p2, act.p3);
+        }
+    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -242,7 +286,7 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = amax == 0.0f ? 0.0f : (127.0f / amax);
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
@@ -264,7 +308,7 @@ static __global__ void quantize_mmq_q8_1(
             return;
         }
 
-        const float d = 1.0f / d_inv;
+        const float d = amax == 0.0f ? 0.0f : (1.0f / d_inv);
 
         y[ib].d2s6[iqs/64] = d;
 
@@ -275,7 +319,7 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const float d = 1.0f / d_inv;
+    const float d = amax == 0.0f ? 0.0f : (1.0f / d_inv);
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         y[ib].ds4[iqs/32] = make_half2(d, sum);
@@ -300,10 +344,13 @@ void quantize_row_q8_1_cuda(
     GGML_UNUSED(type_src0);
 }
 
-void quantize_mmq_q8_1_cuda(
+template <bool has_act>
+static void launch_quantize_mmq_q8_1(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const int64_t group_width, const int64_t group_stride,
+        const mmq_q8_1_act_args & act, cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % (4*QK8_1) == 0);
 
@@ -313,16 +360,19 @@ void quantize_mmq_q8_1_cuda(
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     switch (mmq_get_q8_1_ds_layout(type_src0)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0, 0);
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, has_act>
+                <<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, group_width, group_stride, act);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0, 0);
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, has_act>
+                <<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, group_width, group_stride, act);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6>
-                <<<num_blocks, block_size, 0, stream>>>(x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0, 0);
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, has_act>
+                <<<num_blocks, block_size, 0, stream>>>(
+                    x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2, group_width, group_stride, act);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -330,43 +380,32 @@ void quantize_mmq_q8_1_cuda(
     }
 }
 
+void quantize_mmq_q8_1_cuda(
+        const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    launch_quantize_mmq_q8_1<false>(x, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, 0, 0, {}, stream);
+}
+
+void quantize_mmq_q8_1_act_cuda(
+        const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const mmq_q8_1_act_args & act, cudaStream_t stream) {
+    GGML_ASSERT(act.op != MMQ_Q8_1_ACT_NONE);
+    GGML_ASSERT(act.op == MMQ_Q8_1_ACT_RELU_SQR || act.x_up != nullptr);
+    launch_quantize_mmq_q8_1<true>(x, ids, vy, type_src0, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, 0, 0, act, stream);
+}
+
 void quantize_mmq_q8_1_grouped_cuda(
         const float * x, void * vy, const ggml_type type_src0,
         const int64_t ne00, const int64_t group_width,
         const int64_t token_stride, const int64_t group_stride,
         const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
-    GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(group_width > 0 && group_width % 4 == 0);
     GGML_ASSERT(ne00 % group_width == 0);
-    GGML_ASSERT(ne0 % (4*QK8_1) == 0);
-
-    const int64_t block_num_y =
-        (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) /
-        (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const dim3 num_blocks(ne1, block_num_y, 1);
-    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    switch (mmq_get_q8_1_ds_layout(type_src0)) {
-        case MMQ_Q8_1_DS_LAYOUT_D4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>
-                <<<num_blocks, block_size, 0, stream>>>(
-                    x, nullptr, vy, ne00, token_stride, 0, 0,
-                    ne0, ne1, 1, group_width, group_stride);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_DS4:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>
-                <<<num_blocks, block_size, 0, stream>>>(
-                    x, nullptr, vy, ne00, token_stride, 0, 0,
-                    ne0, ne1, 1, group_width, group_stride);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6>
-                <<<num_blocks, block_size, 0, stream>>>(
-                    x, nullptr, vy, ne00, token_stride, 0, 0,
-                    ne0, ne1, 1, group_width, group_stride);
-            break;
-        default:
-            GGML_ABORT("fatal error");
-    }
+    launch_quantize_mmq_q8_1<false>(x, nullptr, vy, type_src0, ne00, token_stride, 0, 0, ne0, ne1, 1, 1,
+                                    group_width, group_stride, {}, stream);
 }
 
 void quantize_mmq_mxfp4_cuda(const float *                    x,

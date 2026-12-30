@@ -126,7 +126,7 @@ bool Gemma4DFlashTarget::restore_kv() {
 }
 
 bool Gemma4DFlashTarget::is_eos(int token) const {
-    return token == w_.eos_id || token == w_.eos_chat_id;
+    return w_.ends_reply(token);
 }
 
 bool Gemma4DFlashTarget::embed_tokens(const int32_t * tokens, int n,
