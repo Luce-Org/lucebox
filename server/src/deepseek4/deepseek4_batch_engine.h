@@ -78,20 +78,28 @@ public:
                              const SamplerCfg & sampler,
                              const ImagePromptHandle & images,
                              const PrefixStorePlan * prefix = nullptr) override;
-    // Prefix checkpoints (text prompts staged under --ds4-prefill sparse).
+    // Prefix checkpoints unified in backend snapshot slots (L1 GPU pins + L2 RAM + L3 disk).
     bool supports_prefix_store() const override;
+    bool prefix_store_in_backend_snapshots() const override { return true; }
     size_t estimate_prefix_store_bytes(int tokens) const override;
+    bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
     AdmitResult admit_with_prefix(uint64_t request_id,
                                   const std::vector<int32_t> & prompt,
                                   const SamplerCfg & sampler,
                                   const PrefixStorePlan & plan) override;
     void discard_prefix_store(PrefixStoreRef checkpoint) override;
+    bool arm_followup_capture(int slot, PrefixCaptureTicket ticket,
+                              int restored_tokens) override;
+    bool slot_committed_history(int slot, std::vector<int32_t> & out) const override;
+    PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
     size_t estimate_prefix_state_bytes(int tokens) const override;
     bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
-    size_t checkpoint_resident_bytes() const;
     size_t offload_host_bytes() const;
-    void append_checkpoint_memory(
-        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const;
+    void append_live_slots(std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
+    void on_snapshot_changed(int index);
+    void unpin_gpu_prefix(int index);
+    void unpin_all_gpu_prefixes();
+    void invalidate_restored_kv_checkpoint(int checkpoint, int also_slot = -1);
 
 private:
     AdmitResult admit_slot(uint64_t request_id, const std::vector<int32_t> & prompt,
@@ -119,6 +127,10 @@ private:
         int slot = -1;
         DeepSeek4StagedPrefill staged;
         PrefixCaptureTicket capture;  // saved once `staged` reaches its cut
+        uint32_t imported_blocks = 0; // full blocks already present in paged_cache_
+        int restore_pin_index = -1;   // checkpoint to warm L1 after final import
+        int restore_pin_tokens = 0;
+        uint64_t restore_pin_gen = 0;
     };
     std::vector<PendingImage> pending_images_;
     // The shared pass in flight: it runs a few layers per step and cannot be
@@ -143,18 +155,30 @@ private:
     PendingImage * pending_image(int slot);
     void advance_pending_images(bool decoding, bool idle);
 
-    // Checkpoint id N is checkpoints_[N - 1]: a host snapshot of a staging
-    // cache at a prompt cut, with the tokens it holds.
-    struct Checkpoint {
-        DeepSeek4Snapshot snap;
-        std::vector<int32_t> tokens;
+    // Tier-1 L1 GPU prefix pin keyed by snapshot slot index and generation.
+    struct GpuPinnedPrefix {
+        std::vector<uint32_t> blocks;
+        int tokens = 0;
+        uint64_t last_use = 0;
+        uint64_t snapshot_generation = 0;
     };
-    Checkpoint * find_checkpoint(PrefixStoreRef ref);
-    bool arm_capture(int slot, PrefixCaptureTicket ticket);
+    int checkpoint_index(PrefixStoreRef ref) const;
+    const GpuPinnedPrefix * live_gpu_prefix(int index);
+    bool pin_gpu_prefix(int index, int slot, int tokens);
+    bool evict_one_gpu_prefix(int skip_index = -1);
+    bool short_of_blocks(const AdmitResult & result) const;
+    void reset_restored_kv_slot(int slot);
+    const DeepSeek4Snapshot * active_restored_base_snap(int slot, int target_tokens) const;
+    bool sync_slot_table(int slot);
+    int compute_staged_prefix(const std::vector<int32_t> & prompt,
+                              const std::vector<int> & restore_points,
+                              int start,
+                              std::vector<int> & cuts) const;
     void save_capture(PendingImage & pending);
     void report_captures(std::vector<PrefillOutput> & outputs);
 
     DeepSeek4Backend & b_;
+    PagedKvPool & pool_;
     BatchSlotManager slots_;
     PagedKvOffload offload_;
     uint32_t stride_ = 0;
@@ -162,7 +186,11 @@ private:
     StepPlanScratch step_scratch_;
     // Slots whose KV holds image rows: token history cannot rebuild them.
     std::vector<uint8_t> slot_has_images_;
-    std::vector<Checkpoint> checkpoints_;
+    std::vector<GpuPinnedPrefix> gpu_prefix_pins_;
+    uint64_t gpu_prefix_clock_ = 0;
+    std::vector<int> restored_kv_checkpoint_;
+    std::vector<int> restored_kv_tokens_;
+    std::vector<uint64_t> restored_kv_generation_;
     // Per slot: the outcome of its capture, reported with the slot's next
     // planned prefill output (a step may only answer planned slots).
     std::vector<PrefixStoreEvent> capture_events_;
@@ -219,6 +247,7 @@ private:
         int slot = -1;
         int lane = -1;
         bool commit = false;
+        PrefixCaptureTicket capture;
     };
     std::vector<int32_t> lane_tokens_;
     std::vector<int64_t> lane_positions_;

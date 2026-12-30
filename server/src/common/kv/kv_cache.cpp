@@ -560,6 +560,10 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     }
 
     if (plan.restore.valid() && disk_cache_digest_enabled()) {
+        if (!out.disk_restore && !checkpoints_.exports() &&
+            !checkpoints_.ref(EngineCheckpoints::of(plan.restore)).ctx) {
+            checkpoints_.flush_deferred();
+        }
         int n_tensors = 0;
         uint64_t n_bytes = 0;
         const uint64_t digest = snapshot_state_digest(
@@ -711,6 +715,14 @@ void KvCache::restored(const KvPlan & plan, const PrefixStoreAdmission & prefix,
     if (prefix.restored.valid() && plan.restore_slot >= 0) {
         index_.record_inline_hit(plan.restore_slot, prefix.restored.tokens, prompt.size());
         consider_pin(plan.restore_slot, prompt, client);
+        if (engine_ && engine_->in_backend_slots() &&
+            !checkpoints_.used(Checkpoint::of_cache_slot(plan.restore_slot))) {
+            // Live-deferred L1 checkpoint consumed directly in VRAM: clear the
+            // index entry so it never lingers as an empty zombie slot.
+            index_.invalidate_inline_snap(plan.restore_slot);
+            free_orphaned_state_backups();
+            return;
+        }
     }
 }
 
@@ -940,6 +952,9 @@ void KvCache::flush_pins(bool force) {
             const Checkpoint checkpoint = Checkpoint::of_cache_slot(pending.slot);
             const bool resident = index_.entry_tokens(pending.slot) == pending.ids &&
                 checkpoints_.used(checkpoint);
+            if (resident && (checkpoints_.exports() || !checkpoints_.ref(checkpoint).ctx)) {
+                checkpoints_.flush_deferred();
+            }
             const bool on_disk = resident
                 ? disk_.save(checkpoint, pending.disk_key, pending.aux)
                 : disk_.contains(pending.disk_key);

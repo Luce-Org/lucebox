@@ -31,8 +31,14 @@
 #include "qwen35/qwen35_backend.h"
 #include "gemma4/gemma4_internal.h"
 #include "inkling2/inkling2_backend.h"
+#include "inkling2/inkling2_seq_engine.h"
+#include "muse_glimmer/muse_glimmer_backend.h"
+#include "gemma4/gemma4_backend.h"
 #include "qwen4exp/qwen4exp_backend.h"
+#include "qwen4exp/qwen4exp_batch_engine.h"
 #include "qwen4exp/qwen4exp_graph.h"
+#include "nemochonk/nemochonk_backend.h"
+#include "nemochonk/nemochonk_batch_engine.h"
 #include "common/cuda_graph_overrides.h"
 #include "engine/luce_engine.h"
 #include "server/chat_template.h"
@@ -218,6 +224,17 @@ struct SchedulerTestHarness {
     static int ram_restorable_prefix_tokens(
             HttpServer & server, const std::vector<int32_t> & prompt) {
         return server.ram_restorable_prefix_tokens(prompt);
+    }
+
+    static http_detail::PflashRestorablePrefix restorable_prefix_tokens(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            const DiskPrefixCachePolicy & disk_policy) {
+        return server.restorable_prefix_tokens(prompt, disk_policy);
+    }
+
+    static void attach_engine_checkpoints(
+            HttpServer & server, BatchEngine & engine) {
+        server.engine_checkpoints_.emplace(engine, server.checkpoints_);
     }
 
     static void enqueue(HttpServer & server, ServerJob * job) {
@@ -2214,76 +2231,105 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT_MSG(inkling2.generation.empty(), inkling2.generation);
 }
 
-// Request probe: the human user messages' content spans, by message ROLE,
-// latest first, as the server maps them from the codec's render (Qwen3.5).
-static std::vector<std::string> pflash_human_contents(const std::vector<ChatMessage> & messages) {
-    const RenderedPrompt prompt = codec_layout("qwen3.5", messages);
-    std::vector<std::string> out;
-    for (size_t index = messages.size(); index-- > 0 && out.size() < 2;) {
-        if (messages[index].role != "user") continue;
-        const PromptSpan & span = prompt.messages[index].content;
-        out.push_back(span.valid() ? span_text(prompt, span) : std::string());
+TEST_CASE(ServerUnitFixture,
+        test_pflash_chat_query_turn_muse_and_straddling_drafter_merge) {
+    const std::string rendered =
+        "<|start|>system<|message|>sys<|eot|>"
+        "<|start|>user<|message|>q1<|eot|>"
+        "<|start|>assistant to=user<|message|>a1<|eot|>"
+        "<|start|>tool bash<|message|><tool_output>out</tool_output><|eot|>"
+        "<|start|>user<|message|>latest<|eot|>"
+        "<|start|>assistant";
+    const std::string target_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash", "<tool_output>", "</tool_output>"},
+        rendered,
+        {"<|start|>", "<|message|>", "<|eot|>", "<|eom|>"});
+    // Drafter lacks Muse control tokens and merges "|>" + "<|" into "|><|"
+    // across "<|eot|><|start|>".
+    const std::string drafter_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash"},
+        rendered,
+        {"<|im_start|>", "<|im_end|>"},
+        {"|><|"});
+    Tokenizer target_tok, drafter_tok;
+    TEST_ASSERT(target_tok.load_from_gguf(target_path.c_str()));
+    TEST_ASSERT(drafter_tok.load_from_gguf(drafter_path.c_str()));
+    unlink(target_path.c_str());
+    unlink(drafter_path.c_str());
+
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(target_tok, markers));
+    TEST_ASSERT(markers.family == "muse");
+
+    const auto drafter_ids = drafter_tok.encode(rendered);
+    bool saw_merge = false;
+    for (int32_t id : drafter_ids) {
+        if (drafter_tok.token_text(id) == "|><|") saw_merge = true;
     }
-    return out;
+    TEST_ASSERT_MSG(saw_merge, "expected drafter fixture to emit |><| merge");
+
+    const auto turn = http_detail::pflash_chat_query_turn(
+        target_tok, markers, drafter_tok, drafter_ids);
+    TEST_ASSERT(turn.valid());
+    const size_t expected_gen_byte = rendered.rfind("<|start|>assistant");
+    TEST_ASSERT(expected_gen_byte != std::string::npos);
+    TEST_ASSERT_MSG(turn.generation_byte == expected_gen_byte,
+                    "generation_byte=" + std::to_string(turn.generation_byte) +
+                        " expected=" + std::to_string(expected_gen_byte));
+    TEST_ASSERT(!turn.later_turns);
+    TEST_ASSERT(turn.query_turn == 4);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT_MSG(
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}) == "latest",
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}));
+    // Confirm generation_begin itself lands on the straddling "|><|" token
+    // while generation_byte points cleanly to "<|start|>assistant".
+    TEST_ASSERT(turn.generation_begin >= 0 && turn.generation_begin < (int) drafter_ids.size());
+    TEST_ASSERT(drafter_tok.token_text(drafter_ids[(size_t) turn.generation_begin]) == "|><|");
 }
 
 TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_skip_tool_results) {
-    // Qwen renders the tool result inside a user turn; by role it is not
-    // human, so the previous human message is the first question.
-    const auto contents = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "first question"}));
-    // An agent step after the human turn: still the human message.
-    const auto agent = pflash_human_contents({
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-    });
-    TEST_ASSERT(agent == std::vector<std::string>({"What is the answer?"}));
-    // A tool result whose text equals a human message does not count.
-    const auto same_text = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "What is the answer?", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(same_text.size() == 2);
-    TEST_ASSERT(same_text[1] == "first question");
-}
+        test_pflash_chat_query_turn_mistral_implicit_assistant_and_closed_tail) {
+    const std::string rendered =
+        "[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]"
+        "[INST]q1[/INST]a1</s>"
+        "[TOOL_RESULTS]t1[/TOOL_RESULTS]"
+        "[INST]q2[/INST]";
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "t1", "q2"},
+        rendered,
+        {"[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+         "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
 
-TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_repeat_and_empty) {
-    // Equal human contents map in order: the latest to the last turn.
-    const std::vector<ChatMessage> repeated{
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    };
-    const auto contents = pflash_human_contents(repeated);
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "What is the answer?"}));
-    const RenderedPrompt prompt = codec_layout("qwen3.5", repeated);
-    TEST_ASSERT(prompt.messages[2].content.begin > prompt.messages[0].content.begin);
-    // An empty human message maps to the empty span.
-    const auto empty = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "", ""},
-    });
-    TEST_ASSERT(empty.size() == 2 && empty[0].empty() && empty[1] == "first question");
-    // A message ending in a newline maps to the content the prompt holds
-    // (Qwen strips it, as the official template does).
-    const auto newline = pflash_human_contents({
-        {"user", "first question\n", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT_MSG(newline.size() == 2 && newline[1] == "first question",
-                    newline.empty() ? std::string("<empty>") : newline.back());
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(tok, markers));
+    TEST_ASSERT(markers.family == "mistral");
+
+    const auto prompt = tok.encode(rendered);
+    const auto turn = http_detail::pflash_chat_query_turn(
+        tok, markers, tok, prompt);
+    TEST_ASSERT(turn.valid());
+    TEST_ASSERT(!turn.later_turns);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT(turn.query_turn == 4);
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.content_begin,
+                            prompt.begin() + turn.content_end}) == "q2");
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.turns[2].content_begin,
+                            prompt.begin() + turn.turns[2].content_end}) == "a1");
+    TEST_ASSERT(turn.generation_begin == (int) prompt.size());
+    TEST_ASSERT(turn.generation_byte == rendered.size());
+    TEST_ASSERT(turn.ends_at_closed_turn((int) prompt.size()));
 }
 
 TEST_CASE(ServerUnitFixture,
@@ -16462,6 +16508,68 @@ TEST_CASE(ServerUnitFixture,
 }
 
 TEST_CASE(ServerUnitFixture,
+        test_pflash_strict_multi_turn_mistral_anchors_history_query_on_inst_close) {
+    // Include a leading newline in the assistant reply to verify headerless
+    // Mistral replies still anchor on [/INST] rather than whitespace tokens.
+    const std::vector<ChatMessage> messages{
+        {"user", "q1", ""},
+        {"assistant", "\na1", ""},
+        {"user", "q2", ""},
+    };
+    const std::string rendered = codec_text("nemochonk", messages, /*add_generation_prompt=*/true,
+                                            /*enable_thinking=*/true);
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"q1", "\n", "a1", "q2"},
+        rendered,
+        {"<s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+         "[INST]", "[/INST]", "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend_owner = std::make_unique<MockPflashCompressBackend>();
+    MockPflashCompressBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "nemochonk";
+    config.card_chat_codec = "nemochonk";
+    config.pflash = true;
+    config.pflash_keep_ratio = 1.0f;
+    config.prefix_cache_cap = 0;
+    config.prefill_cache_cap = 0;
+    config.pflash_threshold = 0;
+    {
+        HttpServer server(engine, tokenizer, config);
+        server.set_drafter_tokenizer(&tokenizer);
+        ParsedRequest request;
+        request.format = ApiFormat::OPENAI_CHAT;
+        json wire = json::array();
+        for (const auto & message : messages) {
+            wire.push_back({{"role", message.role}, {"content", message.content}});
+        }
+        request.messages = wire;
+        request.prompt_tokens = tokenizer.encode(rendered);
+        const std::string error =
+            HttpServerTestAccess::apply_pflash_compression(server, request);
+        TEST_ASSERT_MSG(error.empty(), error);
+    }
+    TEST_ASSERT(backend.compress_calls == 1);
+    const auto & request = backend.last_request;
+    const auto & ids = request.input_ids;
+    const auto text_of = [&] (const PFlashTokenSpan & span) {
+        return tokenizer.decode({ids.begin() + span.begin, ids.begin() + span.end});
+    };
+    TEST_ASSERT(request.history_query_spans.size() == 1);
+    const auto history = request.history_query_spans[0];
+    TEST_ASSERT(history.end - history.begin == 1);
+    TEST_ASSERT_MSG(text_of(history) == "[/INST]", text_of(history));
+    TEST_ASSERT_MSG(tokenizer.decode({ids.begin() + history.end, ids.end()})
+                        .rfind("\na1", 0) == 0,
+                    tokenizer.decode({ids.begin() + history.end, ids.end()}));
+    TEST_ASSERT(request.keep_query_spans.empty());
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture,
         test_pflash_strict_selection_owns_chat_continuations) {
     const std::string rendered = codec_text("qwen3.5",
         {{"user", "first", ""},
@@ -16767,6 +16875,78 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_disables_memory_only_backend) {
     // serialize or adopt disk entries. Detect it once and skip later disk work.
     cache.learn_layout(Checkpoint::of_cache_slot(0));
     TEST_ASSERT(cache.disabled());
+}
+
+TEST_CASE(ServerUnitFixture, test_disk_cache_learn_layout_skips_pooled_snapshot) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    ggml_init_params ip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+    ggml_context * sctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, 4, 8);
+    ggml_set_name(tk, "k_0");
+    ggml_backend_buffer_t sbuf = ggml_backend_alloc_ctx_tensors(sctx, cpu);
+    TEST_ASSERT(sbuf != nullptr);
+
+    class PooledGateBackend final : public ModelBackend {
+    public:
+        ggml_context * sctx = nullptr;
+        ggml_backend_buffer_t sbuf = nullptr;
+        bool pooled = true;
+        void print_ready_banner() const override {}
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int slot) const override { return slot == 0; }
+        int snapshot_cur_pos(int slot) const override { return slot == 0 ? 8 : 0; }
+        SnapshotRef snapshot_ref(int slot) const override {
+            SnapshotRef r;
+            if (slot == 0) {
+                r.ctx = sctx;
+                r.buf = sbuf;
+                r.cur_pos = 8;
+                r.pooled = pooled;
+            }
+            return r;
+        }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override { io.emit(-1); return false; }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+
+    const std::string ldir = test_tmp_path("luce_disk_cache_pooled_layout_gate").string();
+    rm_rf(ldir);
+    {
+        PooledGateBackend pbe;
+        pbe.sctx = sctx;
+        pbe.sbuf = sbuf;
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = ldir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk(dcfg, pbe);
+        TEST_ASSERT(disk.init());
+        pbe.pooled = true;
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(disk.layout_name().empty());
+        TEST_ASSERT(!disk.disabled());
+        pbe.pooled = false;
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(!disk.layout_name().empty());
+        TEST_ASSERT(!disk.disabled());
+    }
+    rm_rf(ldir);
+    ggml_backend_buffer_free(sbuf);
+    ggml_free(sctx);
+    ggml_backend_free(cpu);
 }
 
 TEST_CASE(ServerUnitFixture, test_disk_cache_full_lookup_lengths) {
@@ -17714,6 +17894,79 @@ int commit_turn(HttpServer & server, DiskPayloadBackend & backend,
         server, prompt, std::move(reservation), slot, (int)prompt.size(),
         restore_slot, compressed);
     return slot;
+}
+
+TEST_CASE(ServerUnitFixture,
+        test_engine_private_restorable_prefix_tokens_skips_full_unrestorable_and_disk) {
+    struct PrivateCheckpointEngine final : BatchEngine {
+        bool full_restorable = true;
+        bool short_restorable = true;
+
+        int slot_count() const override { return 1; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return false; }
+        bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
+            if (ref.id == 1 && ref.tokens == 4) return full_restorable;
+            if (ref.id == 3 && ref.tokens == 2) return short_restorable;
+            return false;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 1, 1, 1}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_private_prefix_disk").string();
+    rm_rf(dir);
+
+    auto owner = std::make_unique<DiskPayloadBackend>();
+    auto & backend = *owner;
+    LuceEngine engine(std::move(owner));
+    ServerConfig config = disk_session_config(dir);
+    HttpServer server(engine, tokenizer, config);
+    const std::vector<int32_t> prompt = {1, 100, 3, 101};
+
+    // Seed a full-prompt disk cache entry first; an engine-private BatchEngine
+    // must skip probing it in restorable_prefix_tokens().
+    TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+    SchedulerTestHarness::flush_sessions(server);
+    TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 4);
+
+    PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+    cache.confirm_inline_snap(/*slot=*/0, /*target_cut=*/4, prompt);  // full prompt (restorable): must still be skipped
+    cache.confirm_inline_snap(/*slot=*/1, /*target_cut=*/3, prompt);  // unrestorable: must be skipped
+    cache.confirm_inline_snap(/*slot=*/2, /*target_cut=*/2, prompt);  // strictly shorter & restorable
+
+    PrivateCheckpointEngine priv;
+    SchedulerTestHarness::attach_engine_checkpoints(server, priv);
+
+    // Even with slot 0 (full prompt) marked restorable, probe must skip it and
+    // skip unrestorable slot 1 to return slot 2 (len 2).
+    TEST_ASSERT(SchedulerTestHarness::ram_restorable_prefix_tokens(server, prompt) == 2);
+
+    DiskPrefixCachePolicy full_policy;
+    full_policy.mode = DiskPrefixCacheMode::Full;
+    const auto restorable =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(restorable.tokens == 2);
+    TEST_ASSERT(std::strcmp(restorable.source, "ram") == 0);
+
+    // Without the shorter restorable entry, full-prompt RAM and disk must both be skipped.
+    priv.short_restorable = false;
+    const auto none =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(none.tokens == 0);
+    TEST_ASSERT(std::strcmp(none.source, "none") == 0);
+
+    rm_rf(dir);
+    unlink(path.c_str());
 }
 
 }  // namespace
@@ -31045,6 +31298,1204 @@ TEST_CASE(ServerUnitFixture, test_inkling2_and_qwen4exp_memory_report_aliasing_a
         ggml_backend_buffer_free(cbuf);
         ggml_free(cctx);
     }
+
+    ggml_backend_free(cpu);
+}
+
+namespace luce::common {
+
+struct NemochonkL1TestAccess {
+    static void init_tiny_cache(ggml_backend_t cpu, NemochonkCache & c, int max_ctx,
+                                bool with_mtp = false) {
+        ggml_init_params p{ggml_tensor_overhead() * 24 + 4096, nullptr, true};
+        c.ctx = ggml_init(p);
+        c.n_layer = 2;
+        c.n_attn = 1;
+        c.n_recr = 1;
+        c.max_ctx = max_ctx;
+        c.max_ctx_pad = max_ctx;
+        c.n_vocab = 16;
+        c.backend = cpu;
+        c.k.assign(2, nullptr);
+        c.v.assign(2, nullptr);
+        c.indexer_k.assign(2, nullptr);
+        c.state.assign(2, nullptr);
+        c.conv.assign(2, nullptr);
+        c.k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+        c.v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+        c.indexer_k[0] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
+        c.state[1] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 4, 4, 1);
+        c.conv[1] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, 3, 4);
+        if (with_mtp) {
+            c.mtp_max_ctx = max_ctx;
+            c.mtp_max_ctx_pad = max_ctx;
+            c.mtp_k = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+            c.mtp_v = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+            c.mtp_indexer_k = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
+            c.verify_rollback_ok = true;
+        }
+        c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, cpu);
+        ggml_backend_buffer_clear(c.buf, 0);
+        c.cur_pos = 0;
+        c.mtp_cur_pos = 0;
+    }
+
+    static std::unique_ptr<NemochonkBackend> make_backend(ggml_backend_t cpu, int max_ctx,
+                                                         bool with_mtp = false) {
+        NemochonkBackendConfig cfg;
+        auto be = std::make_unique<NemochonkBackend>(cfg);
+        be->backend_ = cpu;
+        be->snap_backend_ = cpu;
+        be->w_.n_layer = 2;
+        be->w_.n_embd = 4;
+        be->w_.n_vocab = 16;
+        be->w_.mtp.present = with_mtp;
+        be->mtp_depth_ = with_mtp ? 1 : 0;
+        init_tiny_cache(cpu, be->cache_, max_ctx, with_mtp);
+        auto eng = std::make_unique<NemochonkBatchEngine>(*be);
+        init_tiny_cache(cpu, eng->cache1_, max_ctx, with_mtp);
+        eng->cache1_ready_ = true;
+        be->batch_engine_ = std::move(eng);
+        return be;
+    }
+
+    static void teardown_backend(std::unique_ptr<NemochonkBackend> & be) {
+        if (!be) return;
+        be->batch_engine_.reset();
+        free_nemochonk_cache(be->cache_);
+        // Caller frees shared `cpu` backend; clear pointers before ~NemochonkBackend.
+        be->backend_ = nullptr;
+        be->snap_backend_ = nullptr;
+        be.reset();
+    }
+
+    static NemochonkCache & cache(NemochonkBatchEngine & e, int slot) {
+        return e.cache_of(slot);
+    }
+
+    static void simulate_prefill(NemochonkBatchEngine & e, int slot, int new_pos) {
+        e.slots_[slot].prefill_pos = new_pos;
+        e.cache_of(slot).cur_pos = new_pos;
+    }
+
+    static PrefixStoreEvent capture_inline(NemochonkBatchEngine & e, int slot,
+                                           PrefixCaptureTicket ticket) {
+        return e.capture_inline_prefix(slot, ticket, {});
+    }
+
+    static bool is_deferred(const NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx].deferred;
+    }
+
+    static bool is_state_only(const NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx].state_only;
+    }
+
+    static NemochonkSnapshot & snapshot(NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx];
+    }
+
+    static const std::vector<int32_t> & last_committed_tokens(
+            const NemochonkBatchEngine & e, int slot) {
+        return e.slots_[slot].last_committed_tokens;
+    }
+
+    static void set_slot_mtp(NemochonkBatchEngine & e, int slot,
+                             const std::vector<float> & pending_h) {
+        e.slots_[slot].mtp_ok = true;
+        e.slots_[slot].pending_h = pending_h;
+        e.slots_[slot].last_mtp_ok = true;
+        e.slots_[slot].last_pending_h = pending_h;
+        e.cache_of(slot).mtp_cur_pos = e.cache_of(slot).cur_pos;
+    }
+};
+
+}  // namespace luce::common
+
+TEST_CASE(ServerUnitFixture, test_prefix_cache_min_capture_tokens_threshold) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    PrefixCache cache(/*capacity=*/4, tok);
+    cache.set_min_capture_tokens(512);
+    TEST_ASSERT(cache.min_capture_tokens() == 512);
+
+    // 245-token one-shot prompt (with boundary at 200) is skipped when unforced.
+    std::vector<int32_t> tiny(245, 7);
+    const std::vector<int> tiny_bounds = {200};
+    {
+        auto r = cache.reserve_inline_snap(
+            tiny, 0, false, 0, -1, {}, 0, 0, false, -1, &tiny_bounds);
+        TEST_ASSERT(!r.active());
+    }
+    // Explicit forced cut (e.g. pinned prefix) bypasses the 512-token floor.
+    {
+        auto r = cache.reserve_inline_snap(
+            tiny, 0, /*prefer_head=*/false, /*forced_cut=*/200,
+            -1, {}, 0, 0, false, -1, &tiny_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 200);
+        r.cancel();
+    }
+    // Prompt with boundary >= 512 captures normally.
+    std::vector<int32_t> large(600, 7);
+    const std::vector<int> large_bounds = {521};
+    {
+        auto r = cache.reserve_inline_snap(
+            large, 0, false, 0, -1, {}, 0, 0, false, -1, &large_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 521);
+        r.cancel();
+    }
+    // Short system message (100 < 512) with prefer_head=true falls through to
+    // the deeper eligible turn boundary (2000) instead of suppressing capture.
+    std::vector<int32_t> short_sys_long_turn(2200, 7);
+    const std::vector<int> mixed_bounds = {100, 2000};
+    {
+        auto r = cache.reserve_inline_snap(
+            short_sys_long_turn, 0, /*prefer_head=*/true, 0, -1, {}, 0, 0, false, -1, &mixed_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 2000);
+        r.cancel();
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_l1_continuation_kv_skip_deferred_and_drop_kv) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/32);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+
+    SamplerCfg sampler;
+    std::vector<int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<int32_t> prompt_b = {90, 91, 92, 93};
+
+    // 1. Admit prompt A cold on slot 0, populate distinct K/V and recurrent state bytes,
+    //    capture inline checkpoint #1 at pos 8 and deferred post-decode checkpoint #2 at pos 12.
+    PrefixStorePlan cold_plan;
+    auto a1 = eng->admit_with_prefix(1, prompt_a, sampler, cold_plan);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(a1.slot == 0);
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    NemochonkCache & c1 = NemochonkL1TestAccess::cache(*eng, 1);
+    auto * k0 = static_cast<uint8_t *>(c0.k[0]->data);
+    auto * s0 = static_cast<uint8_t *>(c0.state[1]->data);
+    const size_t row_bytes = (size_t) c0.k[0]->nb[1];
+    const size_t state_bytes = ggml_nbytes(c0.state[1]);
+
+    // Prefill to pos 8: write deterministic bytes and capture materialized checkpoint #1.
+    std::memset(k0, 0x3A, 8 * row_bytes);
+    std::memset(s0, 0x55, state_bytes);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+    PrefixCaptureTicket t1{1, {1, 8}};
+    auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, t1);
+    TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(!NemochonkL1TestAccess::is_deferred(*eng, 0));
+
+    // Prefill rows [8..12), mutate recurrent state to 0x77, capture deferred post-decode checkpoint #2.
+    std::memset(k0 + 8 * row_bytes, 0x4B, 4 * row_bytes);
+    std::memset(s0, 0x77, state_bytes);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    PrefixCaptureTicket t2{2, {2, 12}};
+    auto ev2 = eng->capture_slot_prefix(0, t2);
+    TEST_ASSERT(ev2.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+    eng->retire(0);
+
+    // Slot 0 retained cur_pos=12 across retire (not wiped!).
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({2, 12}));
+
+    // Verify multi-slot memory_report(): reports BOTH caches, per-slot live state,
+    // materialized checkpoint #1 (host=true) and deferred checkpoint #2 (host=false, live_slot=0).
+    {
+        const auto rep = be->memory_report();
+        TEST_ASSERT(rep.available);
+        TEST_ASSERT(rep.cache.kv_bytes == 2 * (ggml_nbytes(c0.k[0]) + ggml_nbytes(c0.v[0]) + ggml_nbytes(c0.indexer_k[0])));
+        TEST_ASSERT(rep.cache.recurrent_bytes == 2 * (ggml_nbytes(c0.state[1]) + ggml_nbytes(c0.conv[1])));
+        TEST_ASSERT(rep.cache.slots.size() == 2);
+        TEST_ASSERT(rep.cache.slots[0].slot == 0 && !rep.cache.slots[0].busy && rep.cache.slots[0].tokens == 12);
+        TEST_ASSERT(rep.cache.slots[1].slot == 1 && !rep.cache.slots[1].busy && rep.cache.slots[1].tokens == 0);
+        TEST_ASSERT(rep.snapshots.size() == 2);
+        TEST_ASSERT(rep.snapshots[0].slot == 0 && rep.snapshots[0].tokens == 8 && rep.snapshots[0].host && rep.snapshots[0].live_slot == -1);
+        TEST_ASSERT(rep.snapshots[1].slot == 1 && rep.snapshots[1].tokens == 12 && !rep.snapshots[1].host && rep.snapshots[1].live_slot == 0);
+    }
+
+    // 2. Unrelated tiny prompt B lands on slot 1 (empty), leaving slot 0 untouched!
+    auto b1 = eng->admit_with_prefix(2, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(b1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(b1.slot == 1);
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(s0[0] == 0x77);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 1, 4);
+    eng->retire(1);
+
+    // 3. Fast Path A (0-ms exact in-VRAM continuation): prompt A + 2 tokens reuses slot 0 directly.
+    std::vector<int32_t> prompt_a2 = prompt_a;
+    prompt_a2.push_back(13);
+    prompt_a2.push_back(14);
+    PrefixStorePlan plan_a2;
+    plan_a2.restore = {2, 12};
+    // Plant a canary in k0[0] (not in RAM checkpoint #2 since #2 was deferred) to prove zero overwrite.
+    k0[0] = 0xEE;
+    auto a2 = eng->admit_with_prefix(3, prompt_a2, sampler, plan_a2);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(a2.slot == 0);
+    TEST_ASSERT(a2.prefix_store.restored == plan_a2.restore);
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(k0[0] == 0xEE);
+    TEST_ASSERT(s0[0] == 0x77);
+    // Capture dense checkpoint #3 at pos 12 (uses ancestor #1 at pos 8 for rows [0..8)).
+    PrefixCaptureTicket t3{3, {3, 12}};
+    // Reset k0[0] back to 0x3A before finishing prompt_a2 to pos 14 and retiring.
+    k0[0] = 0x3A;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    auto ev3 = NemochonkL1TestAccess::capture_inline(*eng, 0, t3);
+    TEST_ASSERT(ev3.status == PrefixStoreEvent::Status::saved);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 14);
+    eng->retire(0);
+
+    // 4. Fast Path B (KV-skip delta restore): restore checkpoint #1 (pos 8) onto slot 0 (cur_pos=14).
+    //    Plant a canary byte in k0[0] to prove K/V rows [0..8) are NOT re-uploaded while state IS restored to 0x55.
+    k0[0] = 0xCC;
+    std::vector<int32_t> prompt_rewind = {1, 2, 3, 4, 5, 6, 7, 8, 999};
+    PrefixStorePlan plan_rewind;
+    plan_rewind.restore = {1, 8};
+    auto r1 = eng->admit_with_prefix(4, prompt_rewind, sampler, plan_rewind);
+    TEST_ASSERT(r1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(r1.slot == 0);
+    TEST_ASSERT(r1.prefix_store.restored == plan_rewind.restore);
+    TEST_ASSERT(c0.cur_pos == 8);
+    TEST_ASSERT(s0[0] == 0x55);   // recurrent state restored from checkpoint #1
+    TEST_ASSERT(k0[0] == 0xCC);   // attention KV NOT re-uploaded (KV-skip confirmed!)
+    k0[0] = 0x3A;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 9);
+    eng->retire(0);
+
+    // 5. drop_prefix_kv() compacts checkpoint #1 to state-only; restore into cold slot 1 via plan.restore_kv (#3).
+    TEST_ASSERT(eng->estimate_prefix_state_bytes(8) > 0);
+    TEST_ASSERT(eng->estimate_prefix_state_bytes(8) < eng->estimate_prefix_store_bytes(8));
+    TEST_ASSERT(eng->drop_prefix_kv({1, 8}));
+    TEST_ASSERT(NemochonkL1TestAccess::is_state_only(*eng, 0));
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({1, 8}));
+
+    // Cold admit with no restore plan picks LRU slot 1 (preserving fresher slot 0 even though prompt_a2 shares tokens).
+    auto hold1 = eng->admit_with_prefix(5, prompt_a2, sampler, cold_plan);
+    TEST_ASSERT(hold1.status == BatchEngine::AdmitResult::Status::admitted && hold1.slot == 1);
+    // Second cold admit occupies slot 0 via reset_recurrent_only: state zeroed, attention K buffer NOT wiped!
+    auto hold0 = eng->admit_with_prefix(6, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(hold0.status == BatchEngine::AdmitResult::Status::admitted && hold0.slot == 0);
+    TEST_ASSERT(s0[0] == 0x00);
+    TEST_ASSERT(k0[0] == 0x3A);
+    // Free slot 1 so the state-only restore targets cold slot 1 (RAM restore with restore_kv=#3).
+    eng->retire(1);
+
+    PrefixStorePlan plan_state_only;
+    plan_state_only.restore = {1, 8};
+    plan_state_only.restore_kv = {3, 12};
+    auto r2 = eng->admit_with_prefix(7, prompt_rewind, sampler, plan_state_only);
+    TEST_ASSERT(r2.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(r2.slot == 1);
+    TEST_ASSERT(r2.prefix_store.restored == plan_state_only.restore);
+    TEST_ASSERT(c1.cur_pos == 8);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x55);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x3A);
+
+    eng->retire(0);
+    eng->retire(1);
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, NemochonkCompactSnapshotAndDiskCacheL3) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/64, /*with_mtp=*/true);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+    TEST_ASSERT(eng->prefix_store_in_backend_snapshots());
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    NemochonkCache & c1 = NemochonkL1TestAccess::cache(*eng, 1);
+    const size_t k_row = (size_t) c0.k[0]->nb[1];
+    const size_t v_row = (size_t) c0.v[0]->nb[1];
+    const size_t idx_row = (size_t) c0.indexer_k[0]->nb[1];
+    const size_t mtp_k_row = (size_t) c0.mtp_k->nb[1];
+    const size_t mtp_v_row = (size_t) c0.mtp_v->nb[1];
+    const size_t mtp_idx_row = (size_t) c0.mtp_indexer_k->nb[1];
+    const size_t state_sz = ggml_nbytes(c0.state[1]);
+    const size_t conv_sz = ggml_nbytes(c0.conv[1]);
+
+    // 1. Compact row-sized save_nemochonk_snapshot + ancestor base_snap delta copy.
+    std::memset(c0.k[0]->data, 0x11, 6 * k_row);
+    std::memset(c0.v[0]->data, 0x22, 6 * v_row);
+    std::memset(c0.indexer_k[0]->data, 0x33, 6 * idx_row);
+    std::memset(c0.mtp_k->data, 0x44, 6 * mtp_k_row);
+    std::memset(c0.mtp_v->data, 0x55, 6 * mtp_v_row);
+    std::memset(c0.mtp_indexer_k->data, 0x66, 6 * mtp_idx_row);
+    std::memset(c0.state[1]->data, 0x71, state_sz);
+    std::memset(c0.conv[1]->data, 0x72, conv_sz);
+    c0.cur_pos = 6;
+    c0.mtp_cur_pos = 6;
+    const std::vector<float> pending_6 = {1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<float> logits_6(16, 0.25f);
+    logits_6[5] = 9.5f;
+
+    NemochonkSnapshot snap_a;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_a,
+                                        logits_6.data(), (int) logits_6.size(), /*last_tok=*/42,
+                                        /*base_snap=*/nullptr, /*transfer=*/nullptr,
+                                        &pending_6, /*capture_mtp=*/true, /*state_only=*/false));
+    const size_t est_6 = nemochonk_snapshot_bytes_estimate(c0, 6, false);
+    const size_t est_64 = nemochonk_snapshot_bytes_estimate(c0, 64, false);
+    TEST_ASSERT(snap_a.stored_bytes > 0);
+    TEST_ASSERT(snap_a.stored_bytes < est_64);
+    TEST_ASSERT(est_6 < est_64);
+    TEST_ASSERT(snap_a.has_mtp && snap_a.mtp_tokens == 6);
+    TEST_ASSERT(snap_a.last_tok == 42);
+
+    // Plant canary in rows [0..6) of c0 so snap_b must copy them from snap_a (delta copy).
+    std::memset(c0.k[0]->data, 0xFE, 6 * k_row);
+    std::memset(c0.mtp_k->data, 0xFE, 6 * mtp_k_row);
+    std::memset(static_cast<uint8_t *>(c0.k[0]->data) + 6 * k_row, 0xA1, 6 * k_row);
+    std::memset(static_cast<uint8_t *>(c0.v[0]->data) + 6 * v_row, 0xA2, 6 * v_row);
+    std::memset(static_cast<uint8_t *>(c0.indexer_k[0]->data) + 6 * idx_row, 0xA3, 6 * idx_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_k->data) + 6 * mtp_k_row, 0xA4, 6 * mtp_k_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_v->data) + 6 * mtp_v_row, 0xA5, 6 * mtp_v_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_indexer_k->data) + 6 * mtp_idx_row, 0xA6, 6 * mtp_idx_row);
+    std::memset(c0.state[1]->data, 0x81, state_sz);
+    std::memset(c0.conv[1]->data, 0x82, conv_sz);
+    c0.cur_pos = 12;
+    c0.mtp_cur_pos = 12;
+    const std::vector<float> pending_12 = {10.0f, 20.0f, 30.0f, 40.0f};
+    NemochonkSnapshot snap_b;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_b,
+                                        /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                        /*base_snap=*/&snap_a, /*transfer=*/nullptr,
+                                        &pending_12, /*capture_mtp=*/true, /*state_only=*/false));
+    TEST_ASSERT(snap_b.stored_bytes > snap_a.stored_bytes);
+    TEST_ASSERT(snap_b.stored_bytes < est_64);
+
+    // Byte-exact restore of snap_b into cold cache c1.
+    ggml_backend_buffer_clear(c1.buf, 0);
+    std::vector<float> out_pending;
+    bool out_has_mtp = false;
+    TEST_ASSERT(restore_nemochonk_snapshot(snap_b, c1, nullptr, false, false, nullptr,
+                                           &out_pending, &out_has_mtp));
+    TEST_ASSERT(c1.cur_pos == 12 && c1.mtp_cur_pos == 12 && c1.last_tok == 99);
+    TEST_ASSERT(out_has_mtp && out_pending == pending_12);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x11);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[6 * k_row] == 0xA1);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[0] == 0x44);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[6 * mtp_k_row] == 0xA4);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x81);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.conv[1]->data)[0] == 0x82);
+
+    // Also save a variant without MTP for layout hash invariance check.
+    NemochonkSnapshot snap_nomtp;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_nomtp,
+                                        /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                        /*base_snap=*/nullptr, /*transfer=*/nullptr,
+                                        /*pending_h=*/nullptr, /*capture_mtp=*/false,
+                                        /*state_only=*/false));
+    TEST_ASSERT(!snap_nomtp.has_mtp && snap_nomtp.mtp_tokens == 0);
+
+    // 2. DiskPrefixCache::layout_of invariance across cur_pos (6 vs 12),
+    //    with/without logits, and with/without active MTP.
+    auto layout_for = [&](const NemochonkSnapshot & s, const char * tag) -> std::string {
+        const std::string ldir = test_tmp_path(tag).string();
+        rm_rf(ldir);
+        std::string layout;
+        {
+            DiskCacheConfig dcfg;
+            dcfg.cache_dir = ldir;
+            dcfg.min_tokens = 1;
+            DiskPrefixCache disk(dcfg, *be);
+            TEST_ASSERT(disk.init());
+            // Temporarily mount s into slot 62 to call public learn_layout().
+            NemochonkSnapshot & slot62 = NemochonkL1TestAccess::snapshot(*eng, 62);
+            TEST_ASSERT(!be->snapshot_used(62));
+            std::swap(slot62, const_cast<NemochonkSnapshot &>(s));
+            disk.learn_layout(Checkpoint::of_cache_slot(62));
+            layout = disk.layout_name();
+            std::swap(slot62, const_cast<NemochonkSnapshot &>(s));
+        }
+        rm_rf(ldir);
+        return layout;
+    };
+    const std::string layout_6_logits_mtp = layout_for(snap_a, "luce_nemo_layout_a");
+    const std::string layout_12_nologits_mtp = layout_for(snap_b, "luce_nemo_layout_b");
+    const std::string layout_12_nologits_nomtp = layout_for(snap_nomtp, "luce_nemo_layout_c");
+    TEST_ASSERT(!layout_6_logits_mtp.empty());
+    TEST_ASSERT(layout_6_logits_mtp == layout_12_nologits_mtp);
+    TEST_ASSERT(layout_6_logits_mtp == layout_12_nologits_nomtp);
+
+    // 3. drop_nemochonk_snapshot_rows shrinks buffer to state-only, drops logits, and restores via kv_source.
+    const size_t snap_a_full_bytes = snap_a.stored_bytes;
+    TEST_ASSERT(snap_a_full_bytes == nemochonk_snapshot_actual_bytes(snap_a));
+    TEST_ASSERT(drop_nemochonk_snapshot_rows(snap_a));
+    TEST_ASSERT(snap_a.state_only);
+    TEST_ASSERT(snap_a.logits.empty());
+    TEST_ASSERT(snap_a.logits_snap && snap_a.logits_snap->ne[0] == 1);
+    TEST_ASSERT(snap_a.stored_bytes == nemochonk_snapshot_actual_bytes(snap_a));
+    TEST_ASSERT(snap_a.stored_bytes < snap_a_full_bytes);
+    ggml_backend_buffer_clear(c1.buf, 0);
+    // Without kv_source, state-only restore fails.
+    TEST_ASSERT(!restore_nemochonk_snapshot(snap_a, c1));
+    // With kv_source = &snap_b, restores state_a + KV[0..6) from snap_b + MTP[0..6) + pending_6.
+    out_pending.clear();
+    out_has_mtp = false;
+    TEST_ASSERT(restore_nemochonk_snapshot(snap_a, c1, &snap_b, false, false, nullptr,
+                                           &out_pending, &out_has_mtp));
+    TEST_ASSERT(c1.cur_pos == 6 && c1.mtp_cur_pos == 6);
+    TEST_ASSERT(out_has_mtp && out_pending == pending_6);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x71);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.conv[1]->data)[0] == 0x72);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x11);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[0] == 0x44);
+
+    free_nemochonk_snapshot(snap_a);
+    free_nemochonk_snapshot(snap_b);
+    free_nemochonk_snapshot(snap_nomtp);
+
+    // 4. Deferred live-slot flush on snapshot_detach() + displaced_snapshots_ preservation.
+    eng->invalidate_live_slots();
+    SamplerCfg sampler;
+    PrefixStorePlan cold_plan;
+    const std::vector<int32_t> prompt_12 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<int32_t> prompt_b = {50, 51, 52, 53, 54, 55};
+    auto adm0 = eng->admit_with_prefix(1, prompt_12, sampler, cold_plan);
+    TEST_ASSERT(adm0.status == BatchEngine::AdmitResult::Status::admitted && adm0.slot == 0);
+    std::memset(c0.k[0]->data, 0x3C, 12 * k_row);
+    std::memset(c0.state[1]->data, 0x5C, state_sz);
+    std::memset(c0.mtp_k->data, 0x6C, 12 * mtp_k_row);
+    c0.mtp_cur_pos = 8;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+    NemochonkL1TestAccess::set_slot_mtp(*eng, 0, pending_6);
+    auto ev_cp1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 8}});
+    TEST_ASSERT(ev_cp1.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(be->snapshot_used(0) && be->snapshot_cur_pos(0) == 8);
+
+    // Overwrite cp #1 (slot 0) at pos 10: displaced pos-8 snapshot is preserved!
+    c0.mtp_cur_pos = 10;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 10);
+    auto ev_cp1_new = NemochonkL1TestAccess::capture_inline(*eng, 0, {2, {1, 10}});
+    TEST_ASSERT(ev_cp1_new.status == PrefixStoreEvent::Status::saved);
+    {
+        OwnedSnapshot disp = be->snapshot_take_displaced(0);
+        TEST_ASSERT(disp.ctx() != nullptr && disp.buf() != nullptr);
+        TEST_ASSERT(disp.cur_pos() == 8);
+        TEST_ASSERT(be->snapshot_take_displaced(0).ctx() == nullptr);
+    }
+
+    // Capture deferred cp #2 (slot 1) on live slot 0 at pos 12.
+    c0.mtp_cur_pos = 12;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    auto ev_def = eng->capture_slot_prefix(0, {3, {2, 12}});
+    TEST_ASSERT(ev_def.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(be->snapshot_used(1));
+    TEST_ASSERT(be->snapshot_cur_pos(1) == 12);
+    TEST_ASSERT(be->snapshot_ref(1).ctx == nullptr);  // deferred until flushed
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+
+    // snapshot_detach(1) flushes live slot 0 to host RAM automatically!
+    OwnedSnapshot detached = be->snapshot_detach(1);
+    TEST_ASSERT(detached.ctx() != nullptr && detached.buf() != nullptr);
+    TEST_ASSERT(detached.cur_pos() == 12);
+    TEST_ASSERT(!be->snapshot_used(1));
+    TEST_ASSERT(!NemochonkL1TestAccess::is_deferred(*eng, 1));
+
+    // Overwriting a deferred checkpoint owned by slot 0 from slot 1 flushes and displaces it.
+    auto ev_def2 = eng->capture_slot_prefix(0, {4, {2, 12}});
+    TEST_ASSERT(ev_def2.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+    auto adm1 = eng->admit_with_prefix(2, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(adm1.status == BatchEngine::AdmitResult::Status::admitted && adm1.slot == 1);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 1, 6);
+    auto ev_ov = NemochonkL1TestAccess::capture_inline(*eng, 1, {5, {2, 6}});
+    TEST_ASSERT(ev_ov.status == PrefixStoreEvent::Status::saved);
+    {
+        OwnedSnapshot disp2 = be->snapshot_take_displaced(1);
+        TEST_ASSERT(disp2.ctx() != nullptr && disp2.cur_pos() == 12);
+    }
+    eng->retire(0);
+    eng->retire(1);
+
+    // 5. Full DiskPrefixCache save -> reload -> snapshot_adopt(63) -> admit_with_prefix round-trip.
+    const std::string disk_dir = test_tmp_path("luce_test_nemochonk_l3").string();
+    rm_rf(disk_dir);
+    {
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = disk_dir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk_w(dcfg, *be);
+        TEST_ASSERT(disk_w.init());
+        TEST_ASSERT(disk_w.save_async(std::move(detached), prompt_12));
+        disk_w.drain();
+    }
+    {
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = disk_dir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk_r(dcfg, *be);
+        TEST_ASSERT(disk_r.init());
+        TEST_ASSERT(disk_r.lookup(prompt_12, Checkpoint::of_cache_slot(63)));
+        const NemochonkSnapshot & s63 = NemochonkL1TestAccess::snapshot(*eng, 63);
+        TEST_ASSERT(!s63.has_tokens);
+        TEST_ASSERT(be->snapshot_used(63) && be->snapshot_cur_pos(63) == 12);
+        TEST_ASSERT(eng->prefix_checkpoint_restorable({64, 12}));
+
+        // Failed snapshot_adopt must not clobber existing slot 63 and must not free caller ctx/buf.
+        ggml_init_params bad_ip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+        ggml_context * bad_ctx = ggml_init(bad_ip);
+        ggml_tensor * bad_t = ggml_new_tensor_1d(bad_ctx, GGML_TYPE_F32, 4);
+        ggml_set_name(bad_t, "wrong_tensor");
+        ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx, cpu);
+        TEST_ASSERT(!be->snapshot_adopt(63, bad_ctx, bad_buf, 12, 12));
+        TEST_ASSERT(be->snapshot_used(63) && be->snapshot_cur_pos(63) == 12);
+        ggml_backend_buffer_free(bad_buf);
+        ggml_free(bad_ctx);
+
+        // Clear live caches so admit_with_prefix MUST restore from disk-adopted slot 63.
+        eng->invalidate_live_slots();
+        ggml_backend_buffer_clear(c0.buf, 0);
+        ggml_backend_buffer_clear(c1.buf, 0);
+        std::vector<int32_t> prompt_14 = prompt_12;
+        prompt_14.push_back(13);
+        prompt_14.push_back(14);
+        PrefixStorePlan l3_plan;
+        l3_plan.restore = {64, 12};
+        auto res = eng->admit_with_prefix(99, prompt_14, sampler, l3_plan);
+        TEST_ASSERT(res.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(res.prefix_store.restored == l3_plan.restore);
+        NemochonkCache & rc = NemochonkL1TestAccess::cache(*eng, res.slot);
+        TEST_ASSERT(rc.cur_pos == 12);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.k[0]->data)[0] == 0x3C);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.state[1]->data)[0] == 0x5C);
+        TEST_ASSERT(NemochonkL1TestAccess::last_committed_tokens(*eng, res.slot) == prompt_12);
+        // Simulate finishing prompt_14 before retiring so L1 retains prompt_14.
+        NemochonkL1TestAccess::simulate_prefill(*eng, res.slot, 14);
+        eng->retire(res.slot);
+
+        // Next turn extends prompt_12 -> hits L1 (Fast Path B KV-skip) on the same slot!
+        std::vector<int32_t> prompt_15 = prompt_14;
+        prompt_15.push_back(15);
+        static_cast<uint8_t *>(rc.k[0]->data)[0] = 0xDD;  // canary: must not be re-uploaded on KV-skip
+        auto res2 = eng->admit_with_prefix(100, prompt_15, sampler, l3_plan);
+        TEST_ASSERT(res2.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(res2.slot == res.slot);
+        TEST_ASSERT(res2.prefix_store.restored == l3_plan.restore);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.k[0]->data)[0] == 0xDD);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.state[1]->data)[0] == 0x5C);
+        eng->retire(res2.slot);
+
+        // Stale discard_prefix_store must not clear slot 63; matching detach + discard succeeds.
+        eng->discard_prefix_store({64, 7});
+        TEST_ASSERT(be->snapshot_used(63));
+        OwnedSnapshot taken63 = be->snapshot_detach(63);
+        TEST_ASSERT(taken63.ctx() != nullptr && !be->snapshot_used(63));
+        eng->discard_prefix_store({64, 12});  // already detached: safe no-op cleanup
+        TEST_ASSERT(!be->snapshot_used(63));
+    }
+    rm_rf(disk_dir);
+
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_props_memory_report_emits_live_slots_and_deferred_live_slot) {
+    class FakeSlotsBackend final : public ModelBackend {
+    public:
+        MemoryReport report;
+        void print_ready_banner() const override {}
+        int context_limit() const override { return 4096; }
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        MemoryReport memory_report() const override { return report; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1);
+            GenerateResult r;
+            r.succeed();
+            return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int) const override { return false; }
+        int snapshot_cur_pos(int) const override { return 0; }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1);
+            GenerateResult r;
+            r.succeed();
+            return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override {
+            io.emit(-1);
+            return false;
+        }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+
+    auto backend = std::make_unique<FakeSlotsBackend>();
+    backend->report.available = true;
+    backend->report.cache.host = false;
+    backend->report.cache.capacity_tokens = 262144;
+    backend->report.cache.live_tokens = -1;
+    backend->report.cache.kv_bytes = 5368709120ULL;
+    backend->report.cache.recurrent_bytes = 113643520ULL;
+    backend->report.cache.slots = {
+        {0, false, 11100, 262144},
+        {1, true, 245, 262144},
+    };
+    backend->report.snapshots = {
+        {0, 11100, 0, false, 44400, 0},
+        {1, 8000, 140000000ULL, true, 32000, -1},
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.prefix_cache_cap = 8;
+    HttpServer server(engine, tok, cfg);
+
+    SchedulerTestHarness::publish_memory_report(server);
+    const json memory = SchedulerTestHarness::memory_json(server);
+    const json & cache = memory.at("cache");
+    TEST_ASSERT(cache.contains("slots"));
+    TEST_ASSERT(cache.at("slots").size() == 2);
+    TEST_ASSERT(cache.at("slots")[0].at("slot") == 0);
+    TEST_ASSERT(cache.at("slots")[0].at("busy") == false);
+    TEST_ASSERT(cache.at("slots")[0].at("tokens") == 11100);
+    TEST_ASSERT(cache.at("slots")[0].at("capacity_tokens") == 262144);
+    TEST_ASSERT(cache.at("slots")[1].at("slot") == 1);
+    TEST_ASSERT(cache.at("slots")[1].at("busy") == true);
+    TEST_ASSERT(cache.at("slots")[1].at("tokens") == 245);
+
+    const json & snaps = memory.at("snapshots").at("slots");
+    TEST_ASSERT(snaps.size() == 2);
+    TEST_ASSERT(snaps[0].at("live_slot") == 0);
+    TEST_ASSERT(snaps[0].at("location") == "device");
+    TEST_ASSERT(!snaps[1].contains("live_slot"));
+    TEST_ASSERT(snaps[1].at("location") == "host");
+}
+
+TEST_CASE(ServerUnitFixture, test_inkling2_2dsd_snapshot_roundtrip_drop_kv_and_rebase) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // 1. Tiny CPU-backed 2DSD Inkling2Weights + Inkling2Cache.
+    Inkling2Weights w;
+    w.is_loop          = true;
+    w.n_layer_phys     = 24;
+    w.core_start       = 6;
+    w.core_end         = 18;
+    w.n_passes         = 3;
+    w.n_layer_eff      = 48;
+    w.n_embd           = 4;
+    w.n_head_kv        = 1;
+    w.head_dim         = 4;
+    w.sconv_kernel     = 4;
+    w.sconv_channels   = 4;
+    w.swa_window       = 4;
+    w.n_vocab_unpadded = 8;
+    w.draft_mode       = Inkling2DraftMode::TwoDSD;
+    w.twodsd.loaded    = true;
+    w.twodsd.n_layer   = 5;
+    w.twodsd.head_dim  = 4;
+    w.twodsd.n_head_kv = 1;
+    w.layers.resize((size_t) w.n_layer_phys);
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        w.layers[(size_t) ip].is_swa = (ip % 4 != 3);  // 18 SWA + 6 Global
+    }
+
+    constexpr int kSwaCap = 6;
+    constexpr int kMaxCtx = 16;
+    auto make_2dsd_cache = [&]() -> Inkling2Cache {
+        Inkling2Cache c;
+        c.target_backend   = cpu;
+        c.kv_type          = GGML_TYPE_F16;
+        c.max_ctx          = kMaxCtx;
+        c.swa_cap          = kSwaCap;
+        c.global_local_cap = kMaxCtx;
+        c.tree.active      = true;
+        c.tree.n_seq_slots = 1;
+        c.tree.n_depths    = w.n_passes;
+        c.tree.draft_cap   = kMaxCtx;
+        c.tree.planes.resize((size_t) w.n_layer_phys, 1);
+        c.tree.prefix_k.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.prefix_v.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.prefix_conv.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.draft_k.resize((size_t) w.twodsd.n_layer, nullptr);
+        c.tree.draft_v.resize((size_t) w.twodsd.n_layer, nullptr);
+
+        const size_t n_t = (size_t) w.n_layer_phys * 3 + (size_t) w.twodsd.n_layer * 2 + 4;
+        ggml_init_params gp{n_t * ggml_tensor_overhead() + 4096, nullptr, true};
+        c.ctx = ggml_init(gp);
+        for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+            const int P = (ip < w.core_start) ? 1 : (ip < w.core_end ? w.n_passes : c.tree.n_depths);
+            const int cap = w.layers[(size_t) ip].is_swa ? kSwaCap : kMaxCtx;
+            c.tree.planes[(size_t) ip]      = P;
+            c.tree.prefix_k[(size_t) ip]    = ggml_new_tensor_4d(c.ctx, c.kv_type, w.head_dim, cap, w.n_head_kv, P);
+            c.tree.prefix_v[(size_t) ip]    = ggml_new_tensor_4d(c.ctx, c.kv_type, w.head_dim, cap, w.n_head_kv, P);
+            c.tree.prefix_conv[(size_t) ip] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, w.sconv_kernel - 1, w.sconv_channels, P);
+        }
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            c.tree.draft_k[(size_t) d] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.twodsd.head_dim, kMaxCtx, w.twodsd.n_head_kv);
+            c.tree.draft_v[(size_t) d] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.twodsd.head_dim, kMaxCtx, w.twodsd.n_head_kv);
+        }
+        c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, cpu);
+        TEST_ASSERT(c.buf != nullptr);
+        ggml_backend_buffer_clear(c.buf, 0);
+        return c;
+    };
+
+    Inkling2Cache c0 = make_2dsd_cache();
+    Inkling2Cache c1 = make_2dsd_cache();
+
+    auto fill_row = [](ggml_tensor * t, int64_t p, int64_t h, int64_t row, uint8_t val) {
+        uint8_t * dst = static_cast<uint8_t *>(t->data) +
+                        (size_t) p * t->nb[3] + (size_t) h * t->nb[2] + (size_t) row * t->nb[1];
+        std::memset(dst, val, (size_t) t->nb[1]);
+    };
+    auto check_row = [](const ggml_tensor * t, int64_t p, int64_t h, int64_t row, uint8_t val) -> bool {
+        const uint8_t * src = static_cast<const uint8_t *>(t->data) +
+                              (size_t) p * t->nb[3] + (size_t) h * t->nb[2] + (size_t) row * t->nb[1];
+        for (size_t i = 0; i < (size_t) t->nb[1]; ++i) {
+            if (src[i] != val) return false;
+        }
+        return true;
+    };
+    auto swa_byte = [](int ip, int p, int logical_pos, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x80 : 0x00) + ((ip * 7 + p * 13 + logical_pos * 3) & 0x7F));
+    };
+    auto global_byte = [](int ip, int p, int pos, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x90 : 0x10) + ((ip * 5 + p * 11 + pos * 2) & 0x6F));
+    };
+    auto draft_byte = [](int d, int row, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x60 : 0x40) + ((d * 9 + row) & 0x1F));
+    };
+
+    // Populate base state at cur_pos = 6, draft_pref_start = 0.
+    c0.cur_pos = 6;
+    c0.tree.prefix_len = 6;
+    c0.tree.draft_pref_start = 0;
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        const int P = c0.tree.planes[(size_t) ip];
+        for (int p = 0; p < P; ++p) {
+            if (w.layers[(size_t) ip].is_swa) {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true));
+                }
+            } else {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true));
+                }
+            }
+            float * pc = reinterpret_cast<float *>(
+                static_cast<uint8_t *>(c0.tree.prefix_conv[(size_t) ip]->data) +
+                (size_t) p * c0.tree.prefix_conv[(size_t) ip]->nb[2]);
+            for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                pc[i] = (float) (ip * 10 + p) + (float) i * 0.25f;
+            }
+        }
+    }
+    for (int d = 0; d < w.twodsd.n_layer; ++d) {
+        for (int r = 0; r < 6; ++r) {
+            fill_row(c0.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r, false));
+            fill_row(c0.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r, true));
+        }
+    }
+    std::vector<float> logits_6(8, 0.5f);
+    logits_6[3] = 7.25f;
+
+    Inkling2Snapshot snap_base;
+    TEST_ASSERT(save_inkling2_snapshot(w, c0, cpu, snap_base,
+                                       logits_6.data(), (int) logits_6.size(), /*last_tok=*/42));
+    TEST_ASSERT(snap_base.used && snap_base.layout_kind == 1);
+    TEST_ASSERT(snap_base.cur_pos == 6 && snap_base.swa_rows == 4);
+    TEST_ASSERT(snap_base.draft_pref_start == 0 && snap_base.draft_rows == 6);
+    TEST_ASSERT(snap_base.prefix_k[0]->ne[1] == 4);  // SWA compacted to swa_window
+    TEST_ASSERT(snap_base.prefix_k[3]->ne[1] == 6);  // Global full prefix
+
+    // Advance to cur_pos = 14 (> swa_cap = 6) with ring WRAP:
+    //   first_pos = 14 - 4 = 10 -> start_slot = 10 % 6 = 4 -> seg1 = slots {4,5}, seg2 = slots {0,1}.
+    // Plant 0xEE canary in Global [0..6) to prove base_snap host memcpy is used!
+    c0.cur_pos = 14;
+    c0.tree.prefix_len = 14;
+    c0.tree.draft_pref_start = 8;  // live_draft_rows = 6
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        const int P = c0.tree.planes[(size_t) ip];
+        if (w.layers[(size_t) ip].is_swa) {
+            std::memset(c0.tree.prefix_k[(size_t) ip]->data, 0xFA, ggml_nbytes(c0.tree.prefix_k[(size_t) ip]));
+            std::memset(c0.tree.prefix_v[(size_t) ip]->data, 0xFA, ggml_nbytes(c0.tree.prefix_v[(size_t) ip]));
+        }
+        for (int p = 0; p < P; ++p) {
+            if (w.layers[(size_t) ip].is_swa) {
+                for (int pos = 10; pos < 14; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true));
+                }
+            } else {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, 0xEE);
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, 0xEE);
+                }
+                for (int pos = 6; pos < 14; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true));
+                }
+            }
+            float * pc = reinterpret_cast<float *>(
+                static_cast<uint8_t *>(c0.tree.prefix_conv[(size_t) ip]->data) +
+                (size_t) p * c0.tree.prefix_conv[(size_t) ip]->nb[2]);
+            for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                pc[i] = (float) (200 + ip * 10 + p) + (float) i * 0.5f;
+            }
+        }
+    }
+    for (int d = 0; d < w.twodsd.n_layer; ++d) {
+        for (int r = 0; r < 6; ++r) {
+            fill_row(c0.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 8, false));
+            fill_row(c0.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 8, true));
+        }
+    }
+
+    Inkling2Snapshot snap_child;
+    TEST_ASSERT(save_inkling2_snapshot(w, c0, cpu, snap_child,
+                                       /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                       /*base_snap=*/&snap_base));
+    TEST_ASSERT(snap_child.cur_pos == 14 && snap_child.swa_rows == 4);
+    TEST_ASSERT(snap_child.draft_pref_start == 8 && snap_child.draft_rows == 6);
+    TEST_ASSERT(snap_child.prefix_k[0]->ne[1] == 4);
+    TEST_ASSERT(snap_child.prefix_k[3]->ne[1] == 14);
+
+    // 3. DiskPrefixCache::layout_of invariance across cur_pos (6 vs 14) and with/without logits.
+    class SnapRefBackend final : public ModelBackend {
+    public:
+        const Inkling2Snapshot * snap = nullptr;
+        void print_ready_banner() const override {}
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int slot) const override { return slot == 0 && snap && snap->ctx; }
+        int snapshot_cur_pos(int slot) const override { return (slot == 0 && snap) ? snap->cur_pos : 0; }
+        SnapshotRef snapshot_ref(int slot) const override {
+            SnapshotRef r;
+            if (slot == 0 && snap && snap->ctx) {
+                r.ctx = snap->ctx;
+                r.buf = snap->buf;
+                r.cur_pos = snap->cur_pos;
+                r.last_tok = snap->last_tok;
+            }
+            return r;
+        }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override { io.emit(-1); return false; }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+    auto learn_layout_name = [&](const Inkling2Snapshot & s, const char * tag) -> std::string {
+        const std::string ldir = test_tmp_path(tag).string();
+        rm_rf(ldir);
+        std::string name;
+        {
+            SnapRefBackend sbe;
+            sbe.snap = &s;
+            DiskCacheConfig dcfg;
+            dcfg.cache_dir = ldir;
+            dcfg.min_tokens = 1;
+            DiskPrefixCache disk(dcfg, sbe);
+            TEST_ASSERT(disk.init());
+            disk.learn_layout(Checkpoint::of_cache_slot(0));
+            name = disk.layout_name();
+        }
+        rm_rf(ldir);
+        return name;
+    };
+    const std::string layout_6_logits   = learn_layout_name(snap_base,  "luce_ink2_layout_a");
+    const std::string layout_14_nologit = learn_layout_name(snap_child, "luce_ink2_layout_b");
+    TEST_ASSERT(!layout_6_logits.empty());
+    TEST_ASSERT(layout_6_logits == layout_14_nologit);
+
+    // 4. Restore snap_child into cold cache c1: verify ring scatter, base_snap memcpy (no 0xEE), conv, draft KV.
+    auto verify_restored_child = [&](const Inkling2Cache & c) {
+        TEST_ASSERT(c.cur_pos == 14 && c.tree.prefix_len == 14 && c.tree.draft_pref_start == 8);
+        for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+            const int P = c.tree.planes[(size_t) ip];
+            for (int p = 0; p < P; ++p) {
+                if (w.layers[(size_t) ip].is_swa) {
+                    for (int pos = 10; pos < 14; ++pos) {
+                        TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false)));
+                        TEST_ASSERT(check_row(c.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true)));
+                    }
+                    // Unused ring slots 2 and 3 remain untouched (0x00).
+                    TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, 2, 0x00));
+                    TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, 3, 0x00));
+                } else {
+                    for (int pos = 0; pos < 14; ++pos) {
+                        TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false)));
+                        TEST_ASSERT(check_row(c.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true)));
+                    }
+                }
+                const float * pc = reinterpret_cast<const float *>(
+                    static_cast<const uint8_t *>(c.tree.prefix_conv[(size_t) ip]->data) +
+                    (size_t) p * c.tree.prefix_conv[(size_t) ip]->nb[2]);
+                for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                    TEST_ASSERT(pc[i] == (float) (200 + ip * 10 + p) + (float) i * 0.5f);
+                }
+            }
+        }
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            for (int r = 0; r < 6; ++r) {
+                TEST_ASSERT(check_row(c.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 8, false)));
+                TEST_ASSERT(check_row(c.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 8, true)));
+            }
+        }
+    };
+
+    ggml_backend_buffer_clear(c1.buf, 0);
+    TEST_ASSERT(restore_inkling2_snapshot(w, snap_child, c1));
+    verify_restored_child(c1);
+
+    // Save a clean full snapshot (no 0xEE canary) to act as kv_source + adopt clone source.
+    Inkling2Snapshot snap_kv_full;
+    TEST_ASSERT(save_inkling2_snapshot(w, c1, cpu, snap_kv_full,
+                                       /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99));
+
+    // 5. drop_inkling2_snapshot_kv shrinks Global KV to 1-row placeholders; rejects restore without kv_source.
+    const size_t full_bytes = snap_child.stored_bytes;
+    TEST_ASSERT(drop_inkling2_snapshot_kv(snap_child, w));
+    TEST_ASSERT(snap_child.state_only);
+    TEST_ASSERT(snap_child.stored_bytes < full_bytes);
+    TEST_ASSERT(snap_child.prefix_k[0]->ne[1] == 4);  // SWA preserved
+    TEST_ASSERT(snap_child.prefix_k[3]->ne[1] == 1);  // Global shrunk to placeholder
+    TEST_ASSERT(snap_child.prefix_v[3]->ne[1] == 1);
+    TEST_ASSERT(check_row(snap_child.prefix_k[3], 0, 0, 0, 0x00));
+
+    ggml_backend_buffer_clear(c1.buf, 0);
+    TEST_ASSERT(!restore_inkling2_snapshot(w, snap_child, c1));  // rejected without kv_source
+    TEST_ASSERT(restore_inkling2_snapshot(w, snap_child, c1, &snap_kv_full));
+    verify_restored_child(c1);
+
+    // 6. adopt_inkling2_snapshot: valid cloned ctx/buf succeeds; malformed ctx rejected without freeing caller or clobbering out.
+    ggml_init_params cip{ggml_tensor_overhead() * ((size_t) w.n_layer_phys * 3 + (size_t) w.twodsd.n_layer * 2 + 8) + 4096, nullptr, true};
+    ggml_context * clone_ctx = ggml_init(cip);
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> clone_pairs;
+    for (ggml_tensor * t = ggml_get_first_tensor(snap_kv_full.ctx); t; t = ggml_get_next_tensor(snap_kv_full.ctx, t)) {
+        ggml_tensor * dup = ggml_dup_tensor(clone_ctx, t);
+        ggml_set_name(dup, t->name);
+        clone_pairs.emplace_back(t, dup);
+    }
+    ggml_backend_buffer_t clone_buf = ggml_backend_alloc_ctx_tensors(clone_ctx, cpu);
+    TEST_ASSERT(clone_buf != nullptr);
+    for (const auto & pr : clone_pairs) {
+        ggml_backend_tensor_copy(pr.first, pr.second);
+    }
+    Inkling2Snapshot adopted;
+    TEST_ASSERT(adopt_inkling2_snapshot(w, c0, clone_ctx, clone_buf, 14, 77, adopted));
+    TEST_ASSERT(adopted.used && !adopted.has_tokens && adopted.cur_pos == 14 && adopted.last_tok == 77);
+
+    // Malformed ctx must fail, leave `adopted` intact, and NOT free caller's bad_ctx/bad_buf.
+    ggml_init_params bip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+    ggml_context * bad_ctx = ggml_init(bip);
+    ggml_tensor * bad_t = ggml_new_tensor_1d(bad_ctx, GGML_TYPE_I32, 10);
+    ggml_set_name(bad_t, "unexpected_tensor");
+    ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx, cpu);
+    TEST_ASSERT(bad_buf != nullptr);
+    TEST_ASSERT(!adopt_inkling2_snapshot(w, c0, bad_ctx, bad_buf, 14, 55, adopted));
+    TEST_ASSERT(adopted.used && adopted.cur_pos == 14 && adopted.last_tok == 77);
+    ggml_backend_buffer_free(bad_buf);
+    ggml_free(bad_ctx);
+
+    // 7. save_inkling2_snapshot rejects unsynced AR-mutated 2DSD cache.
+    {
+        Inkling2Snapshot bad_snap;
+        c1.tree.tree_synced = false;
+        TEST_ASSERT(!save_inkling2_snapshot(w, c1, cpu, bad_snap, nullptr, 0, 99));
+        c1.tree.tree_synced = true;
+        c1.cur_pos = 15;  // diverges from tree.prefix_len == 14
+        TEST_ASSERT(!save_inkling2_snapshot(w, c1, cpu, bad_snap, nullptr, 0, 99));
+        c1.cur_pos = 14;
+    }
+
+    // 8. rebase_inkling2_draft_window shifts overlapping draft rows and skips disjoint restores.
+    {
+        // c1 currently has restored_pos=14, draft_pref_start=8 (rows 0..5 correspond to pos 8..13).
+        // New prompt_len=16, window=6 => target_start=10 (shift=2, keep_rows=4 -> old rows 2..5 move to 0..3).
+        TEST_ASSERT(rebase_inkling2_draft_window(c1, /*restored_pos=*/14, /*prompt_len=*/16, /*window=*/6));
+        TEST_ASSERT(c1.tree.draft_pref_start == 10);
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            for (int r = 0; r < 4; ++r) {
+                TEST_ASSERT(check_row(c1.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 10, false)));
+                TEST_ASSERT(check_row(c1.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 10, true)));
+            }
+        }
+        // Disjoint restore: prompt_len=30, window=6 => target_start=24 >= restored_pos=14.
+        TEST_ASSERT(rebase_inkling2_draft_window(c1, /*restored_pos=*/14, /*prompt_len=*/30, /*window=*/6));
+        TEST_ASSERT(c1.tree.draft_pref_start == 24);
+    }
+
+    // 9. Inkling2Backend::memory_report_for reports deferred live_slot vs materialized -1.
+    Inkling2Snapshot report_snaps[2];
+    report_snaps[0].used = true;
+    report_snaps[0].deferred = true;
+    report_snaps[0].cur_pos = 14;
+    report_snaps[0].live_slot = 2;
+    report_snaps[1] = std::move(adopted);
+    report_snaps[1].live_slot = 5;  // materialized snapshots always report live_slot == -1
+    const auto rep = Inkling2Backend::memory_report_for(c0, report_snaps, 2);
+    TEST_ASSERT(rep.available);
+    TEST_ASSERT(rep.snapshots.size() == 2);
+    TEST_ASSERT(rep.snapshots[0].slot == 0 && rep.snapshots[0].live_slot == 2 &&
+                rep.snapshots[0].bytes == 0 && !rep.snapshots[0].host);
+    TEST_ASSERT(rep.snapshots[1].slot == 1 && rep.snapshots[1].live_slot == -1 &&
+                rep.snapshots[1].bytes == ggml_backend_buffer_get_size(report_snaps[1].buf) &&
+                rep.snapshots[1].host);
+
+    free_inkling2_snapshot(report_snaps[1]);
+    free_inkling2_snapshot(snap_kv_full);
+    free_inkling2_snapshot(snap_child);
+    free_inkling2_snapshot(snap_base);
+    free_inkling2_cache(c1);
+    free_inkling2_cache(c0);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // Tiny Muse Glimmer config: 4 layers (3 SWA + 1 full at il == 3).
+    MuseGlimmerWeights w;
+    w.n_layer    = 4;
+    w.head_dim   = 4;
+    w.n_head_kv  = 2;
+    w.swa_window = 4;
+    w.layers.resize(4);
+    for (int il = 0; il < 4; ++il) {
+        w.layers[(size_t) il].is_swa = (il % 4 != 3);
+    }
+
+    auto verify_drop_layout = [&](bool paged_layout) {
+        const int cur_pos = 12;
+        const int swa_rows = 4;
+        const int feat_rows = paged_layout ? 0 : 4;
+        const int n_tensors = w.n_layer * 2 + (paged_layout ? 1 : 2);
+        ggml_init_params ip{ggml_tensor_overhead() * (size_t) (n_tensors + 4) + 4096, nullptr, true};
+        ggml_context * ctx = ggml_init(ip);
+
+        MuseGlimmerSnapshot snap;
+        snap.cur_pos      = cur_pos;
+        snap.swa_rows     = swa_rows;
+        snap.feat_rows    = feat_rows;
+        snap.paged_layout = paged_layout;
+        snap.k_snap.assign(4, nullptr);
+        snap.v_snap.assign(4, nullptr);
+        char name[64];
+        for (int il = 0; il < 4; ++il) {
+            const int64_t rows = w.layers[(size_t) il].is_swa ? swa_rows : cur_pos;
+            if (paged_layout) {
+                snap.k_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+                snap.v_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+            } else {
+                snap.k_snap[(size_t) il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, (int64_t) w.head_dim * w.n_head_kv, rows);
+                snap.v_snap[(size_t) il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, (int64_t) w.head_dim * w.n_head_kv, rows);
+            }
+            std::snprintf(name, sizeof(name), "snap_muse_k_%d", il);
+            ggml_set_name(snap.k_snap[(size_t) il], name);
+            std::snprintf(name, sizeof(name), "snap_muse_v_%d", il);
+            ggml_set_name(snap.v_snap[(size_t) il], name);
+        }
+        if (!paged_layout) {
+            snap.feat_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, feat_rows);
+            ggml_set_name(snap.feat_snap, "snap_muse_feat");
+        }
+        snap.meta_snap = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kMuseSnapMetaElems);
+        ggml_set_name(snap.meta_snap, "snap_muse_meta");
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        TEST_ASSERT(buf != nullptr);
+        snap.ctx = ctx;
+        snap.buf = buf;
+
+        std::vector<std::vector<uint8_t>> orig_k(3), orig_v(3);
+        for (int il = 0; il < 4; ++il) {
+            const size_t nk = ggml_nbytes(snap.k_snap[(size_t) il]);
+            const size_t nv = ggml_nbytes(snap.v_snap[(size_t) il]);
+            std::memset(snap.k_snap[(size_t) il]->data, 0x20 + il, nk);
+            std::memset(snap.v_snap[(size_t) il]->data, 0x50 + il, nv);
+            if (il < 3) {
+                orig_k[(size_t) il].assign(static_cast<uint8_t *>(snap.k_snap[(size_t) il]->data),
+                                           static_cast<uint8_t *>(snap.k_snap[(size_t) il]->data) + nk);
+                orig_v[(size_t) il].assign(static_cast<uint8_t *>(snap.v_snap[(size_t) il]->data),
+                                           static_cast<uint8_t *>(snap.v_snap[(size_t) il]->data) + nv);
+            }
+        }
+        std::vector<uint8_t> orig_feat;
+        if (snap.feat_snap) {
+            const size_t nf = ggml_nbytes(snap.feat_snap);
+            std::memset(snap.feat_snap->data, 0x7E, nf);
+            orig_feat.assign(static_cast<uint8_t *>(snap.feat_snap->data),
+                             static_cast<uint8_t *>(snap.feat_snap->data) + nf);
+        }
+        write_muse_snap_meta(snap.meta_snap, cur_pos, swa_rows, feat_rows, paged_layout, false);
+
+        const size_t full_bytes = ggml_backend_buffer_get_size(snap.buf);
+        TEST_ASSERT(drop_muse_glimmer_snapshot_kv(snap, w));
+        TEST_ASSERT(snap.state_only);
+        TEST_ASSERT(ggml_backend_buffer_get_size(snap.buf) < full_bytes);
+
+        // SWA layers preserved byte-exact.
+        for (int il = 0; il < 3; ++il) {
+            TEST_ASSERT(snap.k_snap[(size_t) il]->ne[1] == swa_rows);
+            TEST_ASSERT(snap.v_snap[(size_t) il]->ne[1] == swa_rows);
+            TEST_ASSERT(std::memcmp(snap.k_snap[(size_t) il]->data, orig_k[(size_t) il].data(), orig_k[(size_t) il].size()) == 0);
+            TEST_ASSERT(std::memcmp(snap.v_snap[(size_t) il]->data, orig_v[(size_t) il].data(), orig_v[(size_t) il].size()) == 0);
+        }
+        // Full layer (il == 3) shrunk to 1-row zeroed placeholder.
+        TEST_ASSERT(snap.k_snap[3]->ne[1] == 1 && snap.v_snap[3]->ne[1] == 1);
+        const uint8_t * fk = static_cast<const uint8_t *>(snap.k_snap[3]->data);
+        const uint8_t * fv = static_cast<const uint8_t *>(snap.v_snap[3]->data);
+        for (size_t i = 0; i < ggml_nbytes(snap.k_snap[3]); ++i) TEST_ASSERT(fk[i] == 0);
+        for (size_t i = 0; i < ggml_nbytes(snap.v_snap[3]); ++i) TEST_ASSERT(fv[i] == 0);
+        if (!paged_layout) {
+            TEST_ASSERT(snap.feat_snap != nullptr);
+            TEST_ASSERT(std::memcmp(snap.feat_snap->data, orig_feat.data(), orig_feat.size()) == 0);
+        }
+        // Meta tensor updated with state_only == 1.
+        int32_t meta[kMuseSnapMetaElems] = {};
+        ggml_backend_tensor_get(snap.meta_snap, meta, 0, sizeof(meta));
+        TEST_ASSERT(meta[0] == kMuseSnapMetaVersion);
+        TEST_ASSERT(meta[1] == cur_pos && meta[2] == swa_rows && meta[3] == feat_rows);
+        TEST_ASSERT(meta[4] == (paged_layout ? 1 : 0) && meta[5] == 1);
+        // Double-drop rejected.
+        TEST_ASSERT(!drop_muse_glimmer_snapshot_kv(snap, w));
+
+        free_muse_glimmer_snapshot(snap);
+    };
+
+    verify_drop_layout(/*paged_layout=*/false);
+    verify_drop_layout(/*paged_layout=*/true);
 
     ggml_backend_free(cpu);
 }

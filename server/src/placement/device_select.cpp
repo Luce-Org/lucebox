@@ -837,7 +837,7 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
             }
         }
     } else if (arch == "nemochonk") {
-        // Matches nemochonk_loader.cpp: two concurrent serving slots, each with
+        // Matches nemochonk_loader.cpp: 1..2 concurrent serving slots, each with
         // F16 attention K/V + F16 indexer K, F32 recurrent state + conv state,
         // and optional MTP F16 cache (capped at 65536 tokens).
         const uint32_t n_blocks = gguf_u32(gctx, "nemochonk.block_count");
@@ -887,8 +887,50 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
                     sizeof(uint16_t));
                 one_slot = sat_add_u64(one_slot, mtp_bytes);
             }
-            // NemochonkBackend always allocates 2 concurrent slot caches.
-            bytes = sat_mul_u64(one_slot, 2ull);
+            // NemochonkBackend allocates 1 cache at C=1 and 2 caches at C=2.
+            const uint64_t slots = (uint64_t) std::clamp(opts.max_concurrency, 1, 2);
+            bytes = sat_mul_u64(one_slot, slots);
+        }
+    } else if (arch_is_muse_glimmer_family(arch)) {
+        // Hybrid SWA (il % 4 != 3) + full attention (il % 4 == 3).
+        const uint32_t n_layer = gguf_u32(gctx, arch + ".block_count");
+        const uint32_t n_head_kv = gguf_u32(gctx, arch + ".attention.head_count_kv");
+        const uint32_t head_dim = gguf_u32(gctx, arch + ".attention.key_length");
+        const uint32_t swa_win = gguf_u32(gctx, arch + ".attention.sliding_window");
+        if (n_layer > 0 && n_head_kv > 0 && head_dim > 0) {
+            const uint64_t n_full = n_layer / 4;
+            const uint64_t n_swa = (uint64_t) n_layer - n_full;
+            const ggml_type req_k = opts.cache_type_k;
+            const ggml_type req_v = opts.cache_type_v;
+            const bool same = (req_k == GGML_TYPE_COUNT || req_v == GGML_TYPE_COUNT || req_k == req_v);
+            const ggml_type requested = req_k != GGML_TYPE_COUNT ? req_k : req_v;
+            const ggml_type full_t = (same && requested == GGML_TYPE_Q8_0)
+                ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const char * hybrid_env = std::getenv("LUCE_MUSE_KV_HYBRID");
+            const bool hybrid = hybrid_env
+                ? (std::atoi(hybrid_env) != 0)
+                : (full_t == GGML_TYPE_Q8_0);
+            const ggml_type swa_t = hybrid ? GGML_TYPE_F16 : full_t;
+            const uint64_t full_row = sat_mul_u64(
+                2ull, (uint64_t) ggml_row_size(full_t, (int64_t) head_dim * n_head_kv));
+            const uint64_t swa_row = sat_mul_u64(
+                2ull, (uint64_t) ggml_row_size(swa_t, (int64_t) head_dim * n_head_kv));
+            const uint64_t swa_headroom = (uint64_t) std::max(opts.chunk, 2048);
+            const uint64_t swa_min = std::max<uint64_t>(
+                (uint64_t) (swa_win > 0 ? swa_win : 2048u) + swa_headroom, 4096ull);
+            const uint64_t swa_cap = opts.paged_attention
+                ? (((swa_min + 15ull) / 16ull) * 16ull)
+                : std::min<uint64_t>((uint64_t) max_ctx, swa_min);
+            const uint64_t slots = opts.paged_attention
+                ? (uint64_t) std::max(1, opts.max_concurrency)
+                : 1ull;
+            const uint64_t full_toks = (opts.paged_attention && opts.kv_pool_tokens > 0)
+                ? opts.kv_pool_tokens
+                : (uint64_t) max_ctx;
+            const uint64_t full_bytes = sat_mul_u64(sat_mul_u64(n_full, full_row), full_toks);
+            const uint64_t swa_bytes = sat_mul_u64(
+                sat_mul_u64(sat_mul_u64(n_swa, swa_row), swa_cap), slots);
+            bytes = sat_add_u64(full_bytes, swa_bytes);
         }
     } else if (arch_is_deepseek4_family(arch)) {
         bytes = deepseek4_kv_cache_bytes_from_gguf(gctx, arch, max_ctx, opts);

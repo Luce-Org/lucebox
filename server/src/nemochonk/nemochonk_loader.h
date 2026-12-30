@@ -19,7 +19,10 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t expert_backend,
                           int max_ctx,
                           NemoChonkWeights & out,
-                          bool caches_already_allocated = false);
+                          bool caches_already_allocated = false,
+                          int num_slots = 2,
+                          size_t target_pflash_reserve_bytes = 0,
+                          size_t expert_pflash_reserve_bytes = 0);
 
 void free_nemochonk_weights(NemoChonkWeights & w);
 

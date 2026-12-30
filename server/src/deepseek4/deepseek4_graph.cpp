@@ -10595,23 +10595,43 @@ bool deepseek4_paged_gathered_step(
         if (!rt) return false;
         cache.gathered_runtime = rt;
     }
-    // Active logical pages must have valid, exclusive physical ownership.
-    // Aliasing would make one lane's compressor write mutate another lane's
-    // chronological history and is therefore malformed addressing.
+    // Sealed prefix blocks (logical < last_block) may be shared read-only
+    // across distinct slots, while every lane's active write target
+    // (logical == last_block) must be write-exclusive: no two distinct slots
+    // may write the same physical block, no slot may alias its write target to
+    // an earlier logical block of its own, and no other slot may reference a
+    // physical block that another slot writes. Same-slot multi-lane gathered
+    // steps crossing a page boundary remain allowed because both lanes share
+    // the same slot and logical block mapping.
     rt->physical_owner.assign(cache.plan.physical_blocks, -1);
     rt->physical_logical.assign(cache.plan.physical_blocks, -1);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] < 0) continue;
         const uint64_t last_block = (uint64_t) positions[lane] / DS4_PAGE_TOKENS;
         if (last_block >= block_table_stride) return false;
+        const int32_t write_phys = block_tables[(size_t) lane * block_table_stride + last_block];
+        if (write_phys < 0 || (uint32_t) write_phys >= cache.plan.physical_blocks) return false;
+        const int32_t prev_owner = rt->physical_owner[(size_t) write_phys];
+        const int64_t prev_logical = rt->physical_logical[(size_t) write_phys];
+        if (prev_owner >= 0 &&
+            (prev_owner != slots[lane] || prev_logical != (int64_t) last_block)) {
+            return false;
+        }
+        rt->physical_owner[(size_t) write_phys] = slots[lane];
+        rt->physical_logical[(size_t) write_phys] = (int64_t) last_block;
+    }
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        if (slots[lane] < 0) continue;
+        const uint64_t last_block = (uint64_t) positions[lane] / DS4_PAGE_TOKENS;
         for (uint64_t logical = 0; logical <= last_block; ++logical) {
             const int32_t physical = block_tables[(size_t) lane * block_table_stride + logical];
-            if (physical < 0 || (uint32_t) physical >= cache.plan.physical_blocks ||
-                (rt->physical_owner[(size_t)physical] >= 0 &&
-                 (rt->physical_owner[(size_t)physical] != slots[lane] ||
-                  rt->physical_logical[(size_t)physical] != (int64_t)logical))) return false;
-            rt->physical_owner[(size_t)physical] = slots[lane];
-            rt->physical_logical[(size_t)physical] = (int64_t)logical;
+            if (physical < 0 || (uint32_t) physical >= cache.plan.physical_blocks) return false;
+            const int32_t owner = rt->physical_owner[(size_t) physical];
+            if (owner >= 0 &&
+                (owner != slots[lane] ||
+                 rt->physical_logical[(size_t) physical] != (int64_t) logical)) {
+                return false;
+            }
         }
     }
     const auto build_t0 = Ds4TimingClock::now();

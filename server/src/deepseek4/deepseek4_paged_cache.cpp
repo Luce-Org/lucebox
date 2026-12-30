@@ -270,6 +270,7 @@ bool create_deepseek4_paged_cache(ggml_backend_t backend,
     out.buf = ggml_backend_alloc_ctx_tensors(out.ctx, backend);
     if (!out.buf) { free_deepseek4_paged_cache(out); return false; }
     ggml_backend_buffer_clear(out.buf, 0);
+    out.engram_tokens.assign(slots, {});
     return true;
 }
 
@@ -290,152 +291,438 @@ void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot) {
     }
 }
 
+namespace {
+
+bool paged_same_rows(const ggml_tensor * a, const ggml_tensor * b) {
+    return a && b && a->type == b->type && a->ne[0] == b->ne[0] && a->nb[1] == b->nb[1];
+}
+
+ggml_backend_buffer_t paged_tensor_buf(const ggml_tensor * t) {
+    return t ? (t->view_src ? t->view_src->buffer : t->buffer) : nullptr;
+}
+
+bool paged_can_direct_row_copy(const ggml_tensor * from, const ggml_tensor * to) {
+    const ggml_backend_buffer_t sb = paged_tensor_buf(from);
+    const ggml_backend_buffer_t db = paged_tensor_buf(to);
+    if (!sb || !db || !from->data || !to->data) return false;
+    if (from->nb[0] != to->nb[0] || from->nb[1] != ggml_row_size(from->type, from->ne[0])) {
+        return false;
+    }
+    const bool src_host = ggml_backend_buffer_is_host(sb);
+    const bool dst_host = ggml_backend_buffer_is_host(db);
+    if (src_host && dst_host) return true;
+    return !src_host && !dst_host &&
+           ggml_backend_buffer_get_type(sb) == ggml_backend_buffer_get_type(db);
+}
+
+void paged_direct_copy_rows(const ggml_tensor * from, size_t src_off,
+                            ggml_tensor * to, size_t dst_off, int64_t n_rows) {
+    const ggml_backend_buffer_t sb = paged_tensor_buf(from);
+    const ggml_backend_buffer_t db = paged_tensor_buf(to);
+    const size_t bytes = (size_t) n_rows * from->nb[1];
+    if (ggml_backend_buffer_is_host(sb) && ggml_backend_buffer_is_host(db)) {
+        std::memcpy(static_cast<char *>(to->data) + dst_off,
+                    static_cast<const char *>(from->data) + src_off, bytes);
+        return;
+    }
+    ggml_tensor v_src{};
+    v_src.type = from->type;
+    v_src.buffer = sb;
+    v_src.ne[0] = from->ne[0];
+    v_src.ne[1] = n_rows;
+    v_src.ne[2] = 1;
+    v_src.ne[3] = 1;
+    v_src.nb[0] = from->nb[0];
+    v_src.nb[1] = from->nb[1];
+    v_src.nb[2] = bytes;
+    v_src.nb[3] = bytes;
+    v_src.data = static_cast<char *>(from->data) + src_off;
+
+    ggml_tensor v_dst = v_src;
+    v_dst.buffer = db;
+    v_dst.data = static_cast<char *>(to->data) + dst_off;
+    ggml_backend_tensor_copy(&v_src, &v_dst);
+}
+
+bool paged_copy_row_span(const ggml_tensor * from, size_t src_off,
+                         ggml_tensor * to, size_t dst_off, int64_t n_rows,
+                         std::vector<uint8_t> & host_scratch) {
+    if (n_rows <= 0) return true;
+    if (!paged_same_rows(from, to)) return false;
+    const size_t bytes = size_t(n_rows) * from->nb[1];
+    if (src_off > ggml_nbytes(from) || bytes > ggml_nbytes(from) - src_off ||
+        dst_off > ggml_nbytes(to) || bytes > ggml_nbytes(to) - dst_off) {
+        return false;
+    }
+    const ggml_backend_buffer_t sb = paged_tensor_buf(from);
+    const ggml_backend_buffer_t db = paged_tensor_buf(to);
+    if (!sb || !db) return false;
+    const bool src_host = ggml_backend_buffer_is_host(sb);
+    const bool dst_host = ggml_backend_buffer_is_host(db);
+    const bool row_packed = from->nb[1] == ggml_row_size(from->type, from->ne[0]) &&
+                            to->nb[1] == ggml_row_size(to->type, to->ne[0]);
+    if (paged_can_direct_row_copy(from, to)) {
+        paged_direct_copy_rows(from, src_off, to, dst_off, n_rows);
+        return true;
+    }
+    if (src_host && !dst_host && row_packed && from->data) {
+        ggml_backend_tensor_set(to, static_cast<const char *>(from->data) + src_off,
+                                dst_off, bytes);
+        return true;
+    }
+    if (!src_host && dst_host && row_packed && to->data) {
+        ggml_backend_tensor_get(from, static_cast<char *>(to->data) + dst_off,
+                                src_off, bytes);
+        return true;
+    }
+    host_scratch.resize(bytes);
+    ggml_backend_tensor_get(from, host_scratch.data(), src_off, bytes);
+    ggml_backend_tensor_set(to, host_scratch.data(), dst_off, bytes);
+    return true;
+}
+
+bool paged_plane_compatible(const ggml_tensor * from, const ggml_tensor * to) {
+    if (!from && !to) return true;
+    return paged_same_rows(from, to) && from->ne[1] == to->ne[1] &&
+           ggml_nbytes(from) == to->nb[2];
+}
+
+// One whole slot plane of a [width, rows, slots] tensor from a [width, rows] one.
+bool paged_copy_plane(const ggml_tensor * from, ggml_tensor * to, uint32_t slot,
+                      std::vector<uint8_t> & host_scratch) {
+    if (!from && !to) return true;
+    if (!paged_plane_compatible(from, to) || to->ne[2] <= (int64_t) slot) return false;
+    const size_t bytes = ggml_nbytes(from);
+    if (paged_can_direct_row_copy(from, to) && ggml_is_contiguous(from)) {
+        paged_direct_copy_rows(from, 0, to, size_t(slot) * to->nb[2], from->ne[1]);
+        return true;
+    }
+    const ggml_backend_buffer_t sb = paged_tensor_buf(from);
+    if (sb && ggml_backend_buffer_is_host(sb) && ggml_is_contiguous(from) && from->data) {
+        ggml_backend_tensor_set(to, from->data, size_t(slot) * to->nb[2], bytes);
+        return true;
+    }
+    host_scratch.resize(bytes);
+    ggml_backend_tensor_get(from, host_scratch.data(), 0, bytes);
+    ggml_backend_tensor_set(to, host_scratch.data(), size_t(slot) * to->nb[2], bytes);
+    return true;
+}
+
+// Completed compression groups [start_group, end_group) moved between linear
+// rows and paged rows (to_paged == true: linear src -> paged dst; false:
+// paged src -> linear dst). Contiguous physical blocks coalesce into one span.
+bool paged_copy_groups(const ggml_tensor * from, ggml_tensor * to,
+                       uint32_t ratio, int start_group, int end_group,
+                       const int32_t * block_table, uint32_t block_table_len,
+                       bool to_paged,
+                       std::vector<uint8_t> & host_scratch) {
+    if (start_group == end_group) return true;
+    if (!block_table || !ds4_compress_ratio_pages(ratio) ||
+        start_group < 0 || end_group < start_group ||
+        !paged_same_rows(from, to)) {
+        return false;
+    }
+    const ggml_tensor * linear = to_paged ? from : to;
+    const ggml_tensor * paged = to_paged ? to : from;
+    if (end_group > linear->ne[1]) return false;
+    const int per_block = int(DS4_PAGE_TOKENS / ratio);
+    for (int g = start_group; g < end_group;) {
+        const uint64_t end_token = uint64_t(g) * ratio + ratio - 1;
+        const uint64_t logical = end_token / DS4_PAGE_TOKENS;
+        if (logical >= block_table_len || block_table[logical] < 0) return false;
+        uint64_t row = 0; bool emitted = false;
+        if (!ds4_compressed_page_row(end_token, uint32_t(block_table[logical]), ratio, row, emitted) ||
+            !emitted || row >= uint64_t(paged->ne[1])) {
+            return false;
+        }
+        int run = std::min(end_group - g, per_block - int((end_token % DS4_PAGE_TOKENS) / ratio));
+        uint64_t cur_logical = logical;
+        uint32_t cur_phys = uint32_t(block_table[logical]);
+        while (g + run < end_group && cur_logical + 1 < block_table_len) {
+            if (block_table[cur_logical + 1] < 0) break;
+            const uint32_t next_phys = uint32_t(block_table[cur_logical + 1]);
+            if (next_phys != cur_phys + 1) break;
+            const uint64_t next_end = uint64_t(g + run) * ratio + ratio - 1;
+            uint64_t next_row = 0; bool next_emitted = false;
+            if (!ds4_compressed_page_row(next_end, next_phys, ratio, next_row, next_emitted) ||
+                !next_emitted || next_row != row + uint64_t(run)) {
+                break;
+            }
+            run += std::min(end_group - (g + run), per_block);
+            ++cur_logical;
+            cur_phys = next_phys;
+        }
+        if (row + uint64_t(run) > uint64_t(paged->ne[1])) return false;
+        const size_t linear_off = size_t(g) * linear->nb[1];
+        const size_t paged_off = size_t(row) * paged->nb[1];
+        const size_t src_off = to_paged ? linear_off : paged_off;
+        const size_t dst_off = to_paged ? paged_off : linear_off;
+        if (!paged_copy_row_span(from, src_off, to, dst_off, run, host_scratch)) return false;
+        g += run;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool import_deepseek4_paged_slot(const DeepSeek4Cache & src, int n_tokens,
                                  DeepSeek4PagedCache & dst, uint32_t slot,
                                  const int32_t * block_table, uint32_t block_table_len,
-                                 std::string & error) {
+                                 std::string & error,
+                                 uint32_t skip_blocks) {
     const auto fail = [&](const char * why) { error = why; return false; };
     if (!dst.buf || slot >= dst.plan.slots || n_tokens <= 0 || !block_table ||
         src.layers.size() != dst.layers.size()) return fail("invalid paged import request");
     const uint64_t blocks_needed = (uint64_t(n_tokens) + DS4_PAGE_TOKENS - 1) / DS4_PAGE_TOKENS;
     if (blocks_needed > block_table_len) return fail("paged import exceeds the block table");
+    if (skip_blocks > uint64_t(n_tokens) / DS4_PAGE_TOKENS) {
+        return fail("paged import skip_blocks exceeds full prefix blocks");
+    }
     for (uint64_t b = 0; b < blocks_needed; ++b) {
         if (block_table[b] < 0 || uint32_t(block_table[b]) >= dst.plan.physical_blocks)
             return fail("paged import block is not allocated");
     }
-    const auto same_rows = [](const ggml_tensor * a, const ggml_tensor * b) {
-        return a && b && a->type == b->type && a->ne[0] == b->ne[0] && a->nb[1] == b->nb[1];
-    };
-    const auto tensor_buf = [](const ggml_tensor * t) -> ggml_backend_buffer_t {
-        return t ? (t->view_src ? t->view_src->buffer : t->buffer) : nullptr;
-    };
-    const auto can_direct_row_copy = [&](const ggml_tensor * from, const ggml_tensor * to) {
-        const ggml_backend_buffer_t sb = tensor_buf(from);
-        const ggml_backend_buffer_t db = tensor_buf(to);
-        if (!sb || !db || !from->data || !to->data) return false;
-        if (from->nb[0] != to->nb[0] || from->nb[1] != ggml_row_size(from->type, from->ne[0])) {
-            return false;
-        }
-        const bool src_host = ggml_backend_buffer_is_host(sb);
-        const bool dst_host = ggml_backend_buffer_is_host(db);
-        if (src_host && dst_host) return true;
-        return !src_host && !dst_host &&
-               ggml_backend_buffer_get_type(sb) == ggml_backend_buffer_get_type(db);
-    };
-    const auto direct_copy_rows = [&](const ggml_tensor * from, size_t src_off,
-                                      ggml_tensor * to, size_t dst_off, int64_t n_rows) {
-        const ggml_backend_buffer_t sb = tensor_buf(from);
-        const ggml_backend_buffer_t db = tensor_buf(to);
-        const size_t bytes = (size_t) n_rows * from->nb[1];
-        if (ggml_backend_buffer_is_host(sb) && ggml_backend_buffer_is_host(db)) {
-            std::memcpy(static_cast<char *>(to->data) + dst_off,
-                        static_cast<const char *>(from->data) + src_off, bytes);
-            return;
-        }
-        ggml_tensor v_src{};
-        v_src.type = from->type;
-        v_src.buffer = sb;
-        v_src.ne[0] = from->ne[0];
-        v_src.ne[1] = n_rows;
-        v_src.ne[2] = 1;
-        v_src.ne[3] = 1;
-        v_src.nb[0] = from->nb[0];
-        v_src.nb[1] = from->nb[1];
-        v_src.nb[2] = bytes;
-        v_src.nb[3] = bytes;
-        v_src.data = static_cast<char *>(from->data) + src_off;
-
-        ggml_tensor v_dst = v_src;
-        v_dst.buffer = db;
-        v_dst.data = static_cast<char *>(to->data) + dst_off;
-        ggml_backend_tensor_copy(&v_src, &v_dst);
-    };
     std::vector<uint8_t> host_scratch;
-    // One whole slot plane of a [width, rows, slots] tensor from a [width, rows] one.
-    const auto copy_plane = [&](const ggml_tensor * from, ggml_tensor * to) {
-        if (!from && !to) return true;
-        if (!same_rows(from, to) || from->ne[1] != to->ne[1] || ggml_nbytes(from) != to->nb[2]) return false;
-        const size_t bytes = ggml_nbytes(from);
-        if (can_direct_row_copy(from, to) && ggml_is_contiguous(from)) {
-            direct_copy_rows(from, 0, to, size_t(slot) * to->nb[2], from->ne[1]);
-            return true;
-        }
-        host_scratch.resize(bytes);
-        ggml_backend_tensor_get(from, host_scratch.data(), 0, bytes);
-        ggml_backend_tensor_set(to, host_scratch.data(), size_t(slot) * to->nb[2], bytes);
-        return true;
-    };
-    // Completed compression groups, chronological in src, paged in dst.
-    // Groups inside one logical block land on consecutive rows of its page,
-    // and contiguous physical blocks coalesce into one transfer.
-    const auto copy_groups = [&](const ggml_tensor * from, ggml_tensor * to, uint32_t ratio, int groups) {
-        if (!groups) return true;
-        if (!same_rows(from, to) || groups > from->ne[1]) return false;
-        const bool direct = can_direct_row_copy(from, to);
-        const size_t total_bytes = size_t(groups) * from->nb[1];
-        if (!direct) {
-            host_scratch.resize(total_bytes);
-            ggml_backend_tensor_get(from, host_scratch.data(), 0, total_bytes);
-        }
-        const int per_block = int(DS4_PAGE_TOKENS / ratio);
-        for (int g = 0; g < groups;) {
-            const uint64_t end_token = uint64_t(g) * ratio + ratio - 1;
-            const uint64_t logical = end_token / DS4_PAGE_TOKENS;
-            uint64_t row = 0; bool emitted = false;
-            if (!ds4_compressed_page_row(end_token, uint32_t(block_table[logical]), ratio, row, emitted) ||
-                !emitted || row >= uint64_t(to->ne[1])) return false;
-            int run = std::min(groups - g, per_block - int((end_token % DS4_PAGE_TOKENS) / ratio));
-            // Coalesce subsequent logical blocks whose physical pages are adjacent.
-            uint64_t cur_logical = logical;
-            uint32_t cur_phys = uint32_t(block_table[logical]);
-            while (g + run < groups && cur_logical + 1 < blocks_needed) {
-                const uint32_t next_phys = uint32_t(block_table[cur_logical + 1]);
-                if (next_phys != cur_phys + 1) break;
-                const uint64_t next_end = uint64_t(g + run) * ratio + ratio - 1;
-                uint64_t next_row = 0; bool next_emitted = false;
-                if (!ds4_compressed_page_row(next_end, next_phys, ratio, next_row, next_emitted) ||
-                    !next_emitted || next_row != row + uint64_t(run)) break;
-                run += std::min(groups - (g + run), per_block);
-                ++cur_logical;
-                cur_phys = next_phys;
-            }
-            if (row + uint64_t(run) > uint64_t(to->ne[1])) return false;
-            if (direct) {
-                direct_copy_rows(from, size_t(g) * from->nb[1], to, size_t(row) * to->nb[1], run);
-            } else {
-                ggml_backend_tensor_set(to, host_scratch.data() + size_t(g) * from->nb[1],
-                                        size_t(row) * to->nb[1], size_t(run) * from->nb[1]);
-            }
-            g += run;
-        }
-        return true;
-    };
     for (size_t il = 0; il < dst.layers.size(); ++il) {
         const DeepSeek4LayerCache & s = src.layers[il];
         DeepSeek4PagedLayerCache & d = dst.layers[il];
         // The single-request ring has the paged ring's 128 rows and the same
         // position % 128 indexing, so the whole ring moves as one plane.
-        if (!same_rows(s.raw_kv, d.raw_kv) || s.raw_kv->ne[1] != int64_t(DS4_PAGE_TOKENS) ||
+        if (!paged_same_rows(s.raw_kv, d.raw_kv) || s.raw_kv->ne[1] != int64_t(DS4_PAGE_TOKENS) ||
             ggml_nbytes(s.raw_kv) != d.raw_kv->nb[2]) return fail("raw ring layouts differ");
-        if (!copy_plane(s.raw_kv, d.raw_kv)) return fail("raw ring copy failed");
+        if (!paged_copy_plane(s.raw_kv, d.raw_kv, slot, host_scratch)) {
+            return fail("raw ring copy failed");
+        }
         // A layer reading another layer's compressed rows (V4.1) owns none.
         if (!d.ratio || !d.comp_kv) continue;
         const int groups = n_tokens / int(d.ratio);
+        const int start_group = int(skip_blocks) * int(DS4_PAGE_TOKENS / d.ratio);
         if (s.n_comp != groups) return fail("compressed row count does not match the prefix");
-        if (!copy_groups(s.comp_kv, d.comp_kv, d.ratio, groups)) return fail("compressed row copy failed");
-        if (!copy_plane(s.attn_compressor.state_kv, d.attn_compressor.state_kv) ||
-            !copy_plane(s.attn_compressor.state_score, d.attn_compressor.state_score))
+        if (!paged_copy_groups(s.comp_kv, d.comp_kv, d.ratio, start_group, groups,
+                               block_table, block_table_len, /*to_paged=*/true, host_scratch)) {
+            return fail("compressed row copy failed");
+        }
+        if (!paged_copy_plane(s.attn_compressor.state_kv, d.attn_compressor.state_kv, slot, host_scratch) ||
+            !paged_copy_plane(s.attn_compressor.state_score, d.attn_compressor.state_score, slot, host_scratch)) {
             return fail("compressor state copy failed");
+        }
         if (d.index_comp_kv) {
             if (s.n_index_comp != groups) return fail("indexer row count does not match the prefix");
-            if (!copy_groups(s.index_comp_kv, d.index_comp_kv, d.ratio, groups) ||
-                !copy_plane(s.indexer_compressor.state_kv, d.indexer_compressor.state_kv) ||
-                !copy_plane(s.indexer_compressor.state_score, d.indexer_compressor.state_score))
+            if (!paged_copy_groups(s.index_comp_kv, d.index_comp_kv, d.ratio, start_group, groups,
+                                   block_table, block_table_len, /*to_paged=*/true, host_scratch) ||
+                !paged_copy_plane(s.indexer_compressor.state_kv, d.indexer_compressor.state_kv, slot, host_scratch) ||
+                !paged_copy_plane(s.indexer_compressor.state_score, d.indexer_compressor.state_score, slot, host_scratch)) {
                 return fail("indexer copy failed");
+            }
         }
     }
     if (dst.engram_tokens.size() < dst.plan.slots) dst.engram_tokens.resize(dst.plan.slots);
     dst.engram_tokens[slot] = src.engram_tokens;
+    return true;
+}
+
+bool import_deepseek4_paged_blocks(const DeepSeek4Cache & src,
+                                   uint32_t first_block, uint32_t end_block,
+                                   DeepSeek4PagedCache & dst,
+                                   const int32_t * block_table, uint32_t block_table_len,
+                                   std::string & error) {
+    const auto fail = [&](const char * why) { error = why; return false; };
+    if (!dst.buf || src.layers.size() != dst.layers.size() ||
+        first_block > end_block || end_block > block_table_len) {
+        return fail("invalid paged block import request");
+    }
+    if (first_block == end_block) return true;
+    if (!block_table) return fail("missing block table for paged block import");
+    for (uint32_t b = first_block; b < end_block; ++b) {
+        if (block_table[b] < 0 || uint32_t(block_table[b]) >= dst.plan.physical_blocks) {
+            return fail("paged block import block is not allocated");
+        }
+    }
+    std::vector<uint8_t> host_scratch;
+    for (size_t il = 0; il < dst.layers.size(); ++il) {
+        const DeepSeek4LayerCache & s = src.layers[il];
+        DeepSeek4PagedLayerCache & d = dst.layers[il];
+        if (!d.ratio || !d.comp_kv) continue;
+        const uint64_t per_block = DS4_PAGE_TOKENS / d.ratio;
+        const uint64_t start_group = uint64_t(first_block) * per_block;
+        const uint64_t end_group = uint64_t(end_block) * per_block;
+        if (end_group > uint64_t(std::numeric_limits<int>::max())) {
+            return fail("paged block import group index overflow");
+        }
+        if (!paged_copy_groups(s.comp_kv, d.comp_kv, d.ratio,
+                               int(start_group), int(end_group),
+                               block_table, block_table_len, /*to_paged=*/true, host_scratch)) {
+            return fail("paged block import compressed row copy failed");
+        }
+        if (d.index_comp_kv &&
+            !paged_copy_groups(s.index_comp_kv, d.index_comp_kv, d.ratio,
+                               int(start_group), int(end_group),
+                               block_table, block_table_len, /*to_paged=*/true, host_scratch)) {
+            return fail("paged block import indexer row copy failed");
+        }
+    }
+    return true;
+}
+
+bool export_deepseek4_paged_blocks_to_staging(const DeepSeek4PagedCache & src,
+                                              const int32_t * block_table, uint32_t block_table_len,
+                                              uint32_t first_block, uint32_t end_block,
+                                              DeepSeek4Cache & dst,
+                                              std::string & error) {
+    const auto fail = [&](const char * why) { error = why; return false; };
+    if (!src.buf || src.layers.size() != dst.layers.size() ||
+        first_block > end_block || end_block > block_table_len) {
+        return fail("invalid paged block export request");
+    }
+    if (first_block == end_block) return true;
+    if (!block_table) return fail("missing block table for paged block export");
+    for (uint32_t b = first_block; b < end_block; ++b) {
+        if (block_table[b] < 0 || uint32_t(block_table[b]) >= src.plan.physical_blocks) {
+            return fail("paged block export block is not allocated");
+        }
+    }
+    std::vector<uint8_t> host_scratch;
+    for (size_t il = 0; il < src.layers.size(); ++il) {
+        const DeepSeek4PagedLayerCache & s = src.layers[il];
+        DeepSeek4LayerCache & d = dst.layers[il];
+        if (!s.ratio || !s.comp_kv) continue;
+        const uint64_t per_block = DS4_PAGE_TOKENS / s.ratio;
+        const uint64_t start_group = uint64_t(first_block) * per_block;
+        const uint64_t end_group = uint64_t(end_block) * per_block;
+        if (end_group > uint64_t(std::numeric_limits<int>::max())) {
+            return fail("paged block export group index overflow");
+        }
+        if (!paged_copy_groups(s.comp_kv, d.comp_kv, s.ratio,
+                               int(start_group), int(end_group),
+                               block_table, block_table_len, /*to_paged=*/false, host_scratch)) {
+            return fail("paged block export compressed row copy failed");
+        }
+        if (first_block == 0) {
+            d.n_comp = std::max(d.n_comp, int(end_group));
+        }
+        if (s.index_comp_kv) {
+            if (!paged_copy_groups(s.index_comp_kv, d.index_comp_kv, s.ratio,
+                                   int(start_group), int(end_group),
+                                   block_table, block_table_len, /*to_paged=*/false, host_scratch)) {
+                return fail("paged block export indexer row copy failed");
+            }
+            if (first_block == 0) {
+                d.n_index_comp = std::max(d.n_index_comp, int(end_group));
+            }
+        }
+    }
+    return true;
+}
+
+bool restore_deepseek4_paged_slot(const DeepSeek4Snapshot & snap,
+                                  const DeepSeek4Snapshot * rows_from,
+                                  DeepSeek4PagedCache & dst, uint32_t slot,
+                                  const int32_t * block_table, uint32_t block_table_len,
+                                  uint32_t shared_prefix_blocks,
+                                  std::string & error) {
+    const auto fail = [&](const char * why) { error = why; return false; };
+    if (!dst.buf || slot >= dst.plan.slots || !snap.ctx || !snap.buf ||
+        snap.cur_pos < 0 || uint32_t(snap.cur_pos) > dst.plan.max_ctx ||
+        snap.layers.size() != dst.layers.size()) {
+        return fail("invalid paged snapshot restore request");
+    }
+    const uint64_t blocks_needed = snap.cur_pos > 0
+        ? (uint64_t(snap.cur_pos) + DS4_PAGE_TOKENS - 1) / DS4_PAGE_TOKENS : 0;
+    if (blocks_needed > block_table_len) {
+        return fail("paged snapshot restore exceeds the block table");
+    }
+    if (shared_prefix_blocks > uint32_t(snap.cur_pos) / DS4_PAGE_TOKENS) {
+        return fail("shared_prefix_blocks exceeds full snapshot blocks");
+    }
+    if (blocks_needed > 0 && !block_table) {
+        return fail("missing block table for paged snapshot restore");
+    }
+    for (uint64_t b = 0; b < blocks_needed; ++b) {
+        if (block_table[b] < 0 || uint32_t(block_table[b]) >= dst.plan.physical_blocks) {
+            return fail("paged snapshot restore block is not allocated");
+        }
+    }
+    const DeepSeek4Snapshot * row_src = &snap;
+    if (snap.state_only) {
+        if (!rows_from || rows_from == &snap || !rows_from->ctx || !rows_from->buf ||
+            rows_from->state_only || rows_from->cur_pos < snap.cur_pos ||
+            rows_from->layers.size() != snap.layers.size()) {
+            return fail("state-only snapshot without valid row donor");
+        }
+        row_src = rows_from;
+    }
+
+    // Validate all layers before mutating the paged slot.
+    for (size_t il = 0; il < dst.layers.size(); ++il) {
+        const auto & s = snap.layers[il];
+        const auto & r = row_src->layers[il];
+        const auto & d = dst.layers[il];
+        if (!paged_plane_compatible(s.raw_kv, d.raw_kv) ||
+            !s.raw_kv || s.raw_kv->ne[1] != int64_t(DS4_PAGE_TOKENS)) {
+            return fail("paged snapshot restore raw ring layout mismatch");
+        }
+        if (!d.ratio || !d.comp_kv) {
+            if (s.comp_kv || s.n_comp != 0 || s.index_comp_kv || s.n_index_comp != 0) {
+                return fail("paged snapshot restore reader layer mismatch");
+            }
+            continue;
+        }
+        const uint64_t per_block = DS4_PAGE_TOKENS / d.ratio;
+        const uint64_t start_group = uint64_t(shared_prefix_blocks) * per_block;
+        const int expected_n_comp = int(uint64_t(snap.cur_pos) / d.ratio);
+        if (s.n_comp != expected_n_comp || start_group > uint64_t(s.n_comp) ||
+            !r.comp_kv || r.n_comp < s.n_comp || r.comp_kv->ne[1] < s.n_comp ||
+            !paged_same_rows(r.comp_kv, d.comp_kv)) {
+            return fail("paged snapshot restore compressed rows mismatch");
+        }
+        if (!paged_plane_compatible(s.attn_compressor.state_kv, d.attn_compressor.state_kv) ||
+            !paged_plane_compatible(s.attn_compressor.state_score, d.attn_compressor.state_score)) {
+            return fail("paged snapshot restore compressor state mismatch");
+        }
+        if (d.index_comp_kv) {
+            const int expected_n_index_comp = int(uint64_t(snap.cur_pos) / d.ratio);
+            if (s.n_index_comp != expected_n_index_comp || start_group > uint64_t(s.n_index_comp) ||
+                !r.index_comp_kv || r.n_index_comp < s.n_index_comp ||
+                r.index_comp_kv->ne[1] < s.n_index_comp ||
+                !paged_same_rows(r.index_comp_kv, d.index_comp_kv) ||
+                !paged_plane_compatible(s.indexer_compressor.state_kv, d.indexer_compressor.state_kv) ||
+                !paged_plane_compatible(s.indexer_compressor.state_score, d.indexer_compressor.state_score)) {
+                return fail("paged snapshot restore indexer mismatch");
+            }
+        } else if (s.index_comp_kv || s.n_index_comp != 0) {
+            return fail("paged snapshot restore unexpected indexer rows");
+        }
+    }
+
+    std::vector<uint8_t> host_scratch;
+    for (size_t il = 0; il < dst.layers.size(); ++il) {
+        const auto & s = snap.layers[il];
+        const auto & r = row_src->layers[il];
+        auto & d = dst.layers[il];
+        if (!paged_copy_plane(s.raw_kv, d.raw_kv, slot, host_scratch)) {
+            return fail("paged snapshot restore raw ring copy failed");
+        }
+        if (!d.ratio || !d.comp_kv) continue;
+        const int start_group = int(uint64_t(shared_prefix_blocks) * (DS4_PAGE_TOKENS / d.ratio));
+        if (!paged_copy_groups(r.comp_kv, d.comp_kv, d.ratio, start_group, s.n_comp,
+                               block_table, block_table_len, /*to_paged=*/true, host_scratch)) {
+            return fail("paged snapshot restore compressed row copy failed");
+        }
+        if (!paged_copy_plane(s.attn_compressor.state_kv, d.attn_compressor.state_kv, slot, host_scratch) ||
+            !paged_copy_plane(s.attn_compressor.state_score, d.attn_compressor.state_score, slot, host_scratch)) {
+            return fail("paged snapshot restore compressor state copy failed");
+        }
+        if (d.index_comp_kv) {
+            if (!paged_copy_groups(r.index_comp_kv, d.index_comp_kv, d.ratio, start_group, s.n_index_comp,
+                                   block_table, block_table_len, /*to_paged=*/true, host_scratch) ||
+                !paged_copy_plane(s.indexer_compressor.state_kv, d.indexer_compressor.state_kv, slot, host_scratch) ||
+                !paged_copy_plane(s.indexer_compressor.state_score, d.indexer_compressor.state_score, slot, host_scratch)) {
+                return fail("paged snapshot restore indexer copy failed");
+            }
+        }
+    }
+    if (dst.engram_tokens.size() < dst.plan.slots) dst.engram_tokens.resize(dst.plan.slots);
+    dst.engram_tokens[slot] = snap.engram_tokens;
     return true;
 }
 

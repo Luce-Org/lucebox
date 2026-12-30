@@ -1660,6 +1660,9 @@ void Qwen35Backend::materialize_live_snapshot() {
 
 void Qwen35Backend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    if (batch_engine_) {
+        batch_engine_->on_snapshot_changed(slot);
+    }
     if (slot == live_snapshot_slot_) {
         live_snapshot_slot_ = -1;
         live_snapshot_deferred_ = false;
@@ -1804,6 +1807,7 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
                 batch_engine_->offload_host_bytes() +
                 batch_engine_->kvflash_live_host_bytes() +
                 tr_host + dk_host;
+            batch_engine_->append_live_slots(report.cache.slots);
         } else if (kvflash_active()) {
             report.cache.host_state_bytes +=
                 static_cast<uint64_t>(std::max<int64_t>(0, kvflash_pager_.stats().host_bytes));
@@ -1816,6 +1820,14 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
             s.host_copy_bytes += batch_engine_->kvflash_prefix_snapshot_bytes(
                 s.slot, prefix_snapshots_[s.slot].generation, seen_chunks);
         }
+    }
+    if (live_snapshot_deferred_ && live_snapshot_slot_ >= 0 &&
+        live_snapshot_slot_ < PREFIX_SLOTS &&
+        (!prefix_snapshots_[live_snapshot_slot_].ctx ||
+         !prefix_snapshots_[live_snapshot_slot_].buf)) {
+        report.snapshots.push_back(
+            {live_snapshot_slot_, live_snapshot_pos_, /*bytes=*/0,
+             /*host=*/false, /*host_copy_bytes=*/0, /*live_slot=*/0});
     }
     return report;
 }
@@ -1871,7 +1883,7 @@ ModelBackend::SnapshotRef Qwen35Backend::snapshot_ref(int slot) const {
     ref.buf      = snap.buf;
     ref.cur_pos  = snap.cur_pos;
     ref.last_tok = snap.last_tok;
-    ref.pooled   = snap.is_pooled || snap.state_only;   // neither holds dense K/V: never written
+    ref.pooled   = !snap.disk_persistable();   // only full dense/paged snapshots may go to disk
     return ref;
 }
 
@@ -1907,6 +1919,7 @@ OwnedSnapshot Qwen35Backend::snapshot_detach(int slot) {
         live_snapshot_slot_ = -1;
         live_snapshot_deferred_ = false;
     }
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
     return take_prefix_snapshot(prefix_snapshots_[slot]);
 }
 

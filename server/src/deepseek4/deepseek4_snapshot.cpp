@@ -3,6 +3,7 @@
 
 #include "deepseek4_snapshot.h"
 
+#include "deepseek4_page_layout.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -72,6 +73,26 @@ size_t prefix_bytes(const ggml_tensor * t, int rows) {
     return (size_t) rows * t->nb[1];
 }
 
+ggml_backend_buffer_t snap_tensor_buf(const ggml_tensor * t) {
+    return t ? (t->view_src ? t->view_src->buffer : t->buffer) : nullptr;
+}
+
+bool snap_is_host_tensor(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buf = snap_tensor_buf(t);
+    return buf && ggml_backend_buffer_is_host(buf) && t->data != nullptr;
+}
+
+int snap_delta_base_rows(const ggml_tensor * base_t, int base_n,
+                         const ggml_tensor * dst, int n_rows) {
+    if (!base_t || !dst || base_n <= 0 || n_rows <= 0) return 0;
+    if (base_t->type != dst->type || base_t->ne[0] != dst->ne[0] ||
+        base_t->nb[1] != dst->nb[1]) {
+        return 0;
+    }
+    if (!snap_is_host_tensor(base_t) || !snap_is_host_tensor(dst)) return 0;
+    return std::min({base_n, n_rows, (int) base_t->ne[1]});
+}
+
 bool copy_prefix_from_backend(const ggml_tensor * src, ggml_tensor * dst, int rows, ggml_backend_t be = nullptr) {
     if (!src || !dst || rows < 0) return false;
     const size_t bytes = prefix_bytes(src, rows);
@@ -79,6 +100,32 @@ bool copy_prefix_from_backend(const ggml_tensor * src, ggml_tensor * dst, int ro
     if (bytes > 0) {
         if (be) ggml_backend_tensor_get_async(be, src, dst->data, 0, bytes);
         else    ggml_backend_tensor_get(src, dst->data, 0, bytes);
+    }
+    return true;
+}
+
+bool copy_prefix_delta_from_backend(const ggml_tensor * src,
+                                    const ggml_tensor * base_t, int base_n,
+                                    ggml_tensor * dst, int rows,
+                                    ggml_backend_t be = nullptr) {
+    if (!src || !dst || rows < 0) return false;
+    const size_t total_bytes = prefix_bytes(src, rows);
+    if (total_bytes > ggml_nbytes(src) || total_bytes > ggml_nbytes(dst)) return false;
+    if (total_bytes == 0) return true;
+    const int base_rows = snap_delta_base_rows(base_t, base_n, dst, rows);
+    if (base_rows <= 0) {
+        return copy_prefix_from_backend(src, dst, rows, be);
+    }
+    const size_t base_bytes = prefix_bytes(dst, base_rows);
+    if (base_bytes > ggml_nbytes(base_t) || base_bytes > total_bytes) {
+        return copy_prefix_from_backend(src, dst, rows, be);
+    }
+    std::memcpy(dst->data, base_t->data, base_bytes);
+    const size_t tail_bytes = total_bytes - base_bytes;
+    if (tail_bytes > 0) {
+        char * dst_ptr = static_cast<char *>(dst->data) + base_bytes;
+        if (be) ggml_backend_tensor_get_async(be, src, dst_ptr, base_bytes, tail_bytes);
+        else    ggml_backend_tensor_get(src, dst_ptr, base_bytes, tail_bytes);
     }
     return true;
 }
@@ -160,6 +207,7 @@ bool is_2d(const ggml_tensor * t, ggml_type type, int64_t ne0, int64_t ne1) {
 
 bool layer_snapshot_shape_ok(const DeepSeek4LayerGeometry & g,
                              const DeepSeek4Snapshot::LayerSnap & L,
+                             int cur_pos,
                              int64_t comp_capacity,   // <= 0: skip capacity checks
                              std::string * why) {
     auto fail = [&](const char * what) { if (why) *why = what; return false; };
@@ -179,7 +227,12 @@ bool layer_snapshot_shape_ok(const DeepSeek4LayerGeometry & g,
     }
     if (!g.has_comp && L.n_comp != 0) return fail("compressed rows without capacity");
     if (!g.has_index && L.n_index_comp != 0) return fail("indexer rows without capacity");
+    const int expected_n_comp =
+        (g.has_comp && g.ratio > 0) ? int(uint64_t(cur_pos) / g.ratio) : 0;
+    const int expected_n_index_comp =
+        (g.has_index && g.ratio > 0) ? int(uint64_t(cur_pos) / g.ratio) : 0;
     if (g.has_comp) {
+        if (L.n_comp != expected_n_comp) return fail("compressed row count mismatch");
         if (!is_2d(L.comp_kv, GGML_TYPE_F16, g.head_dim, std::max(1, L.n_comp))) {
             return fail("compressed rows shape");
         }
@@ -191,6 +244,7 @@ bool layer_snapshot_shape_ok(const DeepSeek4LayerGeometry & g,
         if (comp_capacity > 0 && L.n_comp > comp_capacity) return fail("compressed rows exceed capacity");
     }
     if (g.has_index) {
+        if (L.n_index_comp != expected_n_index_comp) return fail("indexer row count mismatch");
         if (!is_2d(L.index_comp_kv, GGML_TYPE_F16, g.index_dim, std::max(1, L.n_index_comp))) {
             return fail("indexer rows shape");
         }
@@ -340,25 +394,242 @@ bool deepseek4_snapshot_declare_at(ggml_context * ctx,
     return deepseek4_snapshot_declare(ctx, at, name_prefix, aux, out);
 }
 
+namespace {
+
+bool write_snapshot_aux(DeepSeek4Snapshot & out,
+                        const DeepSeek4SnapshotAux * aux,
+                        int n_layer, int cur_pos,
+                        const DeepSeek4EngramTokens & engram_tokens) {
+    if (!out.meta_snap) return true;
+    if (!out.last_logits_snap || !out.spec_feat_snap) return false;
+    const size_t n_logits = aux ? aux->n_logits : 0;
+    const size_t n_feat = aux ? aux->n_spec_feat : 0;
+    if ((int64_t) std::max<size_t>(1, n_logits) != ggml_nelements(out.last_logits_snap) ||
+        (int64_t) std::max<size_t>(1, n_feat) != ggml_nelements(out.spec_feat_snap)) {
+        return false;  // declared with a different aux
+    }
+    std::vector<int32_t> meta((size_t) (kDeepSeek4SnapMetaBase + 2 * n_layer +
+                                        kDeepSeek4SnapMetaTail), 0);
+    meta[0] = kDeepSeek4SnapMetaVersion;
+    meta[1] = n_layer;
+    meta[2] = (int32_t) n_logits;
+    meta[3] = (int32_t) n_feat;
+    meta[4] = cur_pos;
+    for (int il = 0; il < n_layer; ++il) {
+        meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * il)]     = out.layers[(size_t) il].n_comp;
+        meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * il + 1)] = out.layers[(size_t) il].n_index_comp;
+    }
+    for (int j = 0; j < kDeepSeek4SnapMetaTail; ++j) {
+        meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * n_layer + j)] =
+            engram_tokens.at(cur_pos - 1 - j);
+    }
+    ggml_backend_tensor_set(out.meta_snap, meta.data(), 0, meta.size() * sizeof(int32_t));
+    if (n_logits > 0) {
+        ggml_backend_tensor_set(out.last_logits_snap, aux->logits, 0, n_logits * sizeof(float));
+    } else {
+        const float zero = 0.0f;
+        ggml_backend_tensor_set(out.last_logits_snap, &zero, 0, sizeof(zero));
+    }
+    if (n_feat > 0) {
+        ggml_backend_tensor_set(out.spec_feat_snap, aux->spec_feat, 0, n_feat * sizeof(float));
+    } else {
+        const float zero = 0.0f;
+        ggml_backend_tensor_set(out.spec_feat_snap, &zero, 0, sizeof(zero));
+    }
+    return true;
+}
+
+bool declare_paged_snapshot(ggml_context * ctx,
+                            const DeepSeek4Weights & w,
+                            int tokens,
+                            const DeepSeek4SnapshotAux * aux,
+                            bool state_only,
+                            DeepSeek4Snapshot & out) {
+    if (!ctx || w.n_layer <= 0 || tokens < 0 ||
+        w.compress_ratios.size() != (size_t) w.n_layer) {
+        return false;
+    }
+    out = DeepSeek4Snapshot{};
+    out.layers.assign((size_t) w.n_layer, {});
+    out.hc_state_snap = new_named(
+        ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, deepseek4_hc_state_elements(w)),
+        deepseek4_snapshot_tensor_name(nullptr, kDeepSeek4SnapHcName));
+    if (!out.hc_state_snap) return false;
+    auto lname = [](int which, int il) {
+        return deepseek4_snapshot_layer_tensor_name(nullptr, kLayerTensorFmt[which], il);
+    };
+    for (int il = 0; il < w.n_layer; ++il) {
+        const DeepSeek4LayerGeometry g = deepseek4_layer_geometry(w, il);
+        auto & dst = out.layers[(size_t) il];
+        dst.n_comp = (g.has_comp && g.ratio > 0) ? (tokens / (int) g.ratio) : 0;
+        dst.n_index_comp = (g.has_index && g.ratio > 0) ? (tokens / (int) g.ratio) : 0;
+        dst.raw_kv = new_named(
+            ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, g.head_dim, g.raw_rows),
+            lname(kRawKv, il));
+        if (!dst.raw_kv) return false;
+        if (g.has_comp) {
+            const int64_t comp_rows = state_only ? 1 : (int64_t) std::max(1, dst.n_comp);
+            dst.comp_kv = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, g.head_dim, comp_rows),
+                lname(kCompKv, il));
+            if (!dst.comp_kv) return false;
+        }
+        if (g.has_index) {
+            const int64_t idx_rows = state_only ? 1 : (int64_t) std::max(1, dst.n_index_comp);
+            dst.index_comp_kv = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, g.index_dim, idx_rows),
+                lname(kIndexKv, il));
+            if (!dst.index_comp_kv) return false;
+        }
+        if (g.has_comp_state()) {
+            dst.attn_compressor.state_kv = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.comp_width, g.comp_state_rows),
+                lname(kAttnStateKv, il));
+            dst.attn_compressor.state_score = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.comp_width, g.comp_state_rows),
+                lname(kAttnStateScore, il));
+            if (!dst.attn_compressor.state_kv || !dst.attn_compressor.state_score) return false;
+        }
+        if (g.has_index_state()) {
+            dst.indexer_compressor.state_kv = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.index_state_width, g.index_state_rows),
+                lname(kIdxStateKv, il));
+            dst.indexer_compressor.state_score = new_named(
+                ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.index_state_width, g.index_state_rows),
+                lname(kIdxStateScore, il));
+            if (!dst.indexer_compressor.state_kv || !dst.indexer_compressor.state_score) return false;
+        }
+    }
+    if (aux) {
+        out.meta_snap = new_named(ctx,
+            ggml_new_tensor_1d(ctx, GGML_TYPE_I32,
+                               kDeepSeek4SnapMetaBase + 2 * (int64_t) w.n_layer +
+                               kDeepSeek4SnapMetaTail),
+            deepseek4_snapshot_tensor_name(nullptr, kDeepSeek4SnapMetaName));
+        if (!out.meta_snap || !declare_aux_payload(ctx, nullptr, *aux, out)) return false;
+    }
+    return true;
+}
+
+bool copy_paged_plane_to_snap(const ggml_tensor * src, uint32_t slot,
+                              ggml_tensor * dst,
+                              std::vector<uint8_t> & host_scratch) {
+    if (!src && !dst) return true;
+    if (!src || !dst || src->type != dst->type || src->ne[0] != dst->ne[0] ||
+        src->ne[1] != dst->ne[1] || src->ne[2] <= (int64_t) slot ||
+        src->nb[2] != ggml_nbytes(dst)) {
+        return false;
+    }
+    const size_t bytes = src->nb[2];
+    const size_t src_off = (size_t) slot * bytes;
+    if (snap_is_host_tensor(dst)) {
+        ggml_backend_tensor_get(src, dst->data, src_off, bytes);
+        return true;
+    }
+    host_scratch.resize(bytes);
+    ggml_backend_tensor_get(src, host_scratch.data(), src_off, bytes);
+    ggml_backend_tensor_set(dst, host_scratch.data(), 0, bytes);
+    return true;
+}
+
+bool copy_paged_groups_to_snap(const ggml_tensor * src,
+                               const int32_t * block_table, uint32_t block_table_len,
+                               uint32_t ratio, int n_rows,
+                               const ggml_tensor * base_t, int base_n,
+                               ggml_tensor * dst,
+                               std::vector<uint8_t> & host_scratch) {
+    if (n_rows == 0) return true;
+    if (!src || !dst || n_rows < 0 || !ds4_compress_ratio_pages(ratio) ||
+        src->type != dst->type || src->ne[0] != dst->ne[0] ||
+        src->nb[1] != dst->nb[1] || n_rows > dst->ne[1]) {
+        return false;
+    }
+    const int base_rows = snap_delta_base_rows(base_t, base_n, dst, n_rows);
+    if (base_rows > 0) {
+        const size_t base_bytes = prefix_bytes(dst, base_rows);
+        if (base_bytes <= ggml_nbytes(base_t) && base_bytes <= ggml_nbytes(dst)) {
+            std::memcpy(dst->data, base_t->data, base_bytes);
+        } else {
+            return copy_paged_groups_to_snap(src, block_table, block_table_len,
+                                             ratio, n_rows, nullptr, 0, dst, host_scratch);
+        }
+    }
+    if (base_rows == n_rows) return true;
+    if (!block_table) return false;
+    const bool dst_host = snap_is_host_tensor(dst);
+    const int per_block = int(DS4_PAGE_TOKENS / ratio);
+    for (int g = base_rows; g < n_rows;) {
+        const uint64_t end_token = uint64_t(g) * ratio + ratio - 1;
+        const uint64_t logical = end_token / DS4_PAGE_TOKENS;
+        if (logical >= block_table_len || block_table[logical] < 0) return false;
+        uint64_t row = 0; bool emitted = false;
+        if (!ds4_compressed_page_row(end_token, uint32_t(block_table[logical]), ratio, row, emitted) ||
+            !emitted || row >= uint64_t(src->ne[1])) {
+            return false;
+        }
+        int run = std::min(n_rows - g, per_block - int((end_token % DS4_PAGE_TOKENS) / ratio));
+        uint64_t cur_logical = logical;
+        uint32_t cur_phys = uint32_t(block_table[logical]);
+        while (g + run < n_rows && cur_logical + 1 < block_table_len) {
+            if (block_table[cur_logical + 1] < 0) break;
+            const uint32_t next_phys = uint32_t(block_table[cur_logical + 1]);
+            if (next_phys != cur_phys + 1) break;
+            const uint64_t next_end = uint64_t(g + run) * ratio + ratio - 1;
+            uint64_t next_row = 0; bool next_emitted = false;
+            if (!ds4_compressed_page_row(next_end, next_phys, ratio, next_row, next_emitted) ||
+                !next_emitted || next_row != row + uint64_t(run)) {
+                break;
+            }
+            run += std::min(n_rows - (g + run), per_block);
+            ++cur_logical;
+            cur_phys = next_phys;
+        }
+        if (row + uint64_t(run) > uint64_t(src->ne[1])) return false;
+        const size_t src_off = size_t(row) * src->nb[1];
+        const size_t dst_off = size_t(g) * dst->nb[1];
+        const size_t bytes = size_t(run) * dst->nb[1];
+        if (dst_host) {
+            ggml_backend_tensor_get(src, static_cast<char *>(dst->data) + dst_off, src_off, bytes);
+        } else {
+            host_scratch.resize(bytes);
+            ggml_backend_tensor_get(src, host_scratch.data(), src_off, bytes);
+            ggml_backend_tensor_set(dst, host_scratch.data(), dst_off, bytes);
+        }
+        g += run;
+    }
+    return true;
+}
+
+}  // namespace
+
 bool deepseek4_snapshot_fill(const DeepSeek4Cache & cache,
                              const DeepSeek4SnapshotAux * aux,
                              DeepSeek4Snapshot & out,
                              ggml_backend_t cache_backend,
-                             bool sync_backend) {
+                             bool sync_backend,
+                             const DeepSeek4Snapshot * base_snap) {
     if (!cache.ctx || !cache.hc_state || out.layers.size() != cache.layers.size() ||
         !out.hc_state_snap || !out.hc_state_snap->data) {
         return false;
     }
+    const bool use_base = base_snap != nullptr && !base_snap->state_only &&
+        base_snap->ctx && base_snap->buf && base_snap->cur_pos > 0 &&
+        base_snap->cur_pos <= cache.cur_pos &&
+        base_snap->layers.size() == cache.layers.size();
     if (!copy_from_backend(cache.hc_state, out.hc_state_snap, cache_backend)) return false;
     for (size_t il = 0; il < cache.layers.size(); ++il) {
         const auto & src = cache.layers[il];
         auto & dst = out.layers[il];
         dst.n_comp = src.n_comp;
         dst.n_index_comp = src.n_index_comp;
+        const ggml_tensor * base_comp = use_base ? base_snap->layers[il].comp_kv : nullptr;
+        const int base_n_comp = use_base ? base_snap->layers[il].n_comp : 0;
+        const ggml_tensor * base_idx = use_base ? base_snap->layers[il].index_comp_kv : nullptr;
+        const int base_n_idx = use_base ? base_snap->layers[il].n_index_comp : 0;
         if (!copy_from_backend(src.raw_kv, dst.raw_kv, cache_backend) ||
-            (src.comp_kv && !copy_prefix_from_backend(src.comp_kv, dst.comp_kv, src.n_comp, cache_backend)) ||
+            (src.comp_kv && !copy_prefix_delta_from_backend(src.comp_kv, base_comp, base_n_comp, dst.comp_kv, src.n_comp, cache_backend)) ||
             (src.index_comp_kv &&
-             !copy_prefix_from_backend(src.index_comp_kv, dst.index_comp_kv, src.n_index_comp, cache_backend)) ||
+             !copy_prefix_delta_from_backend(src.index_comp_kv, base_idx, base_n_idx, dst.index_comp_kv, src.n_index_comp, cache_backend)) ||
             !copy_opt_from_backend(src.attn_compressor.state_kv, dst.attn_compressor.state_kv, cache_backend) ||
             !copy_opt_from_backend(src.attn_compressor.state_score, dst.attn_compressor.state_score, cache_backend) ||
             !copy_opt_from_backend(src.indexer_compressor.state_kv, dst.indexer_compressor.state_kv, cache_backend) ||
@@ -369,42 +640,8 @@ bool deepseek4_snapshot_fill(const DeepSeek4Cache & cache,
     }
     if (sync_backend && cache_backend) ggml_backend_synchronize(cache_backend);
 
-    if (out.meta_snap) {
-        if (!out.last_logits_snap || !out.spec_feat_snap) return false;
-        const size_t n_logits = aux ? aux->n_logits : 0;
-        const size_t n_feat = aux ? aux->n_spec_feat : 0;
-        if ((int64_t) std::max<size_t>(1, n_logits) != ggml_nelements(out.last_logits_snap) ||
-            (int64_t) std::max<size_t>(1, n_feat) != ggml_nelements(out.spec_feat_snap)) {
-            return false;  // declared with a different aux
-        }
-        std::vector<int32_t> meta((size_t) (kDeepSeek4SnapMetaBase + 2 * cache.n_layer +
-                                            kDeepSeek4SnapMetaTail), 0);
-        meta[0] = kDeepSeek4SnapMetaVersion;
-        meta[1] = cache.n_layer;
-        meta[2] = (int32_t) n_logits;
-        meta[3] = (int32_t) n_feat;
-        meta[4] = cache.cur_pos;
-        for (int il = 0; il < cache.n_layer; ++il) {
-            meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * il)]     = cache.layers[(size_t) il].n_comp;
-            meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * il + 1)] = cache.layers[(size_t) il].n_index_comp;
-        }
-        for (int j = 0; j < kDeepSeek4SnapMetaTail; ++j) {
-            meta[(size_t) (kDeepSeek4SnapMetaBase + 2 * cache.n_layer + j)] =
-                cache.engram_tokens.at(cache.cur_pos - 1 - j);
-        }
-        ggml_backend_tensor_set(out.meta_snap, meta.data(), 0, meta.size() * sizeof(int32_t));
-        if (n_logits > 0) {
-            ggml_backend_tensor_set(out.last_logits_snap, aux->logits, 0, n_logits * sizeof(float));
-        } else {
-            const float zero = 0.0f;
-            ggml_backend_tensor_set(out.last_logits_snap, &zero, 0, sizeof(zero));
-        }
-        if (n_feat > 0) {
-            ggml_backend_tensor_set(out.spec_feat_snap, aux->spec_feat, 0, n_feat * sizeof(float));
-        } else {
-            const float zero = 0.0f;
-            ggml_backend_tensor_set(out.spec_feat_snap, &zero, 0, sizeof(zero));
-        }
+    if (!write_snapshot_aux(out, aux, cache.n_layer, cache.cur_pos, cache.engram_tokens)) {
+        return false;
     }
     out.cur_pos = cache.cur_pos;
     out.engram_tokens = cache.engram_tokens;
@@ -415,7 +652,8 @@ bool deepseek4_snapshot_save(const DeepSeek4Cache & cache,
                              ggml_backend_t snapshot_backend,
                              DeepSeek4Snapshot & out,
                              const DeepSeek4SnapshotAux * aux,
-                             ggml_backend_t cache_backend) {
+                             ggml_backend_t cache_backend,
+                             const DeepSeek4Snapshot * base_snap) {
     free_deepseek4_snapshot(out);
     if (!snapshot_backend) return false;
 
@@ -443,11 +681,138 @@ bool deepseek4_snapshot_save(const DeepSeek4Cache & cache,
     out.ctx = ctx;
     out.buf = buf;
     out.owns_storage = true;
-    if (!deepseek4_snapshot_fill(cache, aux, out, cache_backend)) {
+    if (!deepseek4_snapshot_fill(cache, aux, out, cache_backend, /*sync_backend=*/true, base_snap)) {
         free_deepseek4_snapshot(out);
         return false;
     }
     return true;
+}
+
+bool deepseek4_snapshot_save_paged(const DeepSeek4Weights & w,
+                                   const DeepSeek4PagedCache & src,
+                                   uint32_t slot,
+                                   const int32_t * block_table, uint32_t block_table_len,
+                                   int tokens,
+                                   ggml_backend_t snapshot_backend,
+                                   DeepSeek4Snapshot & out,
+                                   const DeepSeek4SnapshotAux * aux,
+                                   const DeepSeek4Snapshot * base_snap) {
+    if (!snapshot_backend || !src.buf || slot >= src.plan.slots ||
+        tokens < 0 || uint32_t(tokens) > src.plan.max_ctx ||
+        w.n_layer <= 0 || src.layers.size() != (size_t) w.n_layer) {
+        return false;
+    }
+    const uint64_t blocks_needed = tokens > 0
+        ? (uint64_t(tokens) + DS4_PAGE_TOKENS - 1) / DS4_PAGE_TOKENS : 0;
+    if (blocks_needed > block_table_len || (blocks_needed > 0 && !block_table)) {
+        return false;
+    }
+    for (uint64_t b = 0; b < blocks_needed; ++b) {
+        if (block_table[b] < 0 || uint32_t(block_table[b]) >= src.plan.physical_blocks) {
+            return false;
+        }
+    }
+
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() *
+                  (deepseek4_snapshot_tensor_count(w.n_layer, aux != nullptr) + 4) + 4096;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return false;
+    DeepSeek4Snapshot tmp;
+    if (!declare_paged_snapshot(ctx, w, tokens, aux, /*state_only=*/false, tmp)) {
+        ggml_free(ctx);
+        return false;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, snapshot_backend);
+    if (!buf) {
+        ggml_free(ctx);
+        return false;
+    }
+    tmp.ctx = ctx;
+    tmp.buf = buf;
+    tmp.owns_storage = true;
+    // Zeroes hc_state_snap and any placeholder rows for deterministic serialization.
+    ggml_backend_buffer_clear(tmp.buf, 0);
+
+    const bool use_base = base_snap != nullptr && !base_snap->state_only &&
+        base_snap->ctx && base_snap->buf && base_snap->cur_pos > 0 &&
+        base_snap->cur_pos <= tokens &&
+        base_snap->layers.size() == (size_t) w.n_layer;
+
+    std::vector<uint8_t> host_scratch;
+    for (int il = 0; il < w.n_layer; ++il) {
+        const auto & s = src.layers[(size_t) il];
+        auto & d = tmp.layers[(size_t) il];
+        if (!copy_paged_plane_to_snap(s.raw_kv, slot, d.raw_kv, host_scratch)) {
+            free_deepseek4_snapshot(tmp);
+            return false;
+        }
+        if (d.comp_kv) {
+            const ggml_tensor * base_comp = use_base ? base_snap->layers[(size_t) il].comp_kv : nullptr;
+            const int base_n_comp = use_base ? base_snap->layers[(size_t) il].n_comp : 0;
+            if (!s.ratio || !copy_paged_groups_to_snap(s.comp_kv, block_table, block_table_len,
+                                                        s.ratio, d.n_comp, base_comp, base_n_comp,
+                                                        d.comp_kv, host_scratch)) {
+                free_deepseek4_snapshot(tmp);
+                return false;
+            }
+        }
+        if (d.index_comp_kv) {
+            const ggml_tensor * base_idx = use_base ? base_snap->layers[(size_t) il].index_comp_kv : nullptr;
+            const int base_n_idx = use_base ? base_snap->layers[(size_t) il].n_index_comp : 0;
+            if (!s.ratio || !copy_paged_groups_to_snap(s.index_comp_kv, block_table, block_table_len,
+                                                        s.ratio, d.n_index_comp, base_idx, base_n_idx,
+                                                        d.index_comp_kv, host_scratch)) {
+                free_deepseek4_snapshot(tmp);
+                return false;
+            }
+        }
+        if (!copy_paged_plane_to_snap(s.attn_compressor.state_kv, slot, d.attn_compressor.state_kv, host_scratch) ||
+            !copy_paged_plane_to_snap(s.attn_compressor.state_score, slot, d.attn_compressor.state_score, host_scratch) ||
+            !copy_paged_plane_to_snap(s.indexer_compressor.state_kv, slot, d.indexer_compressor.state_kv, host_scratch) ||
+            !copy_paged_plane_to_snap(s.indexer_compressor.state_score, slot, d.indexer_compressor.state_score, host_scratch)) {
+            free_deepseek4_snapshot(tmp);
+            return false;
+        }
+    }
+
+    tmp.cur_pos = tokens;
+    tmp.engram_tokens = slot < src.engram_tokens.size()
+        ? src.engram_tokens[slot] : DeepSeek4EngramTokens{};
+    if (!write_snapshot_aux(tmp, aux, w.n_layer, tokens, tmp.engram_tokens)) {
+        free_deepseek4_snapshot(tmp);
+        return false;
+    }
+    free_deepseek4_snapshot(out);
+    out = std::move(tmp);
+    return true;
+}
+
+size_t deepseek4_paged_snapshot_bytes_estimate(const DeepSeek4Weights & w,
+                                               const DeepSeek4PagedCache & paged,
+                                               int tokens,
+                                               const DeepSeek4SnapshotAux * aux,
+                                               bool state_only) {
+    if (tokens < 0 || w.n_layer <= 0 || w.compress_ratios.size() != (size_t) w.n_layer) {
+        return 0;
+    }
+    const int clamped_tokens = paged.plan.max_ctx > 0
+        ? std::min(tokens, (int) paged.plan.max_ctx) : tokens;
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() *
+                  (deepseek4_snapshot_tensor_count(w.n_layer, aux != nullptr) + 4) + 4096;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return 0;
+    DeepSeek4Snapshot layout;
+    size_t bytes = 0;
+    if (declare_paged_snapshot(ctx, w, clamped_tokens, aux, state_only, layout)) {
+        bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(
+            ctx, ggml_backend_cpu_buffer_type());
+    }
+    ggml_free(ctx);
+    return bytes;
 }
 
 bool deepseek4_snapshot_drop_rows(DeepSeek4Snapshot & snap) {
@@ -733,7 +1098,9 @@ bool deepseek4_snapshot_bind(ggml_context * ctx,
 bool deepseek4_snapshot_validate(const DeepSeek4Weights & w,
                                  int max_ctx,
                                  const DeepSeek4Snapshot & snap,
-                                 std::string * why) {
+                                 std::string * why,
+                                 int layer_begin,
+                                 int layer_end) {
     auto fail = [&](const std::string & what) { if (why) *why = what; return false; };
     if (w.n_layer <= 0 || w.compress_ratios.size() != (size_t) w.n_layer) {
         return fail("weights not loaded");
@@ -757,10 +1124,14 @@ bool deepseek4_snapshot_validate(const DeepSeek4Weights & w,
         (snap.spec_feat_snap->type != GGML_TYPE_F32 || snap.spec_feat_snap->ne[0] != 1)) {
         return fail("feature window shape");
     }
+    const int lb = std::max(0, layer_begin);
+    const int le = (layer_end < 0 || layer_end > w.n_layer) ? w.n_layer : layer_end;
     for (int il = 0; il < w.n_layer; ++il) {
         const DeepSeek4LayerGeometry g = deepseek4_layer_geometry(w, il);
+        const bool in_shard = (il >= lb && il < le);
         std::string layer_why;
         if (!layer_snapshot_shape_ok(g, snap.layers[(size_t) il],
+                                     in_shard ? snap.cur_pos : 0,
                                      max_ctx > 0 ? g.comp_capacity(max_ctx) : 0, &layer_why)) {
             return fail("layer " + std::to_string(il) + ": " + layer_why);
         }
