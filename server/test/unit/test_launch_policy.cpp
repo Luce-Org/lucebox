@@ -725,6 +725,61 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(!contains_flag(with_eq_auto, "--expert-device"));
         CHECK(!contains_flag(with_eq_auto, "--draft-device"));
 
+        // --target-device auto must retain ds41-halo's split-only flags so
+        // ExpertParallel still receives placement/bias/protected-experts;
+        // resolve_auto_target_device() rolls them back if auto picks 1 GPU.
+        const LaunchProfile ds41_halo = card_profile("deepseek-v4.1-flash", "ds41-halo");
+        const std::vector<std::string> ds41_auto =
+            launch_profile_args(ds41_halo, {"--target-device", "auto"}, {}, /*by_default=*/true);
+        CHECK(contains_flag(ds41_auto, "--peer-access"));
+        CHECK(contains_flag(ds41_auto, "--ds4-expert-placement"));
+        CHECK(contains_flag(ds41_auto, "--ds4-router-bias"));
+        CHECK(contains_flag(ds41_auto, "--ds4-protected-experts"));
+        CHECK(!launch_profile_drops_auto_split(ds41_halo, {"--target-device", "auto"}, true));
+
+        // Pinning --target-device to a different GPU than the default profile's
+        // target (e.g. hip:1 or auto:1 on a Lucebox) drops the auto-profile's
+        // --expert-device and split-only flags (and signals env stripping) so
+        // target and expert cannot collide, while resolved-equivalent targets
+        // (hip:0, auto:0 on HIP), explicit --expert-device overrides, and
+        // explicit --profile invocations keep their multi-GPU split.
+        const LaunchProfile q4_split =
+            card_profile("luceqwen4-winner-hf", "luceqwen4-35b-r9700-strix-concurrency");
+        for (const char * other_dev : {"hip:1", "auto:1"}) {
+            const std::vector<std::string> pinned =
+                launch_profile_args(q4_split, {"--target-device", other_dev}, {}, /*by_default=*/true);
+            CHECK(!contains_flag(pinned, "--target-device"));
+            CHECK(!contains_flag(pinned, "--expert-device"));
+            CHECK(launch_profile_drops_auto_split(q4_split, {"--target-device", other_dev}, true));
+        }
+        const std::vector<std::string> ds41_moved =
+            launch_profile_args(ds41_halo, {"--target-device", "hip:1"}, {}, /*by_default=*/true);
+        CHECK(!contains_flag(ds41_moved, "--expert-device"));
+        CHECK(!contains_flag(ds41_moved, "--peer-access"));
+        CHECK(!contains_flag(ds41_moved, "--ds4-expert-placement"));
+        CHECK(!contains_flag(ds41_moved, "--ds4-router-bias"));
+        CHECK(!contains_flag(ds41_moved, "--ds4-protected-experts"));
+        CHECK(launch_profile_drops_auto_split(ds41_halo, {"--target-device", "hip:1"}, true));
+        CHECK(!launch_profile_drops_auto_split(
+            ds41_halo, {"--target-device", "hip:1", "--expert-device", "hip:0"}, true));
+        const std::vector<std::string> same_target =
+            launch_profile_args(q4_split, {"--target-device", "hip:0"}, {}, /*by_default=*/true);
+        CHECK(!contains_flag(same_target, "--target-device"));
+        CHECK(contains_flag(same_target, "--expert-device"));
+        CHECK(!launch_profile_drops_auto_split(q4_split, {"--target-device", "hip:0"}, true));
+#if defined(LUCE_BACKEND_HIP) || defined(GGML_USE_HIP)
+        const std::vector<std::string> equiv_target =
+            launch_profile_args(ds41_halo, {"--target-device", "auto:0"}, {}, /*by_default=*/true);
+        CHECK(!contains_flag(equiv_target, "--target-device"));
+        CHECK(contains_flag(equiv_target, "--expert-device"));
+        CHECK(contains_flag(equiv_target, "--ds4-expert-placement"));
+        CHECK(!launch_profile_drops_auto_split(ds41_halo, {"--target-device", "auto:0"}, true));
+#endif
+        const std::vector<std::string> explicit_pin =
+            launch_profile_args(q4_split, {"--target-device", "hip:1"}, {}, /*by_default=*/false);
+        CHECK(contains_flag(explicit_pin, "--expert-device"));
+        CHECK(!launch_profile_drops_auto_split(q4_split, {"--target-device", "hip:1"}, false));
+
         // Single-GPU profiles must not be classified as multi-GPU, and an
         // explicit single-GPU profile drops --draft-device under --target-device auto.
         CHECK(!profile_is_multi_gpu(card_profile("deepseek-v4.1-flash", "ds41-gorgon")));
