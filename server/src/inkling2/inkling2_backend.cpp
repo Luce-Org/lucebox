@@ -4,7 +4,7 @@
 #include "inkling2_2dsd_draft.h"
 #include "inkling2_2dsd_executor.h"
 #include "inkling2_2dsd_graph.h"
-#include "inkling2_top_cands.h"
+#include "inkling2_2dsd_sampling.h"
 #include "inkling2_seq_engine.h"
 
 #include "common/peer_access.h"
@@ -253,6 +253,7 @@ void Inkling2Backend::release_device_state(bool keep_plan) {
     last_logits_pos_ = -1;
     free_drafter();
     free_inkling2_cache(cache_);
+    shortlist_.release();
     free_inkling2_weights(weights_, keep_plan);
     auto release_thread_scratch = [](int gpu) {
         if (gpu < 0) return;
@@ -305,6 +306,7 @@ void Inkling2Backend::warm_up() {
     if (cap_taps) {
         const int max_vw = std::min(kInkling2MaxVerify, weights_.dspark.block_size);
         const int v_pos = n_pre + 2;
+        cache_.dspark_shortlist.begin(weights_, {});
         std::vector<int32_t> drafts;
         const int buckets[3] = {1, 3, std::max(1, max_vw - 1)};
         for (int b : buckets) {
@@ -655,11 +657,13 @@ ModelBackend::MemoryReport Inkling2Backend::memory_report() const {
     MemoryReport report =
         memory_report_for(cache_, snapshots_.data(), kMaxSlots);
     if (report.available) {
+        report.cache.other_bytes += shortlist_.device_bytes();
         report.cache.host_state_bytes =
             (uint64_t) (last_logits_.capacity() * sizeof(float));
         if (seq_engine_) {
             const auto * eng = static_cast<const Inkling2SeqEngine *>(seq_engine_.get());
             report.cache.live_tokens = -1;
+            report.cache.other_bytes += eng->shortlist_bytes();
             report.cache.host_state_bytes += eng->host_state_bytes();
             eng->append_live_slots(report.cache.slots);
         }
@@ -698,6 +702,7 @@ ModelBackend::MemoryReport Inkling2Backend::memory_report_for(
         if (cache.dspark_kv_buf) {
             allocated += ggml_backend_buffer_get_size(cache.dspark_kv_buf);
         }
+        allocated += cache.dspark_shortlist.device_bytes();
 
         // When cache.tree.active is true, k_cache/v_cache/conv_state are zero-copy
         // aliases (alias_ctx) into tree.prefix_* inside cache.buf.
@@ -898,6 +903,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                           !req.force_ar_decode && vw != 1 &&
                           (req.n_gen > 2 || req.n_gen == 0 || req.snap_slot >= 0);
     if (use_2dsd) {
+        std::mt19937_64 rng_2d;
+        if (!is_greedy) rng_2d.seed(request_rng_seed(req.sampler));
         const auto t_pre0 = std::chrono::steady_clock::now();
         int pos_2d = restored;
         int32_t first_tok = -1;
@@ -993,30 +1000,27 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         last_logits_.clear();
         last_logits_pos_ = -1;
 
-        // Exact stochastic sampling state (used only when !is_greedy; zero overhead for greedy!)
-        const bool use_fast_gpu_2d = !is_greedy && req.sampler.temp > 0.0f &&
-            req.sampler.min_p <= 0.0f &&
-            req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
-            req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
-        const float fast_temp_2d = use_fast_gpu_2d ? req.sampler.temp : 0.0f;
         const int n_vocab_2d = weights_.n_vocab_unpadded;
-        std::mt19937_64 rng_2d(request_rng_seed(req.sampler));
         std::vector<int32_t> history_2d;
-        std::vector<float> scratch_2d;
         if (!is_greedy) {
             history_2d = req.prompt;
-            scratch_2d.resize((size_t) n_vocab_2d);
-            if (!first_logits.empty()) {
-                std::memcpy(scratch_2d.data(), first_logits.data(), (size_t) n_vocab_2d * sizeof(float));
-                first_tok = sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
+            Inkling2TwoDSDDepthRSample first;
+            first.logits = std::move(first_logits);
+            first_tok = inkling2_sample_target(first, n_vocab_2d, req.sampler,
+                                                history_2d, rng_2d);
+            if (first_tok < 0) {
+                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd missing prefill logits");
+                return result;
             }
         }
         ThinkingBudget budget(req.budget_hook, req.n_gen);
         bool cancelled = false;
+        shortlist_.begin(weights_, req.prompt);
         auto commit_2d = [&](int32_t & tok) -> bool {
             tok = budget.apply(tok).token;
             result.budget_forced_close = budget.forced_close();
             result.tokens.push_back(tok);
+            shortlist_.observe(tok);
             if (!is_greedy) history_2d.push_back(tok);
             io.emit(tok);
             if (io.is_cancelled()) {
@@ -1027,13 +1031,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         };
 
         Inkling2TwoDSDAdvanceSampleOut last_sample;
-        last_sample.fast_temp = fast_temp_2d;
+        if (!req.sampler.seeded() && inkling2_can_use_candidates(req.sampler)) {
+            last_sample.fast_temp = req.sampler.temp;
+        }
 
         class GpuTwoDSDRunner final : public Inkling2TwoDSDRunner {
         public:
             GpuTwoDSDRunner(ggml_backend_t b, const Inkling2Weights & w, Inkling2Cache & c, bool split,
-                            Inkling2TwoDSDAdvanceSampleOut * sample_out)
-                : b_(b), w_(w), c_(c), split_(split), sample_out_(sample_out) {}
+                            Inkling2DraftShortlist & shortlist, Inkling2TwoDSDAdvanceSampleOut * sample_out)
+                : b_(b), w_(w), c_(c), split_(split), shortlist_(shortlist), sample_out_(sample_out) {}
             int prefix_length() const override { return c_.tree.prefix_len; }
             int max_nodes() const override { return c_.tree.max_nodes; }
             int max_ctx() const override { return c_.max_ctx; }
@@ -1049,64 +1055,30 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             }
             bool draft_batch(const std::vector<Inkling2TwoDSDDraftReq> & reqs,
                              std::vector<Inkling2TwoDSDDraftOut> & out) override {
-                return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out);
+                return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out, &shortlist_);
             }
         private:
             ggml_backend_t b_;
             const Inkling2Weights & w_;
             Inkling2Cache & c_;
             bool split_;
+            Inkling2DraftShortlist & shortlist_;
             Inkling2TwoDSDAdvanceSampleOut * sample_out_;
         };
 
         Inkling2TwoDSDSamplerHooks sample_hooks;
-        std::vector<std::pair<double, int32_t>> fast_cands_2d;
         if (!is_greedy) {
-            sample_hooks.capture = [&](int row_idx, Inkling2TwoDSDDepthRSample & out) {
-                out.top_cands.clear();
-                out.logits.clear();
-                if (use_fast_gpu_2d &&
-                    (size_t) (row_idx + 1) * kInkling2TopCandsRow <= last_sample.top_cands.size()) {
-                    const int32_t * rc = last_sample.top_cands.data() +
-                        (size_t) row_idx * kInkling2TopCandsRow;
-                    if (inkling2_top_cands_weights(rc, n_vocab_2d, req.sampler, fast_cands_2d)) {
-                        out.top_cands.assign(rc, rc + kInkling2TopCandsRow);
-                        return;
-                    }
-                }
-                // Rare flat high-temperature row or active penalties/grammar: fetch only this 1 row
-                if (last_sample.logits_dev) {
-                    out.logits.resize((size_t) n_vocab_2d);
-                    ggml_backend_tensor_get(last_sample.logits_dev, out.logits.data(),
-                        (size_t) row_idx * n_vocab_2d * sizeof(float), (size_t) n_vocab_2d * sizeof(float));
-                }
+            sample_hooks.capture = [&](int row, Inkling2TwoDSDDepthRSample & out) {
+                inkling2_capture_target(last_sample, row, req.sampler, out);
             };
-            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int32_t greedy_tok) -> int32_t {
-                if (payload.top_cands.size() >= (size_t) kInkling2TopCandsRow) {
-                    if (inkling2_top_cands_weights(payload.top_cands.data(), n_vocab_2d,
-                                                   req.sampler, fast_cands_2d)) {
-                        double cum = 0.0;
-                        for (const auto & c : fast_cands_2d) cum += c.first;
-                        std::uniform_real_distribution<double> u01(0.0, cum);
-                        const double r = u01(rng_2d);
-                        double acc = 0.0;
-                        for (size_t j = 0; j < fast_cands_2d.size(); ++j) {
-                            acc += fast_cands_2d[j].first;
-                            if (r <= acc || j + 1 == fast_cands_2d.size()) return fast_cands_2d[j].second;
-                        }
-                    }
-                }
-                if (!payload.logits.empty()) {
-                    std::memcpy(scratch_2d.data(), payload.logits.data(), (size_t) n_vocab_2d * sizeof(float));
-                    return sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
-                }
-                return greedy_tok;
+            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int) {
+                return inkling2_sample_target(payload, n_vocab_2d, req.sampler, history_2d, rng_2d);
             };
         }
 
         const auto td_cfg = inkling2_2dsd_default_config(weights_.n_passes, weights_.twodsd.block_size);
         const bool is_dual_2dsd = (weights_.expert_backend && weights_.split_exp > 0);
-        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, is_greedy ? nullptr : &last_sample);
+        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, shortlist_, is_greedy ? nullptr : &last_sample);
         Inkling2TwoDSDStats td_stats;
         std::string td_err;
 
@@ -1131,12 +1103,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         result.succeed();
         return result;
     }
-    // Exact GPU top-candidate fast path for standard stochastic sampling (temp > 0, no penalties/grammar):
-    // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us (cuts non-greedy CPU stall from 17 ms -> 0.02 ms!).
-    const bool use_fast_gpu_sample = !is_greedy && req.sampler.temp > 0.0f &&
-        req.sampler.min_p <= 0.0f &&
-        req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
-        req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
+    // Seeded draws always use sample_logits, including its CDF ordering.
+    const bool use_fast_gpu_sample = !req.sampler.seeded() && inkling2_can_use_candidates(req.sampler);
     const float fast_temp = use_fast_gpu_sample ? req.sampler.temp : 0.0f;
     const int n_vocab = weights_.n_vocab_unpadded;
     const bool use_stochastic_dspark = use_dspark &&
@@ -1232,22 +1200,13 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     auto sample_row = [&](const float * row) -> int32_t {
         return (int32_t) sample_logits(row, n_vocab, req.sampler, history, rng);
     };
-    // Exact fast sampler over GPU-extracted top-256 candidates + exact full-vocab Z (auto-fallback to full row if needed!)
     std::vector<float> fallback_row;
-    std::vector<std::pair<double, int32_t>> fast_cands;
+    Inkling2Distribution fast_cands;
     auto sample_row_fast = [&](const Inkling2ForwardOut & fr, int row_idx) -> int32_t {
         if (!fr.top_cands.empty()) {
             const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
-            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands)) {
-                double cum = 0.0;
-                for (const auto & c : fast_cands) cum += c.first;
-                std::uniform_real_distribution<double> u01(0.0, cum);
-                double r = u01(rng);
-                double acc = 0.0;
-                for (size_t j = 0; j < fast_cands.size(); ++j) {
-                    acc += fast_cands[j].first;
-                    if (r <= acc || j + 1 == fast_cands.size()) return fast_cands[j].second;
-                }
+            if (inkling2_top_cands_sample_distribution(rc, n_vocab, req.sampler, fast_cands)) {
+                return sampler_draw(fast_cands, std::uniform_real_distribution<double>()(rng));
             }
             // Rare fallback (flat high-temperature distribution): fetch only this single row
             if (fr.logits_dev) {
@@ -1262,11 +1221,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     ThinkingBudget budget(req.budget_hook, req.n_gen);
 
     bool cancelled = false;
+    if (use_dspark) {
+        cache_.dspark_shortlist.begin(weights_, req.prompt);
+    }
     auto commit = [&](int32_t & tok) -> bool {
         tok = budget.apply(tok).token;
         result.budget_forced_close = budget.forced_close();
         result.tokens.push_back(tok);
         history.push_back(tok);
+        if (use_dspark) cache_.dspark_shortlist.observe(tok);
         io.emit(tok);
         if (io.is_cancelled()) {
             cancelled = true;
@@ -1405,18 +1368,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                         p_dist.clear();
                         if (!vr.top_cands.empty() && use_fast_gpu_sample) {
                             const int32_t * rc = vr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
-                            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands) &&
-                                !fast_cands.empty()) {
-                                double Z = 0.0;
-                                for (const auto & c : fast_cands) Z += c.first;
-                                if (Z > 0.0 && std::isfinite(Z)) {
-                                    p_dist.reserve(fast_cands.size());
-                                    for (const auto & c : fast_cands) {
-                                        p_dist.push_back({(float) (c.first / Z), (int) c.second});
-                                    }
-                                    return;
-                                }
-                            }
+                            if (inkling2_top_cands_distribution(rc, n_vocab, req.sampler, p_dist)) return;
                         }
                         const float * row_ptr = nullptr;
                         if (!vr.top_cands.empty() && vr.logits_dev) {

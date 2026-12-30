@@ -41,7 +41,9 @@ void free_inkling2_workspace(Inkling2GraphWorkspace & ws,
     ws.inp_pos = nullptr;
     ws.inp_meta = nullptr;
     ws.inp_meta_l = nullptr;
+    ws.inp_pos_r = nullptr;
     ws.inp_meta_r = nullptr;
+    ws.local_saturated = false;
     ws.logits = nullptr;
     ws.greedy = nullptr;
     ws.taps_out = nullptr;
@@ -58,6 +60,7 @@ static void free_dspark_workspace(Inkling2DSparkWorkspace & ws, ggml_backend_t t
         if (ds.alloc_draft) { ggml_gallocr_free(ds.alloc_draft); ds.alloc_draft = nullptr; }
         if (ds.ctx_draft)   { retire_cuda_graph_arena(target_backend, ds.ctx_draft, nullptr, 0); ggml_free(ds.ctx_draft); ds.ctx_draft = nullptr; }
         ds.gf_draft = nullptr;
+        ds.draft_compact = false;
         ds.draft_built = false;
     }
     for (auto & ss : ws.stoch_slots) {
@@ -72,7 +75,7 @@ static void free_dspark_workspace(Inkling2DSparkWorkspace & ws, ggml_backend_t t
         if (ss.alloc_pref) { ggml_gallocr_free(ss.alloc_pref); ss.alloc_pref = nullptr; }
         if (ss.ctx_pref)   { retire_cuda_graph_arena(target_backend, ss.ctx_pref, nullptr, 0); ggml_free(ss.ctx_pref); ss.ctx_pref = nullptr; }
         ss.gf_pref = nullptr; ss.base_logits = nullptr; ss.rnn_ctx = nullptr;
-        ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.built = false;
+        ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.compact = false; ss.built = false;
     }
     if (ws.alloc_rb)    { ggml_gallocr_free(ws.alloc_rb); ws.alloc_rb = nullptr; }
     if (ws.ctx_rb)      { retire_cuda_graph_arena(target_backend, ws.ctx_rb, nullptr, 0); ggml_free(ws.ctx_rb); ws.ctx_rb = nullptr; }
@@ -652,7 +655,9 @@ bool rebase_inkling2_draft_window(Inkling2Cache & cache,
 void free_inkling2_cache(Inkling2Cache & cache) {
     free_inkling2_workspace(cache.decode_ws, cache.target_backend, cache.expert_backend);
     for (auto & ws : cache.verify_ws) free_inkling2_workspace(ws, cache.target_backend, cache.expert_backend);
+    cache.remote_inputs.release();
     free_dspark_workspace(cache.dspark_ws, cache.target_backend);
+    cache.dspark_shortlist.release();
     free_tree_cache(cache.tree, cache.target_backend, cache.expert_backend);
     cache.target_backend = nullptr;
     cache.expert_backend = nullptr;

@@ -265,6 +265,17 @@ void Qwen4ExpBatchEngine::release_device_state() {
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
 }
 
+bool Qwen4ExpBatchEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= slot_count() || slots_.is_active(slot)) return false;
+    slot_live_tokens_[(size_t)slot].clear();
+    slot_live_has_images_[(size_t)slot] = false;
+    slot_live_mtp_valid_[(size_t)slot] = false;
+    if (slot < (int)caches_.size() && caches_[(size_t)slot]) {
+        reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
+    }
+    return true;
+}
+
 void Qwen4ExpBatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int n = slot_count();
@@ -401,6 +412,7 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         MtpState & m = mtp_[(size_t)result.slot];
         m = MtpState{};
         m.live = true;
+        m.vocab_owner = weights_.mtp_vocab_dyn.alloc_owner();
         m.context = (int)prompt.size();
         if (result.slot == mtp_slot_ && verify_width_ == 0) {   // as the single-slot loop starts a request
             mtp_costs_->load(*mtp_width_, m.context);
@@ -664,6 +676,11 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::mtp_step(const StepInput & input) {
         }
     }
     m.pending.tok.push_back(input.token);
+    if (m.vocab_owner != 0 && weights_.mtp_vocab_dyn.owner_id != m.vocab_owner) {
+        qwen4exp_mtp_vocab_reset(backend_, weights_, m.vocab_owner,
+                                 slot.sample_history.data(), (int) slot.sample_history.size());
+        qwen4exp_mtp_vocab_observe(backend_, weights_, m.vocab_owner, &input.token, 1);
+    }
     std::vector<float> logits;
     Qwen4ExpMtpStep step;
     Qwen4ExpStochasticSpec stoch;
@@ -692,6 +709,10 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::mtp_step(const StepInput & input) {
     ggml_backend_synchronize(backend_);
     const Qwen4ExpMtpAcceptance & decision = step.decision;
     const int retained = decision.n_emitted;
+    if (m.vocab_owner != 0 && retained > 0) {
+        qwen4exp_mtp_vocab_observe(backend_, weights_, m.vocab_owner,
+                                   decision.emitted.data(), retained);
+    }
     std::array<int32_t, QWEN4EXP_MTP_MAX_VERIFY> fed{};
     fed[0] = input.token;
     std::copy(decision.emitted.begin(), decision.emitted.begin() + retained - 1, fed.begin() + 1);
@@ -827,6 +848,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::batched_verify_step(const StepPlan 
         draft_pos[(size_t)s] = pending.pos;
     }
     // Every slot's drafts: each slot's first rank, then each later rank once for all slots.
+    qwen4exp_mtp_vocab_restore_canonical(backend_, weights_);
     if (draft_workspace_.size() < (size_t)k) draft_workspace_.resize((size_t)k);
     if (!qwen4exp_mtp_draft_slots(backend_, weights_, caches.data(), draft_tok.data(), draft_h.data(), draft_n.data(),
                                   draft_pos.data(), n, k, draft_workspace_, drafts)) {
@@ -1156,6 +1178,9 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
     }
     if (plan.decode.empty() && plan.prefills.empty()) return result;
     if (mtp_eligible(plan)) return mtp_step(plan.decode[0]);
+    if (plan.decode.size() > 1 || !plan.prefills.empty()) {
+        qwen4exp_mtp_vocab_restore_canonical(backend_, weights_);
+    }
     const int verify_w = batched_verify_width(plan);
     if (const int rows = batched_verify_rows(plan, verify_w)) return batched_verify_step(plan, rows);
     // A step that could have verified drafts: its time and tokens rate the plain mode (spec_arbiter_), once it succeeded.
@@ -1688,6 +1713,9 @@ void Qwen4ExpBatchEngine::retire(int slot) {
                 m.lookup_rounds, m.lookup_drafts, m.lookup_accepted);
         }
         if (slot == mtp_slot_ && verify_width_ == 0) mtp_costs_->store(*mtp_width_, m.context);
+        if (m.vocab_owner != 0 && weights_.mtp_vocab_dyn.owner_id == m.vocab_owner) {
+            qwen4exp_mtp_vocab_restore_canonical(backend_, weights_);
+        }
         m = MtpState{};
     }
     clear_lookahead(slot);   // its next chunk is not coming: cancel/drop lookahead for this slot

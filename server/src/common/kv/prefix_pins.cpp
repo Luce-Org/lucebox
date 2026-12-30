@@ -405,6 +405,34 @@ std::vector<SharedPrefixPin> PrefixPins::expire() {
     return dropped;
 }
 
+bool PrefixPins::prune_files(const std::unordered_set<std::string> & deleted_paths) {
+    if (deleted_paths.empty()) return false;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = pins_.begin(); it != pins_.end();) {
+            const size_t before = it->files.size();
+            it->files.erase(
+                std::remove_if(it->files.begin(), it->files.end(),
+                               [&](const SharedPrefixPin::File & f) {
+                                   return deleted_paths.count(f.path) != 0;
+                               }),
+                it->files.end());
+            if (it->files.size() != before) {
+                changed = true;
+                if (it->files.empty()) {
+                    it = pins_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        if (changed) mark_dirty_locked();
+    }
+    if (changed) (void)save(true);
+    return changed;
+}
+
 std::vector<SharedPrefixPin> PrefixPins::list() const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<SharedPrefixPin> out = pins_;

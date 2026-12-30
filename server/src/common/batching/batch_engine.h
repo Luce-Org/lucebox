@@ -478,6 +478,10 @@ public:
     // Release a slot's KV blocks and mark it free. Safe on failed slots.
     virtual void retire(int slot) = 0;
 
+    // Clear retained warm GPU state for an idle serving slot.
+    // Returns false if `slot` is out of range or currently busy/occupied.
+    virtual bool clear_idle_slot(int slot) { (void)slot; return false; }
+
     // EOS check for scheduler-side stop decisions.
     virtual bool token_is_eos(int32_t token) const = 0;
 

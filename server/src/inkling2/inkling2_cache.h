@@ -5,6 +5,8 @@
 #pragma once
 
 #include "inkling2_internal.h"
+#include "common/pinned_stage.h"
+#include "inkling2_shortlist.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -38,6 +40,7 @@ struct Inkling2GraphWorkspace {
     bool                 verify  = false;
     bool                 split   = false;
     bool                 split_kv = false;
+    bool                 local_saturated = false;
     bool                 capture_taps = false;
 
     // Runtime input tensors (updated via fast async H2D before each replay)
@@ -45,6 +48,7 @@ struct Inkling2GraphWorkspace {
     ggml_tensor * inp_pos    = nullptr; // I32 [T]
     ggml_tensor * inp_meta   = nullptr; // I32 [4]: {pos0, kv_len, 0, kv_len} (SWA & non-split global)
     ggml_tensor * inp_meta_l = nullptr; // I32 [4]: local Split-KV slice {pos0, kv_len, 0, split_pos}
+    ggml_tensor * inp_pos_r  = nullptr; // I32 [T], absolute positions on the peer
     ggml_tensor * inp_meta_r = nullptr; // I32 [4]: remote Split-KV slice {pos0, kv_len, split_pos, kv_len}
 
     // Outputs
@@ -84,6 +88,7 @@ struct Inkling2DSparkDraftSlot {
     ggml_tensor *  draft_out_all    = nullptr; // I32 [draft_n_spec] packed output (1 single D2H readback!)
     int64_t        draft_kv_span = 0;
     int            draft_n_spec  = 0;
+    bool           draft_compact = false;
     bool           draft_built   = false;
 };
 
@@ -120,6 +125,7 @@ struct Inkling2DSparkStochDraftSlot {
     int64_t kv_span = 0;
     int     n_spec  = 0;
     float   temp    = 0.0f;
+    bool    compact = false;
     bool    built   = false;
 };
 
@@ -300,9 +306,13 @@ struct Inkling2Cache {
     ggml_tensor * last_taps_dev = nullptr;
 
     // Cached HIP-graph workspaces
+    // Shared by successive forwards. The scheduler drains both streams
+    // before returning, including on an unsuccessful submission.
+    PinnedStage remote_inputs;
     Inkling2GraphWorkspace decode_ws;
     std::array<Inkling2GraphWorkspace, kInkling2MaxVerify + 1> verify_ws;
     Inkling2DSparkWorkspace dspark_ws;
+    Inkling2DSparkShortlist dspark_shortlist;
     Inkling2TreeCache       tree;
 };
 

@@ -1126,25 +1126,29 @@ struct mmid_gate_extra {
 };
 #define MMID_GATE_MAGIC 0x4D474154u
 
-static bool mmid_grouped_env() {
+static std::pair<bool, bool> mmid_grouped_env_state() {
     // Bit-exact and measured equal-or-faster on small MoE verify batches, so
     // enabled by default on CUDA; LUCE_MMID_GROUPED=0 is the kill switch.
     // HIP (RDNA3/RDNA4) stays opt-in and default-off, but for the formats
     // mmid_grouped_selected names. Generic quantized types
     // have correctness coverage on gfx1151; ROCmFP2/ROCmFP3 are separately
     // enabled by the type mask after platform-specific qualification.
-    static const bool on = []() {
+    static const std::pair<bool, bool> st = []() -> std::pair<bool, bool> {
         const char * e = std::getenv("LUCE_MMID_GROUPED");
         if (e != nullptr) {
-            return e[0] == '1' && e[1] == '\0';
+            return { true, e[0] == '1' && e[1] == '\0' };
         }
 #ifdef GGML_USE_HIP
-        return false;
+        return { false, false };
 #else
-        return true;
+        return { false, true };
 #endif
     }();
-    return on;
+    return st;
+}
+
+static bool mmid_grouped_env() {
+    return mmid_grouped_env_state().second;
 }
 
 static bool mmvq_env_flag(const char * name, bool default_value = false) {
@@ -1153,20 +1157,36 @@ static bool mmvq_env_flag(const char * name, bool default_value = false) {
     return std::strcmp(value, "0") != 0;
 }
 
-static bool mmid_grouped_type_ok(ggml_type type) {
-    // bit0 = Q4_K, bit1 = Q6_K, bit2 = Q4_0/Q8_0/Q5_K,
+static bool mmvq_moe_align_shared_ids() {
+    static const bool enabled = mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_ALIGN_SHARED_IDS");
+    return enabled;
+}
+
+static bool mmvq_moe_kernel_enabled() {
+    static const bool enabled = mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_KERNEL", true);
+    return enabled;
+}
+
+static std::pair<bool, int> mmid_grouped_types_env() {
+    // bit0 = Q4_K, bit1 = Q6_K, bit2 = Q4_0/Q8_0/Q2_K/Q5_K/IQ4_NL,
     // bit3 = Q2_0_ROCMFP2/Q3_0_ROCMFPX, bit4 = ROCmFP4-fast,
-    // bit5 = ROCmFP3 only, bit6 = Q5_0, bit7 = Q4_1/Q5_1 (not in the default mask).
+    // bit5 = ROCmFP3 only, bit6 = Q5_0, bit7 = Q4_1/Q5_1,
+    // bit8 = MXFP4 (bits 7-8 are not in the default CUDA mask).
     // Q5_0 has additional architecture, batch and projection-shape guards
-    // below. LUCE_MMID_GROUPED_TYPES is an experimental override; 7 restores
-    // the policy without Q5_0.
-    static const int mask = []() {
+    // below. LUCE_MMID_GROUPED_TYPES is an explicit override; 0 disables all
+    // grouped types, and 7 restores the CUDA policy without Q5_0.
+    static const std::pair<bool, int> cfg = []() -> std::pair<bool, int> {
         const char * e = std::getenv("LUCE_MMID_GROUPED_TYPES");
         if (e == nullptr || e[0] == '\0') {
-            return 7 | 64;
+            return { false, 7 | 64 };
         }
-        return atoi(e);
+        return { true, atoi(e) };
     }();
+    return cfg;
+}
+
+static bool mmid_grouped_type_ok(ggml_type type) {
+    const int mask = mmid_grouped_types_env().second;
     switch (type) {
         case GGML_TYPE_Q5_0:
             return (mask & 64) != 0;
@@ -1193,6 +1213,8 @@ static bool mmid_grouped_type_ok(ggml_type type) {
             return (mask & (8 | 32)) != 0;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             return (mask & 16) != 0;
+        case GGML_TYPE_MXFP4:
+            return (mask & 256) != 0;
         default:
             return false;
     }
@@ -1222,12 +1244,25 @@ static bool mmid_grouped_arch_ok(int cc) {
 // Q5_1 MMVQ with one warp per row, as the grouped kernel does, so batch-invariant
 // verify still matches decode; RDNA3.0 uses more and is left out.
 static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0) {
-    if (!mmid_grouped_arch_ok(cc) || !mmid_grouped_device_ok()) {
+    if (!mmid_grouped_arch_ok(cc) || !mmid_grouped_device_ok() || mmvq_moe_align_shared_ids()) {
         return false;
     }
-    static const bool env_set = std::getenv("LUCE_MMID_GROUPED") != nullptr;
+    const bool types_env_set = mmid_grouped_types_env().first;
+    const bool env_set = mmid_grouped_env_state().first;
     if (env_set) {
-        return mmid_grouped_env() && mmid_grouped_type_ok(type);
+        if (types_env_set) {
+            return mmid_grouped_env() && mmid_grouped_type_ok(type);
+        }
+        return mmid_grouped_env() && (mmid_grouped_type_ok(type) ||
+#ifdef GGML_USE_HIP
+            (type == GGML_TYPE_MXFP4 && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)))
+#else
+            false
+#endif
+        );
+    }
+    if (types_env_set && !mmid_grouped_type_ok(type)) {
+        return false;
     }
 #ifdef GGML_USE_HIP
     const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
@@ -1236,33 +1271,38 @@ static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0)
         type == GGML_TYPE_Q2_K;
     const bool rdna35_wide_q4k = ncols_dst >= 8 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
         type == GGML_TYPE_Q4_K;
+    const bool mxfp4_grouped = type == GGML_TYPE_MXFP4 && ncols_dst >= 3 &&
+        GGML_CUDA_CC_IS_RDNA3_5(cc);
     return (type == GGML_TYPE_Q5_1 && GGML_CUDA_CC_IS_RDNA3_5(cc)) ||
            ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q8_0) &&
             (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))) ||
-           rdna4_wide_k || rdna4_q2k || rdna35_wide_q4k;
+           mxfp4_grouped || rdna4_wide_k || rdna4_q2k || rdna35_wide_q4k;
 #else
     GGML_UNUSED(ncols_dst);
     return mmid_grouped_type_ok(type);
 #endif
 }
 
-// RDNA4 K-quant MoE grouped routing for T=5..8 (beats ungrouped mul_mat_vec_q_moe by 7-21%
-// across Q4_K, Q5_K down/T>=6 up, and Q6_K while keeping MMVQ batch limit <= 8).
+// RDNA4 K-quant MoE grouped routing for T=3..8 (beats ungrouped mul_mat_vec_q_moe by
+// 8.5-17.7% at T=3..4 on Qwen4 Q4_K/Q6_K and 7-21% at T=5..8 while keeping MMVQ <= 8).
 static bool mmid_grouped_rdna4_k(ggml_type type, int cc, int64_t ncols_dst, int64_t routed_pairs, int64_t ncols_x) {
     if (!GGML_CUDA_CC_IS_RDNA4(cc) || !mmid_grouped_device_ok() ||
-        ncols_dst < 5 || ncols_dst > MMVQ_MAX_BATCH_SIZE ||
+        mmvq_moe_align_shared_ids() || !mmvq_moe_kernel_enabled() ||
+        ncols_dst < 3 || ncols_dst > MMVQ_MAX_BATCH_SIZE ||
         routed_pairs > MMID_GROUPED_MAX_PAIRS) {
         return false;
     }
-    static const bool env_set = std::getenv("LUCE_MMID_GROUPED") != nullptr;
-    if (env_set && !mmid_grouped_env()) {
+    if (mmid_grouped_env_state().first && !mmid_grouped_env()) {
+        return false;
+    }
+    if (mmid_grouped_types_env().first && !mmid_grouped_type_ok(type)) {
         return false;
     }
     if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         return true;
     }
     if (type == GGML_TYPE_Q5_K) {
-        return ncols_x <= 512 || ncols_dst >= 6;
+        return (ncols_dst >= 5 && ncols_x <= 512) || ncols_dst >= 6;
     }
     return false;
 }
@@ -5120,6 +5160,10 @@ static bool mul_mat_vec_q_grouped_dispatch(
             mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_IQ4_NL>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
             return true;
+        case GGML_TYPE_MXFP4:
+            mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_MXFP4>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
+            return true;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             mul_mat_vec_q_moe_grouped_launch<
                 GGML_TYPE_Q4_0_ROCMFP4_FAST>(
@@ -5428,8 +5472,7 @@ static void mul_mat_vec_q_moe_launch(
         const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_COMPACT_MASKED_IDS");
         return e && e[0] == '1' && e[1] == '\0';
     }();
-    static const bool aligned_shared_ids =
-        mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_ALIGN_SHARED_IDS");
+    const bool aligned_shared_ids = mmvq_moe_align_shared_ids();
     static const int configured_rows_per_block = []() {
         const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_ROWS_PER_BLOCK");
         if (!e || !e[0]) return 0;
@@ -7148,10 +7191,10 @@ static bool mmid_grouped_requested(const ggml_tensor * dst, int cc) {
         const char * e = std::getenv("LUCE_MMID_GROUPED");
         return e != nullptr && std::strcmp(e, "0") == 0;
     }();
-    static const bool use_moe_kernel = mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_KERNEL", true);
+    const bool use_moe_kernel = mmvq_moe_kernel_enabled();
     const ggml_tensor * src0 = dst->src[0];
     const int64_t ncols_dst = dst->ne[2];
-    if (switched_off || !use_moe_kernel || !ggml_cuda_mmvq_batch_invariant() ||
+    if (switched_off || !use_moe_kernel || mmvq_moe_align_shared_ids() || !ggml_cuda_mmvq_batch_invariant() ||
         src0->type != GGML_TYPE_Q2_0_ROCMFP2 || src0->ne[1] % 4 != 0 ||
         ncols_dst < 2 || dst->ne[1]*ncols_dst > MMID_GROUPED_MAX_PAIRS || !mmid_grouped_arch_ok(cc)) {
         return false;
@@ -7215,11 +7258,11 @@ static bool mmid_grouped_matches_decode(const ggml_tensor * src0, int cc) {
 }
 
 bool ggml_cuda_mmvq_mmid_grouped_for(const ggml_tensor * mul_mat_id, int cc) {
-    return (ggml_cuda_mmvq_mmid_grouped_enabled(mul_mat_id->src[0]->type, cc, mul_mat_id->ne[2],
-                                                mul_mat_id->ne[1]*mul_mat_id->ne[2]) &&
+    return ((ggml_cuda_mmvq_mmid_grouped_enabled(mul_mat_id->src[0]->type, cc, mul_mat_id->ne[2],
+                                                 mul_mat_id->ne[1]*mul_mat_id->ne[2]) ||
+             mmid_grouped_rdna4_k(mul_mat_id->src[0]->type, cc, mul_mat_id->ne[2],
+                                  mul_mat_id->ne[1]*mul_mat_id->ne[2], mul_mat_id->src[0]->ne[0])) &&
             mmid_grouped_matches_decode(mul_mat_id->src[0], cc)) ||
-           mmid_grouped_rdna4_k(mul_mat_id->src[0]->type, cc, mul_mat_id->ne[2],
-                                mul_mat_id->ne[1]*mul_mat_id->ne[2], mul_mat_id->src[0]->ne[0]) ||
            mmid_grouped_requested(mul_mat_id, cc);
 }
 
@@ -7271,8 +7314,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_ids = ids != nullptr;
 
-    static const bool use_moe_kernel =
-        mmvq_env_flag("LUCE_CUDA_MMVQ_MOE_KERNEL", true);
+    const bool use_moe_kernel = mmvq_moe_kernel_enabled();
 
     // RDNA4 short expert rows (mmvq_rdna4_moe_short_rows) and gfx1151 Q4_K (mmvq_gfx1151_q4k_moe): the MoE kernel
     // for every width; batches wider than its per-type width run as consecutive token groups, each token's
@@ -8424,9 +8466,9 @@ void ggml_cuda_mul_mat_vec_q(
         fusion_local.gate == nullptr && fusion_local.x_bias == nullptr && fusion_local.gate_bias == nullptr &&
         mmid_grouped_env() && mmid_grouped_type_ok(src0->type) && mmid_grouped_device_ok();
     if (ids && (q5_grouped ||
-                (ggml_cuda_mmvq_mmid_grouped_enabled(src0->type, cc, ncols_dst, nchannels_dst*ncols_dst) &&
+                ((ggml_cuda_mmvq_mmid_grouped_enabled(src0->type, cc, ncols_dst, nchannels_dst*ncols_dst) ||
+                  mmid_grouped_rdna4_k(src0->type, cc, ncols_dst, nchannels_dst*ncols_dst, ne00)) &&
                  mmid_grouped_matches_decode(src0, cc)) ||
-                mmid_grouped_rdna4_k(src0->type, cc, ncols_dst, nchannels_dst*ncols_dst, ne00) ||
                 mmid_grouped_requested(dst, cc))) {
         // Batches above MMID_GROUPED_MAX_PAIRS fall through to the legacy
         // per-expert kernel instead of aborting the request.

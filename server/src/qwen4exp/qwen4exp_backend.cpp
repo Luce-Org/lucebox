@@ -1766,7 +1766,15 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     const auto t_dec0 = std::chrono::steady_clock::now();
     int32_t next = sample(logits.data());
     bool more = req.n_gen > 0 && commit(next);
-    if (mtp) mtp_pending.tok.assign(1, next);
+    const uint64_t vocab_owner = (mtp && spec && more) ? weights_.mtp_vocab_dyn.alloc_owner() : 0;
+    if (mtp) {
+        mtp_pending.tok.assign(1, next);
+        if (vocab_owner != 0) {
+            qwen4exp_mtp_vocab_reset(backend_, weights_, vocab_owner,
+                                     req.prompt.data(), (int) req.prompt.size());
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner, &next, 1);
+        }
+    }
     if (use_lookup) {   // the sequence so far: the prompt and the next input
         lookup_.reset();
         lookup_.append(history.data(), history.size());
@@ -1843,6 +1851,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         accepted += step.decision.n_accepted;
         draft_s += step.draft_s;
         const int retained = step.decision.n_emitted;
+        if (vocab_owner != 0 && more && retained > 0) {
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner,
+                                       step.decision.emitted.data(), retained);
+        }
         next = step.decision.emitted[retained - 1];
         if (rows == Qwen4ExpRows::all) {
             logits_.assign(logits.begin() + (size_t) (retained - 1) * weights_.n_vocab,

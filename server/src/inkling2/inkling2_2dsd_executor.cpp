@@ -61,7 +61,6 @@ struct TreeNode {
 
     int32_t  readouts[5]    = { -1, -1, -1, -1, -1 }; // indexed by depth 1..R
     bool     has_readout[5] = {};
-    bool     has_sample_r   = false;
     Inkling2TwoDSDDepthRSample sample_r;
     std::unordered_map<int32_t, int> children; // token -> child node id
     std::vector<int> frozen_suffix;            // node ids starting at this frozen head
@@ -318,9 +317,20 @@ struct TrieState {
         while (nodes.at(cursor_id).depth == cfg.R) {
             const int cur_id = cursor_id;
             const auto & cur = nodes.at(cur_id);
-            int32_t emit_tok = (sampler && sampler->sample && cur.has_sample_r)
-                ? sampler->sample(cur.sample_r, cur.readout_at(cfg.R))
-                : cur.readout_at(cfg.R);
+            // Speculative tree and AR both sample the target once. The trie is only
+            // an index of already computed continuations for that draw.
+            int32_t emit_tok = cur.readout_at(cfg.R);
+            if (sampler) {
+                if (!sampler->sample || (cur.sample_r.probs.empty() && cur.sample_r.logits.empty())) {
+                    error = "inkling2_2dsd: missing depth-R sampling payload";
+                    return false;
+                }
+                emit_tok = sampler->sample(cur.sample_r, cur.position + 1);
+            }
+            if (emit_tok < 0) {
+                error = "inkling2_2dsd: invalid target readout";
+                return false;
+            }
             const bool more = on_commit(emit_tok);
 
             int chosen_id = -1;
@@ -368,6 +378,7 @@ struct TrieState {
             }
             if (is_bonus) {
                 queue_anchor(chosen_id, cfg.R);
+                break; // No more draws until this new anchor has been evaluated.
             }
         }
 
@@ -593,14 +604,21 @@ bool Inkling2TwoDSDSession::apply_step_and_verify(
     for (int nid : active_ids) {
         trie.nodes.at(nid).depth += 1;
     }
+    if (readout_rows.size() != readout_argmax.size()) {
+        error = "inkling2_2dsd: inconsistent readout lengths";
+        return false;
+    }
     for (size_t i = 0; i < readout_rows.size(); ++i) {
+        if ((size_t) readout_rows[i] >= active_ids.size()) {
+            error = "inkling2_2dsd: invalid readout row";
+            return false;
+        }
         const int nid = active_ids[readout_rows[i]];
         auto & nd = trie.nodes.at(nid);
         nd.readouts[nd.depth]    = readout_argmax[i];
         nd.has_readout[nd.depth] = true;
         if (nd.depth == trie.cfg.R && trie.sampler && trie.sampler->capture) {
             trie.sampler->capture((int) i, nd.sample_r);
-            nd.has_sample_r = true;
         }
     }
     if (!trie.run_verify(on_commit, stopped, error)) return false;
@@ -665,7 +683,7 @@ bool inkling2_2dsd_run(
         std::string & error) {
     stats = {};
     if (max_new <= 0) return true;
-    if (cfg.R < 1 || cfg.R > 30 || cfg.d1 < 1 || cfg.d1 > cfg.R ||
+    if (cfg.R < 1 || cfg.R > 4 || cfg.d1 < 1 || cfg.d1 > cfg.R ||
         (cfg.stage != Inkling2TwoDSDStage::Stage1 && (cfg.d2 <= cfg.d1 || cfg.d2 >= cfg.R))) {
         error = "inkling2_2dsd: invalid depth config";
         return false;

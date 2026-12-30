@@ -260,7 +260,7 @@ struct Builder {
 
     bool layer_uses_expert_device(const NemoChonkLayer & L, int il) const {
         if (!w.expert_backend) return false;
-        if (T > 1 &&
+        if (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
             L.ffn_up_exps_prefill_expert != nullptr && L.ffn_down_exps_prefill_expert != nullptr) return true;
         if (L.ffn_up_exps_expert != nullptr && L.ffn_down_exps_expert != nullptr) return true;
         if (il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]) return true;
@@ -270,7 +270,7 @@ struct Builder {
     MoeLaunch launch_moe_routed(ggml_tensor * routed, const NemoChonkLayer & L, int il) {
         const int n_used = w.n_expert_used;
         const int dim = w.moe_latent_size;
-        const bool use_prefill_tp = (T > 1 &&
+        const bool use_prefill_tp = (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
                                      L.ffn_up_exps_prefill_target != nullptr &&
                                      L.ffn_down_exps_prefill_target != nullptr &&
                                      L.ffn_up_exps_prefill_expert != nullptr &&
@@ -1014,6 +1014,9 @@ constexpr int kStableKindMtpKv = 17;
 constexpr int kStableKindMtpChain = 18;
 constexpr int kStableKindMtpDraftTop = 19;
 constexpr int kStableKindVerify2 = 20;
+constexpr int kStableKindMtpDraftShort = 21;
+constexpr int kStableKindMtpDraftTopShort = 22;
+constexpr int kStableKindMtpChainShort = 23;
 
 NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kind, int a, int b,
                                                  ggml_backend_t target_backend,
@@ -1211,6 +1214,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             expert_nodes.push_back(logits_expert);
             const int64_t lrows = (all_logits && n_tokens > 1) ? (int64_t) n_tokens : 1;
             if (greedy_only) {
+                ggml_set_output(logits_expert);
                 best_expert = ggml_argmax(ctx, logits_expert);
                 ggml_set_output(best_expert);
                 expert_nodes.push_back(best_expert);
@@ -1244,6 +1248,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             logits = ggml_mul_mat(ctx, w.output_target, in_t);
             ggml_set_name(logits, all_logits ? "logits_all_target" : "logits_target");
             if (greedy_only) {
+                ggml_set_output(logits);
                 best_target = ggml_argmax(ctx, logits);
                 ggml_set_output(best_target);
                 ggml_tensor * lt_col = (lrows > 1)
@@ -1281,6 +1286,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             }
             const int64_t lrows = (all_logits && n_tokens > 1) ? (int64_t) n_tokens : 1;
             if (greedy_only) {
+                ggml_set_output(logits);
                 best_target = ggml_argmax(ctx, logits);
                 ggml_set_output(best_target);
                 ggml_build_forward_expand(gf, best_target);
@@ -1478,13 +1484,14 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         w.hot->tick(target_backend, w, stable ? 0 : n_tokens);
     }
 
-    // Ephemeral prefill graphs are freed right after compute, so keep them
-    // out of the backend CUDA/HIP graph cache. Stable reused graphs have
+    // Ephemeral prefill/un-cached graphs are freed right after compute, so keep
+    // them out of the backend CUDA/HIP graph cache. Stable cached graphs have
     // immutable tensor layouts and non-zero split/graph UIDs, so skip
     // per-node property re-validation on replay.
+    const bool graph_safe = direct || split_cached;
     const ScopedCudaGraphOverrides graph_overrides(
-        /*disable_graphs=*/!stable, /*mmvq_max_ncols=*/0,
-        /*skip_property_check=*/stable && reuse);
+        /*disable_graphs=*/!graph_safe, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/graph_safe && reuse);
     const bool prev_invariant = ggml_backend_cuda_set_mmvq_batch_invariant(verify);
     ggml_status status = GGML_STATUS_FAILED;
     const void * pinned_logits = nullptr;
@@ -1597,6 +1604,8 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             std::memcpy(out_greedy_tok, id_t.data(), sizeof(int32_t) * logit_rows);
         }
         out_logits.clear();
+        if (out_logits_tensor) *out_logits_tensor = logits;
+        if (out_logits_expert_tensor) *out_logits_expert_tensor = logits_expert;
     } else if (want_top_k) {
         const size_t k_cnt = (size_t) top_k;
         const bool has_exp = (top_ids_expert != nullptr && top_vals_expert != nullptr);
@@ -1825,6 +1834,7 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
             logits_expert = ggml_mul_mat(ctx, w.output_expert, x);
             expert_nodes.push_back(logits_expert);
             if (greedy_only) {
+                ggml_set_output(logits_expert);
                 best_expert = ggml_argmax(ctx, logits_expert);
                 ggml_set_output(best_expert);
                 expert_nodes.push_back(best_expert);
@@ -1998,8 +2008,10 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
         ggml_backend_tensor_set(pos_idx1, p1_arr, 0, pos_b);
     }
 
+    const bool graph_safe = direct || split_cached;
     const ScopedCudaGraphOverrides graph_overrides(
-        /*disable_graphs=*/false, /*mmvq_max_ncols=*/0, /*skip_property_check=*/reuse,
+        /*disable_graphs=*/!graph_safe, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/graph_safe && reuse,
         /*ds4_mix_mmv_max_tokens=*/0, /*mmvq_batch_invariant=*/true,
         /*mmvq_invariant_max_ncols=*/std::max(8, T));
     ggml_status status = GGML_STATUS_FAILED;
@@ -2295,9 +2307,15 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     const NemoChonkLayer & L = M.layer;
     const bool dbg = nemochonk_mtp_debug_enabled();
     const bool want_top = (top_k > 0 && top_k < w.n_vocab && out_top_ids != nullptr && out_top_vals != nullptr);
+    const bool use_short = cache.draft_short_active && cache.draft_short_w != nullptr &&
+        !dbg && out_logits_opt == nullptr &&
+        (!want_top || top_k < (int) cache.draft_short_l2g.size());
 
+    const int draft_kind = want_top
+        ? (use_short ? kStableKindMtpDraftTopShort : kStableKindMtpDraftTop)
+        : (use_short ? kStableKindMtpDraftShort : kStableKindMtpDraft);
     NemochonkCache::StableCtx * se = acquire_stable_entry(
-        cache, want_top ? kStableKindMtpDraftTop : kStableKindMtpDraft,
+        cache, draft_kind,
         want_top ? top_k : 1, kv_pad, target_backend, expert_backend);
     if (!se) return false;
     bool reuse = false;
@@ -2378,9 +2396,10 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     }
     ggml_set_name(normed, "mtp_hidden");
     ggml_set_output(normed);
-    logits = ggml_mul_mat(ctx, M.draft_output ? M.draft_output : w.output, normed);
+    ggml_tensor * draft_head_w = use_short ? cache.draft_short_w : (M.draft_output ? M.draft_output : w.output);
+    logits = ggml_mul_mat(ctx, draft_head_w, normed);
     ggml_set_name(logits, "mtp_logits");
-    ggml_set_output(logits);
+    if (!use_short) ggml_set_output(logits);
     best = ggml_argmax(ctx, logits);
     ggml_tensor * best_f = ggml_cast(ctx, best, GGML_TYPE_F32);
     out_pack = ggml_concat(ctx, normed, best_f, 0);
@@ -2472,7 +2491,7 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     const void * pinned_top_vals = nullptr;
     {
         const ScopedCudaGraphOverrides draft_overrides(
-            /*disable_graphs=*/false, /*mmvq_max_ncols=*/0, /*skip_property_check=*/direct && reuse);
+            /*disable_graphs=*/!direct, /*mmvq_max_ncols=*/0, /*skip_property_check=*/direct && reuse);
         if (use_pinned) {
             cache.io_stage.reset();
             cache.io_stage.set(target_backend, in_all, all_in.data(), 0, in_bytes);
@@ -2515,7 +2534,16 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
     }
     out_hidden.resize((size_t) w.n_embd);
     std::memcpy(out_hidden.data(), pack.data(), sizeof(float) * (size_t) w.n_embd);
-    out_best = (int32_t) std::llround(pack[(size_t) w.n_embd]);
+    int32_t raw_best = (int32_t) std::llround(pack[(size_t) w.n_embd]);
+    if (use_short) {
+        if (raw_best < 0 || raw_best >= (int32_t) cache.draft_short_l2g.size()) {
+            set_last_error("nemochonk: shortlist draft best id out of range");
+            return false;
+        }
+        out_best = cache.draft_short_l2g[(size_t) raw_best];
+    } else {
+        out_best = raw_best;
+    }
     if (want_top) {
         out_top_ids->resize((size_t) top_k);
         out_top_vals->resize((size_t) top_k);
@@ -2523,6 +2551,17 @@ bool nemochonk_mtp_draft(ggml_backend_t target_backend,
         else ggml_backend_tensor_get(top_ids, out_top_ids->data(), 0, top_id_bytes);
         if (pinned_top_vals) std::memcpy(out_top_vals->data(), pinned_top_vals, top_val_bytes);
         else ggml_backend_tensor_get(top_vals, out_top_vals->data(), 0, top_val_bytes);
+        if (use_short) {
+            const int32_t map_n = (int32_t) cache.draft_short_l2g.size();
+            for (int ti = 0; ti < top_k; ++ti) {
+                const int32_t lid = (*out_top_ids)[(size_t) ti];
+                if (lid < 0 || lid >= map_n) {
+                    set_last_error("nemochonk: shortlist draft top-k id out of range");
+                    return false;
+                }
+                (*out_top_ids)[(size_t) ti] = cache.draft_short_l2g[(size_t) lid];
+            }
+        }
     }
     if (out_logits_opt) {
         out_logits_opt->resize((size_t) w.n_vocab);
@@ -2561,8 +2600,12 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
     const NemoChonkMtpWeights & M = w.mtp;
     const NemoChonkLayer & L = M.layer;
 
+    const bool use_short = cache.draft_short_active &&
+        cache.draft_short_w != nullptr && cache.draft_short_map != nullptr;
+
     NemochonkCache::StableCtx * se = acquire_stable_entry(
-        cache, kStableKindMtpChain, k, kv_pad, target_backend, expert_backend);
+        cache, use_short ? kStableKindMtpChainShort : kStableKindMtpChain,
+        k, kv_pad, target_backend, expert_backend);
     if (!se) return false;
     ggml_context * ctx = se->ctx;
     ggml_cgraph * gf = nullptr;
@@ -2586,7 +2629,9 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
         const size_t embd_b = (size_t) w.n_embd * sizeof(float);
         ggml_tensor * cur_embed = ggml_view_2d(ctx, in_all, w.n_embd, 1, embd_b, 0);
         ggml_tensor * cur_hidden = ggml_view_2d(ctx, in_all, w.n_embd, 1, embd_b, embd_b);
-        ggml_tensor * draft_out_w = M.draft_output ? M.draft_output : w.output;
+        ggml_tensor * draft_out_w = use_short
+            ? cache.draft_short_w
+            : (M.draft_output ? M.draft_output : w.output);
 
         ggml_tensor * bests[NEMOCHONK_MTP_MAX_DEPTH] = {};
         for (int step = 0; step < k; ++step) {
@@ -2620,7 +2665,11 @@ bool nemochonk_mtp_draft_chain(ggml_backend_t target_backend,
             normed = ggml_mul(ctx, normed, M.shared_head_norm);
 
             ggml_tensor * logits = ggml_mul_mat(ctx, draft_out_w, normed);
-            bests[step] = ggml_argmax(ctx, logits);
+            ggml_tensor * best_step = ggml_argmax(ctx, logits);
+            if (use_short) {
+                best_step = ggml_reshape_1d(ctx, ggml_get_rows(ctx, cache.draft_short_map, best_step), 1);
+            }
+            bests[step] = best_step;
             if (step + 1 < k) {
                 cur_embed = ggml_get_rows(ctx, w.tok_embd_gpu, bests[step]);
                 cur_hidden = normed;

@@ -1341,6 +1341,9 @@ struct ggml_cuda_graph {
     // this key was followed directly by a flush of copies from its context that one tail launch can carry, so the
     // next capture appends the tail (a copy kernel node and an external event record node); tail_node is that copy
     // node in the graph the instance was made from, tail_descs / tail_n what it copies now.
+    // A late join requires a plain executable even when the same graph
+    // key previously carried a copy kernel and an external event.
+    bool early_submit = false;
     bool tail_seen = false;
     cudaGraphNode_t tail_node = nullptr;
     int tail_n = -1;
@@ -1528,8 +1531,8 @@ struct ggml_backend_cuda_context {
     long long hold_ticks_per_us = 0;
     cudaEvent_t hold_event = nullptr;   // recorded before the latest hold
     bool copy_tail = false;   // hops from this context may join its captured graphs (ggml_backend_cuda_set_copy_tail)
-    // A captured graph whose launch (and, while capturing, whose end of capture)
-    // waits for the next flush of copies from this context, so the copies and the event record join the graph.
+    // Capture is closed before returning to the scheduler. Only launch may
+    // be deferred. Early producer captures have no tail at all.
     bool tail_deferred = false;
     bool tail_capturing = false;
     ggml_cuda_graph * tail_graph = nullptr;

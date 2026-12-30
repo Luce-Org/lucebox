@@ -15,6 +15,10 @@ namespace luce::common {
 
 class PinnedTransfer;
 
+constexpr int kNemochonkDraftShortVocab = 32768;
+constexpr int kNemochonkDraftShortBase  = 28672;
+constexpr int kNemochonkDraftShortRing  = kNemochonkDraftShortVocab - kNemochonkDraftShortBase;
+
 struct NemochonkCache {
     int max_ctx = 0;
     int max_ctx_pad = 0;
@@ -97,6 +101,25 @@ struct NemochonkCache {
     PinnedStage io_stage_expert;         // pinned host staging for expert-side LM head logits
     // Which graph a scheduler is currently allocated for (to reuse allocations).
     std::unordered_map<const void *, const void *> sched_current;
+
+    // Optional request-local 32K Q4_0 draft shortlist (54 MiB: fits in R9700 64 MiB
+    // Infinity Cache and cuts Strix Halo draft head traffic 8x, 100% lossless since
+    // target verify always runs the full exact vocabulary).
+    ggml_context *        draft_short_ctx = nullptr;
+    ggml_backend_buffer_t draft_short_buf = nullptr;
+    ggml_tensor *         draft_short_w   = nullptr;  // Q4_0 [n_embd, kNemochonkDraftShortVocab]
+    ggml_tensor *         draft_short_map = nullptr;  // I32  [1, kNemochonkDraftShortVocab]
+    std::vector<int32_t>  draft_short_orig;           // canonical Anti-Cone global ID per local slot
+    std::vector<int32_t>  draft_short_l2g;            // local -> global token ID
+    std::vector<int32_t>  draft_short_g2l;            // global -> local slot (-1 if absent)
+    std::vector<int32_t>  draft_short_dirty;          // dynamic ring slots mutated in current request
+    std::vector<uint8_t>  draft_short_dirty_mark;     // dedup bit per dynamic ring slot
+    int                   draft_short_ring_head = 0;
+    bool                  draft_short_init_attempted = false;
+    bool                  draft_short_base_ready = false;
+    bool                  draft_short_active = false;
+    int                   draft_short_obs = 0;
+    double                draft_short_miss_ema = 0.0;
 };
 
 struct NemochonkSnapshot {
@@ -134,6 +157,20 @@ void clear_nemochonk_stable_graphs(NemochonkCache & c,
                                    ggml_backend_t expert_backend = nullptr);
 void free_nemochonk_cache(NemochonkCache & c,
                           ggml_backend_t expert_backend = nullptr);
+
+// Request-local dynamic hot-vocab Q4_0 MTP draft shortlist lifecycle.
+// Reset on prefill/restore (restoring any dirty dynamic slots for strict
+// request isolation and warming prompt tokens >= base); observe verified
+// target winners after each step to admit missed tokens asynchronously and
+// fall back to full draft_output if an OOD stream sustains >10% miss rate.
+void nemochonk_draft_shortlist_reset(NemochonkCache & cache,
+                                     const NemoChonkWeights & w,
+                                     const int32_t * prompt_tokens,
+                                     int n_prompt);
+void nemochonk_draft_shortlist_observe(NemochonkCache & cache,
+                                       const NemoChonkWeights & w,
+                                       const int32_t * emitted_tokens,
+                                       int n_emitted);
 
 // Snapshots are compact, row-sized, and disk-layout-invariant: variable lengths
 // live solely in ne[1] (min 1 zeroed placeholder row), and the exact same tensor

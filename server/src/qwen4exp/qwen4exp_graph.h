@@ -238,6 +238,15 @@ bool qwen4exp_mtp_catch_up(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
                            int max_rows = std::numeric_limits<int>::max(),
                            const float * emb_override = nullptr);
 
+// Request-local dynamic 32K MTP draft shortlist lifecycle (solo serving warms
+// prompt + online missed target winners into the 4K ring; concurrent batched
+// serving restores the canonical immutable ring).
+void qwen4exp_mtp_vocab_restore_canonical(ggml_backend_t backend, const Qwen4ExpWeights & w);
+void qwen4exp_mtp_vocab_reset(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                              uint64_t owner_id, const int32_t * prompt_tokens, int n_prompt);
+void qwen4exp_mtp_vocab_observe(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                                uint64_t owner_id, const int32_t * emitted_tokens, int n_emitted);
+
 // How qwen4exp_mtp_step hands the verified logits rows to sample_row (Qwen4ExpRowOutputs).
 enum class Qwen4ExpRows {
     all,      // every row read back after the forward; `logits` holds them all

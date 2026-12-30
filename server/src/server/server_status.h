@@ -637,6 +637,10 @@ struct ClientRequestGuard {
     ClientRequestGuard(ServerStatus & s, bool bg) : status(s), background(bg) {
         status.note_client_request_start(background);
     }
+    ClientRequestGuard(const ClientRequestGuard &) = delete;
+    ClientRequestGuard & operator=(const ClientRequestGuard &) = delete;
+    ClientRequestGuard(ClientRequestGuard &&) = delete;
+    ClientRequestGuard & operator=(ClientRequestGuard &&) = delete;
     ~ClientRequestGuard() {
         status.note_client_request_end(background);
     }

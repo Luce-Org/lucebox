@@ -14,10 +14,12 @@
 #include "inkling2_graph.h"
 #include "inkling2_top_cands.h"
 
+#include "common/anticone_vocab.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/sampled_verify.h"
 #include "common/step_graph.h"
 #include "ggml-cuda.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -76,12 +78,18 @@ static void inkling2_clip_qr_rel_table(
         ggml_tensor * pos_buf, ggml_tensor * rel_bias, ggml_tensor * sink,
         int head_dim, int d_rel, int n_head,
         float q_thresh, float r_thresh, float eps, int log_floor, float log_alpha,
-        ggml_tensor ** out_q, ggml_tensor ** out_rt) {
+        ggml_tensor ** out_q, ggml_tensor ** out_rt,
+        ggml_tensor ** out_factors = nullptr, bool saturated = false) {
     const int64_t rel_extent = rel_bias->ne[1];
     const int64_t T = q_raw->ne[1];
     const int64_t q_elems  = (int64_t) head_dim * n_head * T;
-    const int64_t rt_elems = (rel_extent + 1) * n_head * T;
-    ggml_tensor * buf = ggml_new_tensor_1d(c, GGML_TYPE_F32, q_elems + rt_elems);
+    // Packed F32 layout is Q, optional full local table, then optional
+    // clipped R and negative sink planes. Only the last two cross the link
+    // for the remote bias calculation. Extent zero addresses just -sink.
+    GGML_ASSERT(!saturated || out_factors);
+    const int64_t rt_elems = saturated ? 0 : (rel_extent + 1) * n_head * T;
+    const int64_t factors = out_factors ? (int64_t) (d_rel + 1) * n_head * T : 0;
+    ggml_tensor * buf = ggml_new_tensor_1d(c, GGML_TYPE_F32, q_elems + rt_elems + factors);
     buf->op = GGML_OP_INKLING2_OP;
     buf->src[0] = q_raw;
     buf->src[1] = q_clip_w;
@@ -99,16 +107,19 @@ static void inkling2_clip_qr_rel_table(
     set_op_f32(buf, 6, eps);
     set_op_i32(buf, 7, log_floor);
     set_op_f32(buf, 8, log_alpha);
+    set_op_i32(buf, 9, saturated ? 2 : out_factors ? 1 : 0);
 
     *out_q = ggml_view_3d(
         c, buf, head_dim, n_head, T,
         (size_t) head_dim * sizeof(float),
         (size_t) head_dim * n_head * sizeof(float), 0);
-    *out_rt = ggml_view_3d(
-        c, buf, rel_extent + 1, n_head, T,
-        (size_t) (rel_extent + 1) * sizeof(float),
-        (size_t) (rel_extent + 1) * n_head * sizeof(float),
-        (size_t) q_elems * sizeof(float));
+    if (out_factors) {
+        *out_factors = ggml_view_1d(c, buf, factors, (q_elems + rt_elems) * sizeof(float));
+    }
+    const int64_t rows = saturated ? 1 : rel_extent + 1;
+    const int64_t offset = saturated ? q_elems + (int64_t) d_rel * n_head * T : q_elems;
+    *out_rt = ggml_view_3d(c, buf, rows, n_head, T, rows * sizeof(float),
+                           rows * n_head * sizeof(float), offset * sizeof(float));
 }
 
 // Fused K+V SConv + K-clip/V-RMSNorm + Direct KV Cache Write in 1 launch (subop 27, SWA layers)!
@@ -285,12 +296,14 @@ static bool build_inkling2_target_graph(
         bool verify,
         bool use_split,
         bool use_split_kv,
+        bool local_saturated,
         bool capture_taps) {
     free_inkling2_workspace(ws, target_backend, w.expert_backend);
     ws.n_tokens     = n_tokens;
     ws.verify       = verify;
     ws.split        = use_split;
     ws.split_kv     = use_split_kv;
+    ws.local_saturated = local_saturated;
     ws.capture_taps = capture_taps;
 
     const size_t max_nodes = 16384 + inkling2_lora_extra_nodes(w, w.n_passes);
@@ -301,6 +314,7 @@ static bool build_inkling2_target_graph(
 
     ggml_context * c = ws.ctx;
     ggml_cgraph * gf = ggml_new_graph_custom(c, max_nodes, false);
+    if (!use_split && (n_tokens == 1 || verify)) gf->uid = ggml_graph_next_uid();
     ws.gf = gf;
 
     ws.inp_tokens = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_tokens);
@@ -310,6 +324,8 @@ static bool build_inkling2_target_graph(
     ggml_set_input(ws.inp_pos);
     ggml_set_input(ws.inp_meta);
     if (use_split_kv) {
+        ws.inp_pos_r = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(ws.inp_pos_r);
         ws.inp_meta_l = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4);
         ws.inp_meta_r = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4);
         ggml_set_input(ws.inp_meta_l);
@@ -507,33 +523,50 @@ static bool build_inkling2_target_graph(
         // Fused Q-clip + R-clip + inline relative-position table in ONE launch (-48 launches/step!)
         ggml_tensor * Q = nullptr;
         ggml_tensor * rel_table = nullptr;
+        const int gidx = w.slot_to_global_idx[il];
+        const bool remote = !L.is_swa && use_split_kv && gidx >= 0 && cache.remote_k[gidx];
+        auto * peer_bias = remote && w.expert_ctx && w.d_rel == 16
+            ? ggml_get_tensor(w.expert_ctx, L.attn_rel_bias->name) : nullptr;
+        ggml_tensor * factors = nullptr;
         inkling2_clip_qr_rel_table(
             c, Q_raw, L.attn_q_clip, R_raw, L.attn_rel_clip,
             L.is_swa ? nullptr : ws.inp_pos, L.attn_rel_bias, Sink,
             D, w.d_rel, Hq, w.qk_clip, w.rel_clip, w.rms_eps,
             L.is_swa ? 0 : w.log_scale_floor, L.is_swa ? 0.0f : w.log_scale_alpha,
-            &Q, &rel_table);
+            &Q, &rel_table, peer_bias ? &factors : nullptr, peer_bias && local_saturated);
 
         // K/V causal short conv + K-clip/V-RMSNorm + direct KV cache write + Inline Relative-Bias Attention
         const int swa = L.is_swa ? w.swa_window : 0;
-        const int gidx = w.slot_to_global_idx[il];
         ggml_tensor * attn_out = nullptr;
 
-        if (!L.is_swa && use_split_kv && gidx >= 0 && cache.remote_backend && cache.remote_k[gidx]) {
+        if (remote) {
             ggml_tensor * K_conv = ggml_inkling2_sconv(
                 c, K_raw, L.attn_k_conv, state_live, state_dst, k_dyn, 0, D, write_mode);
             ggml_tensor * V_conv = ggml_inkling2_sconv(
                 c, V_raw, L.attn_v_conv, state_live, state_dst, v_dyn, kv_sz, D, write_mode);
-            // Dual-GPU Split-KV Global Attention:
-            // Target holds [0, remote_split_pos) (with zero-sink); Remote holds [remote_split_pos, max_ctx).
+            // Finish the common prefix once before either partial. In
+            // particular, both writes consume the same causal convolutions.
+            ggml_build_forward_expand(gf, Q);
+            ggml_build_forward_expand(gf, K_conv);
+            ggml_build_forward_expand(gf, V_conv);
+            ggml_tensor * peer_table = rel_table;
+            if (peer_bias) {
+                peer_table = ggml_new_tensor_3d(c, GGML_TYPE_F32, w.rel_extent + 1, Hq, n_tokens);
+                peer_table->op = GGML_OP_INKLING2_OP;
+                peer_table->src[0] = factors;
+                peer_table->src[1] = peer_bias;
+                set_op_i32(peer_table, 0, 47);
+                ws.expert_nodes.push_back(peer_table);
+            }
             ggml_tensor * k_dep_r = ggml_inkling2_kv_write(
-                c, K_conv, cache.remote_k[gidx], ws.inp_pos, D, Hk, 0, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
+                c, K_conv, cache.remote_k[gidx], ws.inp_pos_r, D, Hk, 0, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
             ggml_tensor * v_dep_r = ggml_inkling2_kv_write(
-                c, V_conv, cache.remote_v[gidx], ws.inp_pos, D, Hk, 1, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
+                c, V_conv, cache.remote_v[gidx], ws.inp_pos_r, D, Hk, 1, -cache.remote_split_pos, w.qk_clip, w.rms_eps);
             ggml_tensor * part_r = ggml_inkling2_attn_rel(
-                c, Q, cache.remote_k[gidx], cache.remote_v[gidx], rel_table, ws.inp_meta_r,
+                c, Q, cache.remote_k[gidx], cache.remote_v[gidx], peer_table, ws.inp_meta_r,
                 k_dep_r, v_dep_r, nullptr, 0, w.rel_extent, /*partial=*/1, /*include_sink=*/0);
             ws.expert_nodes.insert(ws.expert_nodes.end(), {k_dep_r, v_dep_r, part_r});
+            ggml_build_forward_expand(gf, part_r);
 
             ggml_tensor * k_dep_l = ggml_inkling2_kv_write(
                 c, K_conv, cache.k_cache[il], ws.inp_pos, D, Hk, 0, 0, w.qk_clip, w.rms_eps);
@@ -541,7 +574,9 @@ static bool build_inkling2_target_graph(
                 c, V_conv, cache.v_cache[il], ws.inp_pos, D, Hk, 1, 0, w.qk_clip, w.rms_eps);
             ggml_tensor * part_l = ggml_inkling2_attn_rel(
                 c, Q, cache.k_cache[il], cache.v_cache[il], rel_table, ws.inp_meta_l,
-                k_dep_l, v_dep_l, nullptr, 0, w.rel_extent, /*partial=*/1, /*include_sink=*/1);
+                k_dep_l, v_dep_l, nullptr, 0, peer_bias && local_saturated ? 0 : w.rel_extent,
+                /*partial=*/1, /*include_sink=*/1);
+            ggml_build_forward_expand(gf, part_l);
             attn_out = ggml_inkling2_attn_split_combine(c, part_l, part_r, Gate, D, Hq);
         } else if (L.is_swa && !k_dyn && !v_dyn && n_tokens <= 8) {
             // Fused K+V SConv + K-clip/V-RMSNorm + Direct KV Write in ONE launch (-40 launches/step!)
@@ -622,9 +657,10 @@ static bool build_inkling2_target_graph(
              std::atoi(std::getenv("LUCE_INKLING2_DYNAMIC_SPLIT")) != 0);
         const bool use_fused_router = (L.ffn_gate_inp_q8 != nullptr && n_tokens <= 16);
         const bool use_fused_router_split = use_fused_router && use_dyn_split && w.n_expert == 128 && w.n_expert_used == 8;
-        // Separate parallel-T moe_masked_sum (3.2 us) + sconv_add (3.4 us) beats serial-T fused kernel on T>1;
-        // fuse ONLY for T==1 AR where there is zero T-parallelism to lose (-48 launches/tok!).
-        const bool use_fused_moe_sconv = use_fused_router && n_tokens == 1 && w.n_expert_used <= 8;
+        // The linear verify kernel assigns a wave to each token. Keep the
+        // existing decode specialization and the separate LoRA/prefill paths.
+        const bool use_fused_moe_sconv = use_fused_router && w.n_expert_used <= 8 &&
+            (n_tokens == 1 || (n_tokens <= 8 && !lora && w.sconv_kernel == 4));
 
         ggml_tensor * sel  = nullptr;
         ggml_tensor * wsel = nullptr;
@@ -786,7 +822,9 @@ static bool build_inkling2_target_graph(
         ggml_backend_cuda_set_copy_tail(target_backend, true);
         ggml_backend_cuda_set_copy_tail(w.expert_backend, true);
         ggml_backend_sched_reset(ws.sched);
-        // Pin EVERY non-expert node & graph input strictly to target_backend, and ONLY ws.expert_nodes to
+        // Pin computation and inputs to their owners. Keep the two remote
+        // inputs peer-local to avoid a blocking cross-device INPUT copy.
+        // Pin non-expert nodes to target_backend, and ws.expert_nodes to
         // expert_backend! Left unpinned, ggml_backend_sched pulls adjacent target nodes (loop_ctrl_pre,
         // dynamic_split_lut, hot_act, etc.) onto expert_backend and ping-pongs tensors across PCIe!
         {
@@ -796,13 +834,17 @@ static bool build_inkling2_target_graph(
                 for (ggml_tensor * src : node->src) {
                     for (ggml_tensor * t = src; t; t = t->view_src) {
                         if ((t->flags & GGML_TENSOR_FLAG_INPUT) && !t->buffer) {
-                            ggml_backend_sched_set_tensor_backend(ws.sched, t, target_backend);
+                            const bool peer_input = t == ws.inp_pos_r || t == ws.inp_meta_r;
+                            ggml_backend_sched_set_tensor_backend(ws.sched, t, peer_input ? w.expert_backend : target_backend);
                         }
                     }
                 }
                 const bool is_view = node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
                                      node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
                                      node->op == GGML_OP_TRANSPOSE;
+                if (node->op == GGML_OP_INKLING2_OP && node->op_params[0] == GGML_INKLING2_ATTN_SPLIT_COMBINE) {
+                    ggml_backend_sched_add_late_cross_input_split_node(ws.sched, node);
+                }
                 if (on_expert.count(node)) {
                     ggml_backend_sched_set_tensor_backend(ws.sched, node, w.expert_backend);
                 } else if (!is_view && ggml_backend_supports_op(target_backend, node)) {
@@ -859,6 +901,12 @@ Inkling2ForwardOut inkling2_forward(
     const bool use_split_kv = (cache.remote_backend != nullptr && cache.remote_split_pos > 0 &&
                                kv_len > cache.remote_split_pos);
 
+    if (use_split_kv && (!cache.split_cpu || cache.remote_backend != w.expert_backend)) return out;
+
+    // Even the first query and the newest local key must hit the
+    // clamped last entry. Rollback across this boundary changes layout.
+    const bool local_saturated = use_split_kv && pos0 - (cache.remote_split_pos - 1) >= w.rel_extent;
+
     // Choose single-GPU vs Dual-GPU split:
     //   - T=1 decode: single-GPU on R9700 (zero PCIe hops) unless LUCE_INKLING2_SPLIT_T1=1
     //   - When target holds all 128 experts in VRAM, bandwidth-bound decode/verify (T <= 16)
@@ -884,9 +932,9 @@ Inkling2ForwardOut inkling2_forward(
 
     if (!ws->built || ws->n_tokens != n_tokens || ws->verify != verify ||
         ws->split != use_split || ws->split_kv != use_split_kv ||
-        ws->capture_taps != can_capture) {
+        ws->local_saturated != local_saturated || ws->capture_taps != can_capture) {
         if (!build_inkling2_target_graph(
-                target_backend, w, cache, *ws, n_tokens, verify, use_split, use_split_kv, can_capture)) {
+                target_backend, w, cache, *ws, n_tokens, verify, use_split, use_split_kv, local_saturated, can_capture)) {
             return out;
         }
     }
@@ -904,10 +952,12 @@ Inkling2ForwardOut inkling2_forward(
             int32_t meta_l[4] = { pos0, kv_len, 0, std::min(kv_len, cache.remote_split_pos) };
             ggml_backend_tensor_set(ws->inp_meta_l, meta_l, 0, sizeof(meta_l));
         }
-        if (ws->inp_meta_r) {
-            int32_t meta_r[4] = { pos0, kv_len, cache.remote_split_pos, kv_len };
-            ggml_backend_tensor_set(ws->inp_meta_r, meta_r, 0, sizeof(meta_r));
-        }
+        int32_t meta_r[4] = { pos0, kv_len, cache.remote_split_pos, kv_len };
+        auto & stage = cache.remote_inputs;
+        stage.reserve(cache.remote_backend, pos.size() * sizeof(int32_t) + 64 + sizeof(meta_r));
+        stage.reset();
+        stage.set(cache.remote_backend, ws->inp_pos_r, pos.data(), 0, pos.size() * sizeof(int32_t));
+        stage.set(cache.remote_backend, ws->inp_meta_r, meta_r, 0, sizeof(meta_r));
     }
 
     ggml_status st = GGML_STATUS_SUCCESS;
@@ -918,9 +968,8 @@ Inkling2ForwardOut inkling2_forward(
             // Keep Strix Halo awake between verify steps (~4 ms draft window) so layers 0..2 don't wake cold!
             ggml_backend_cuda_hold(w.expert_backend, 8000);
         }
-        if (st == GGML_STATUS_SUCCESS) {
-            ggml_backend_sched_synchronize(ws->sched);
-        }
+        // Also drain on failure before pinned input storage can be reused.
+        ggml_backend_sched_synchronize(ws->sched);
     } else {
         ScopedCudaGraphOverrides disable_temp(/*disable_graphs=*/ws == &temp_ws);
         st = ggml_backend_graph_compute(target_backend, ws->gf);
@@ -1820,6 +1869,7 @@ bool inkling2_verify_rollback(
         struct ggml_init_params gp = { n_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(n_nodes, false) + 4096, nullptr, true };
         dw.ctx_rb = ggml_init(gp);
         dw.gf_rb = ggml_new_graph_custom(dw.ctx_rb, n_nodes, false);
+        dw.gf_rb->uid = ggml_graph_next_uid();
         dw.rb_slot = ggml_new_tensor_1d(dw.ctx_rb, GGML_TYPE_I32, 1);
         ggml_set_input(dw.rb_slot);
         for (int il = 0; il < w.n_layer_eff; ++il) {
@@ -1892,6 +1942,7 @@ static bool dspark_commit_taps_impl(
         struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (1 << 20), nullptr, true };
         sc = ggml_init(gp);
         gf = ggml_new_graph_custom(sc, max_nodes, false);
+        if (slot) gf->uid = ggml_graph_next_uid();
         t_in  = ggml_new_tensor_3d(sc, GGML_TYPE_F32, ds.n_embd, 4, retained);
         t_pos = ggml_new_tensor_1d(sc, GGML_TYPE_I32, retained);
         ggml_set_input(t_in);
@@ -1977,6 +2028,170 @@ bool inkling2_dspark_commit_taps(
 }
 
 // ─── DSpark Block-8 + 7-Step Fused RNN Markov Chain Graph ───────────────
+void Inkling2DSparkShortlist::release() {
+    if (buffer_) ggml_backend_buffer_free(buffer_);
+    if (ctx_) ggml_free(ctx_);
+    buffer_ = nullptr;
+    ctx_ = nullptr;
+    full_lm_ = full_fw_ = full_fb_ = nullptr;
+    lm_head_ = fold_w_ = fold_b_ = global_ids_ = nullptr;
+    canonical_ids_.clear();
+    clear_pending_prompt();
+    vocab_size_ = 0;
+    eos_id_ = eos_chat_id_ = -1;
+    map_ = {};
+}
+
+void Inkling2DSparkShortlist::begin(const Inkling2Weights & w, const std::vector<int32_t> & prompt) {
+    const auto & ds = w.dspark;
+    auto * full_lm = ds.lm_head_q4 ? ds.lm_head_q4 : w.output;
+    if (!ds.loaded || !full_lm || full_lm->type != GGML_TYPE_Q4_0 || !ggml_is_contiguous(full_lm) ||
+        !ds.fold_weight || !ggml_is_contiguous(ds.fold_weight) ||
+        !ds.fold_bias || ds.fold_bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(ds.fold_bias) ||
+        w.n_vocab_unpadded <= Inkling2ShortlistMap::rows ||
+        full_lm->ne[1] < w.n_vocab_unpadded ||
+        ds.fold_weight->ne[1] < w.n_vocab_unpadded ||
+        ds.fold_bias->ne[0] < w.n_vocab_unpadded ||
+        (w.lora && w.lora->by_tensor.count(w.output))) {
+        clear_pending_prompt();
+        map_.disable();
+        return;
+    }
+    full_lm_ = full_lm;
+    full_fw_ = ds.fold_weight;
+    full_fb_ = ds.fold_bias;
+    vocab_size_ = w.n_vocab_unpadded;
+    eos_id_ = w.eos_id;
+    eos_chat_id_ = w.eos_chat_id;
+    pending_cold_obs_.clear();
+    if (canonical_ids_.empty()) {
+        last_prompt_ = prompt;
+    } else {
+        last_prompt_.clear();
+    }
+    map_.begin(vocab_size_, eos_id_, eos_chat_id_, prompt,
+               canonical_ids_.empty() ? nullptr : &canonical_ids_);
+}
+
+bool Inkling2DSparkShortlist::prepare(ggml_backend_t backend) {
+    if (!map_.active() || !backend || !full_lm_ || !full_fw_ || !full_fb_) return false;
+    if (!ggml_backend_is_cuda(backend)) return false;
+    using Map = Inkling2ShortlistMap;
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    auto dev_of = [](ggml_tensor * t) -> ggml_backend_dev_t {
+        return (t && t->buffer) ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) : nullptr;
+    };
+    if (!dev || dev_of(full_lm_) != dev || dev_of(full_fw_) != dev || dev_of(full_fb_) != dev) {
+        clear_pending_prompt();
+        map_.disable();
+        return false;
+    }
+
+    const bool cold = !buffer_;
+    if (cold) {
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        const size_t need = (size_t) Map::rows * ((size_t) full_lm_->nb[1] + (size_t) full_fw_->nb[1] +
+                                                  sizeof(float) + sizeof(int32_t));
+        if (free_b < need + (512ULL << 20)) {
+            clear_pending_prompt();
+            map_.disable();
+            return false;
+        }
+        ctx_ = ggml_init({ 8 * ggml_tensor_overhead() + 1024, nullptr, true });
+        if (ctx_) {
+            lm_head_    = ggml_new_tensor_2d(ctx_, full_lm_->type, full_lm_->ne[0], Map::rows);
+            fold_w_     = ggml_new_tensor_2d(ctx_, full_fw_->type, full_fw_->ne[0], Map::rows);
+            fold_b_     = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, Map::rows);
+            global_ids_ = ggml_new_tensor_2d(ctx_, GGML_TYPE_I32, 1, Map::rows);
+            buffer_     = ggml_backend_alloc_ctx_tensors(ctx_, backend);
+        }
+        if (!buffer_) {
+            release();
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buffer_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (canonical_ids_.empty() && vocab_size_ >= Map::rows) {
+            std::vector<int32_t> req;
+            if (eos_id_ >= 0 && eos_id_ < vocab_size_) req.push_back(eos_id_);
+            if (eos_chat_id_ >= 0 && eos_chat_id_ < vocab_size_) req.push_back(eos_chat_id_);
+            canonical_ids_ = anticone_rank_vocab(backend, full_lm_, vocab_size_, Map::rows, req);
+            if ((int) canonical_ids_.size() == Map::rows) {
+                map_.begin(vocab_size_, eos_id_, eos_chat_id_, last_prompt_, &canonical_ids_);
+                for (int32_t tok : pending_cold_obs_) {
+                    map_.observe(tok);
+                }
+            }
+        }
+        clear_pending_prompt();
+        if (!map_.active()) {
+            release();
+            return false;
+        }
+    }
+    if (!cold && !map_.pending()) return true;
+
+    if (!lm_head_ || !fold_w_ || !fold_b_ || !global_ids_ ||
+        !full_lm_->data || !full_fw_->data || !full_fb_->data ||
+        !lm_head_->data || !fold_w_->data || !fold_b_->data ||
+        full_lm_->type != lm_head_->type || full_lm_->ne[0] != lm_head_->ne[0] || full_lm_->nb[1] != lm_head_->nb[1] ||
+        full_fw_->type != fold_w_->type  || full_fw_->ne[0] != fold_w_->ne[0]  || full_fw_->nb[1] != fold_w_->nb[1] ||
+        dev_of(lm_head_) != dev || dev_of(fold_w_) != dev || dev_of(fold_b_) != dev) {
+        if (cold) release();
+        else map_.disable();
+        return false;
+    }
+
+    const int count = cold ? Map::rows : map_.pending();
+    const auto & ids = map_.ids();
+    int dst = cold ? 0 : Map::base + map_.first_pending();
+    const uint8_t * s_lm = static_cast<const uint8_t *>(full_lm_->data);
+    uint8_t       * d_lm = static_cast<uint8_t *>(lm_head_->data);
+    const size_t rb_lm   = (size_t) full_lm_->nb[1];
+    const uint8_t * s_fw = static_cast<const uint8_t *>(full_fw_->data);
+    uint8_t       * d_fw = static_cast<uint8_t *>(fold_w_->data);
+    const size_t rb_fw   = (size_t) full_fw_->nb[1];
+    const uint8_t * s_fb = static_cast<const uint8_t *>(full_fb_->data);
+    uint8_t       * d_fb = static_cast<uint8_t *>(fold_b_->data);
+
+    std::vector<ggml_cuda_copy_desc> descs;
+    descs.reserve((size_t) count * 3);
+    bool ok = true;
+    for (int left = count; ok && left > 0; ) {
+        const int end = std::min(Map::rows, dst + left);
+        ggml_backend_tensor_set_async(backend, global_ids_, ids.data() + dst,
+                                      (size_t) dst * sizeof(int32_t), (size_t) (end - dst) * sizeof(int32_t));
+        while (dst < end) {
+            const int src = ids[(size_t) dst];
+            int n = 1;
+            while (dst + n < end && ids[(size_t) (dst + n)] == src + n) ++n;
+            if (src < 0 || (int64_t) (src + n) > full_lm_->ne[1] ||
+                (int64_t) (src + n) > full_fw_->ne[1] || (int64_t) (src + n) > full_fb_->ne[0] ||
+                dst < 0 || (int64_t) (dst + n) > Map::rows) {
+                ok = false;
+                break;
+            }
+            descs.push_back({s_lm + (size_t) src * rb_lm, d_lm + (size_t) dst * rb_lm, (size_t) n * rb_lm});
+            descs.push_back({s_fw + (size_t) src * rb_fw, d_fw + (size_t) dst * rb_fw, (size_t) n * rb_fw});
+            descs.push_back({s_fb + (size_t) src * sizeof(float), d_fb + (size_t) dst * sizeof(float), (size_t) n * sizeof(float)});
+            dst += n;
+            left -= n;
+        }
+        dst = Map::base;
+    }
+    if (!ok) {
+        if (cold) release();
+        else map_.disable();
+        return false;
+    }
+    if (!descs.empty()) {
+        ggml_backend_cuda_copy_batch_async(backend, descs.data(), (int) descs.size());
+    }
+    map_.uploaded();
+    return true;
+}
+
 bool inkling2_dspark_draft(
         ggml_backend_t target_backend,
         const Inkling2Weights & w,
@@ -1994,6 +2209,10 @@ bool inkling2_dspark_draft(
     const int build_n_spec = (max_draft > n_spec) ? std::min(max_draft, B - 1) : n_spec;
     if (anchor_pos + B > cache.max_ctx + B) return false;
 
+    static const bool use_topk_markov = (std::getenv("LUCE_INKLING2_DSPARK_TOPK") != nullptr &&
+                                         std::atoi(std::getenv("LUCE_INKLING2_DSPARK_TOPK")) != 0);
+    const bool compact = !use_topk_markov && cache.dspark_shortlist.prepare(target_backend);
+
     // Bucket draft KV span coarsely so the draft HIP graph replays without rebuilds!
     const int kv_total = anchor_pos + B;
     const int64_t kv_bucket = kv_total <= 2048 ? ((kv_total + 511) / 512) * 512
@@ -2003,7 +2222,8 @@ bool inkling2_dspark_draft(
 
     const int dslot = (build_n_spec <= 1) ? 0 : ((build_n_spec <= 3) ? 1 : 2);
     auto & ws = cache.dspark_ws.draft_slots[dslot];
-    if (!ws.draft_built || ws.draft_kv_span != kv_span || ws.draft_n_spec != build_n_spec) {
+    if (!ws.draft_built || ws.draft_kv_span != kv_span || ws.draft_n_spec != build_n_spec ||
+        ws.draft_compact != compact) {
         if (ws.alloc_draft) { ggml_gallocr_free(ws.alloc_draft); ws.alloc_draft = nullptr; }
         if (ws.ctx_draft)   { retire_cuda_graph_arena(target_backend, ws.ctx_draft, nullptr, 0); ggml_free(ws.ctx_draft); ws.ctx_draft = nullptr; }
         ws.draft_built = false;
@@ -2013,6 +2233,7 @@ bool inkling2_dspark_draft(
         struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (4 << 20), nullptr, true };
         ws.ctx_draft = ggml_init(gp);
         ws.gf_draft  = ggml_new_graph_custom(ws.ctx_draft, max_nodes, false);
+        ws.gf_draft->uid = ggml_graph_next_uid();
         ggml_context * c = ws.ctx_draft;
 
         ws.draft_anchor     = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
@@ -2076,10 +2297,17 @@ bool inkling2_dspark_draft(
         ggml_tensor * h_all = rms_norm_w(c, x, ds.norm, ds.rms_eps);
         ggml_tensor * h_spec = ggml_cont(c, ggml_view_2d(c, h_all, ds.n_embd, build_n_spec, h_all->nb[1], h_all->nb[1]));
 
-        // Base logits for build_n_spec positions in ONE lm_head matmul (using fast Q4_0 draft head when loaded)!
-        ggml_tensor * draft_lm = ds.lm_head_q4 ? ds.lm_head_q4 : w.output;
-        ggml_tensor * base_logits = lora_apply(
-            c, w.lora.get(), w.output, h_spec, ggml_mul_mat(c, draft_lm, h_spec)); // [V, build_n_spec]
+        // Base logits for build_n_spec positions in ONE lm_head matmul (using 6.1x smaller
+        // Anti-Cone 32K Q4_0 shortlist when active, else full Q4_0 draft head)!
+        const int draft_vocab_pad   = compact ? Inkling2ShortlistMap::rows : w.n_vocab_padded;
+        const int draft_vocab_unpad = compact ? Inkling2ShortlistMap::rows : w.n_vocab_unpadded;
+        ggml_tensor * draft_lm = compact ? cache.dspark_shortlist.lm_head()
+                                         : (ds.lm_head_q4 ? ds.lm_head_q4 : w.output);
+        ggml_tensor * draft_fw = compact ? cache.dspark_shortlist.fold_weight() : ds.fold_weight;
+        ggml_tensor * draft_fb = compact ? cache.dspark_shortlist.fold_bias()   : ds.fold_bias;
+        ggml_tensor * base_logits = compact
+            ? ggml_mul_mat(c, draft_lm, h_spec)
+            : lora_apply(c, w.lora.get(), w.output, h_spec, ggml_mul_mat(c, draft_lm, h_spec)); // [V, build_n_spec]
 
         // Recurrent Markov head context for build_n_spec steps in ONE matmul!
         ggml_tensor * f_rnn = ggml_inkling2_dspark_mix_norm(
@@ -2090,10 +2318,7 @@ bool inkling2_dspark_draft(
         ggml_tensor * ctx_in = ggml_concat(c, h_spec, f_rep, 0); // [2*n_embd, build_n_spec]
         ggml_tensor * rnn_ctx = ggml_add(c, ggml_mul_mat(c, ds.rnn_proj_ctx, ctx_in), ds.rnn_bias); // [3*R, build_n_spec]
 
-        // Full 201k-vocab exact Markov argmax (100% full acceptance + Q8_0 MALL-resident <0.06 ms/step!).
-        const bool use_topk_markov = (std::getenv("LUCE_INKLING2_DSPARK_TOPK") != nullptr &&
-                                      std::atoi(std::getenv("LUCE_INKLING2_DSPARK_TOPK")) != 0);
-        ggml_tensor * topk_cands = (use_topk_markov && ds.fold_weight->type == GGML_TYPE_F16)
+        ggml_tensor * topk_cands = (use_topk_markov && !compact && ds.fold_weight->type == GGML_TYPE_F16)
             ? ggml_inkling2_dspark_topk_cands(c, base_logits, w.n_vocab_unpadded) // I32 [1024, build_n_spec]
             : nullptr;
 
@@ -2109,13 +2334,17 @@ bool inkling2_dspark_draft(
             state = ggml_view_2d(c, st_lat, ds.markov_rank, 1, st_lat->nb[1], 0);
             ggml_tensor * latent = ggml_view_2d(c, st_lat, ds.markov_rank, 1, st_lat->nb[1], (size_t) ds.markov_rank * sizeof(float));
 
-            ggml_tensor * base_s = ggml_view_2d(c, base_logits, w.n_vocab_padded, 1,
+            ggml_tensor * base_s = ggml_view_2d(c, base_logits, draft_vocab_pad, 1,
                                                 base_logits->nb[1], (size_t) step * base_logits->nb[1]);
             if (topk_cands) {
                 ggml_tensor * cands_s = ggml_view_1d(c, topk_cands, 1024, (size_t) step * topk_cands->nb[1]);
                 prev = ggml_inkling2_dspark_topk_score(c, cands_s, base_s, latent, ds.fold_weight, ds.fold_bias, w.logit_softcap);
             } else {
-                prev = ggml_inkling2_dspark_markov_argmax(c, base_s, latent, ds.fold_weight, ds.fold_bias, w.n_vocab_unpadded);
+                ggml_tensor * best = ggml_inkling2_dspark_markov_argmax(
+                    c, base_s, latent, draft_fw, draft_fb, draft_vocab_unpad);
+                prev = compact
+                    ? ggml_reshape_1d(c, ggml_get_rows(c, cache.dspark_shortlist.global_ids(), best), 1)
+                    : best;
             }
             ws.draft_out_ids[step] = prev;
         }
@@ -2139,6 +2368,7 @@ bool inkling2_dspark_draft(
         ggml_backend_tensor_memset(ws.draft_zero_state, 0, 0, ggml_nbytes(ws.draft_zero_state));
         ws.draft_kv_span = kv_span;
         ws.draft_n_spec  = build_n_spec;
+        ws.draft_compact = compact;
         ws.draft_built   = true;
     }
 
@@ -2170,7 +2400,7 @@ static void free_dspark_stoch_slot(Inkling2DSparkStochDraftSlot & ss, ggml_backe
     if (ss.alloc_pref) { ggml_gallocr_free(ss.alloc_pref); ss.alloc_pref = nullptr; }
     if (ss.ctx_pref)   { retire_cuda_graph_arena(target_backend, ss.ctx_pref, nullptr, 0); ggml_free(ss.ctx_pref); ss.ctx_pref = nullptr; }
     ss.gf_pref = nullptr; ss.base_logits = nullptr; ss.rnn_ctx = nullptr;
-    ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.built = false;
+    ss.kv_span = 0; ss.n_spec = 0; ss.temp = 0.0f; ss.compact = false; ss.built = false;
 }
 
 bool inkling2_dspark_draft_stochastic(
@@ -2203,10 +2433,12 @@ bool inkling2_dspark_draft_stochastic(
                             : ((kv_total + 8191) / 8192) * 8192;
     const int64_t kv_span = std::min<int64_t>(cache.dspark_k[0]->ne[1], std::max<int64_t>(512, kv_bucket));
     const float sample_temp = std::max(sampler.temp, 1e-3f);
+    const bool compact = cache.dspark_shortlist.prepare(target_backend);
 
     const int dslot = (build_n_spec <= 1) ? 0 : ((build_n_spec <= 3) ? 1 : 2);
     auto & ws = cache.dspark_ws.stoch_slots[dslot];
-    if (!ws.built || ws.kv_span != kv_span || ws.n_spec != build_n_spec || ws.temp != sample_temp) {
+    if (!ws.built || ws.kv_span != kv_span || ws.n_spec != build_n_spec || ws.temp != sample_temp ||
+        ws.compact != compact) {
         free_dspark_stoch_slot(ws, target_backend);
 
         // 1. Prefix graph: 3-layer DSpark bidirectional transformer + base_logits + rnn_ctx.
@@ -2215,6 +2447,7 @@ bool inkling2_dspark_draft_stochastic(
         struct ggml_init_params gp = { max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false) + (2 << 20), nullptr, true };
         ws.ctx_pref = ggml_init(gp);
         ws.gf_pref  = ggml_new_graph_custom(ws.ctx_pref, max_nodes, false);
+        ws.gf_pref->uid = ggml_graph_next_uid();
         ggml_context * c = ws.ctx_pref;
 
         ws.anchor = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
@@ -2271,9 +2504,15 @@ bool inkling2_dspark_draft_stochastic(
         ggml_tensor * h_all = rms_norm_w(c, x, ds.norm, ds.rms_eps);
         ggml_tensor * h_spec = ggml_cont(c, ggml_view_2d(c, h_all, ds.n_embd, build_n_spec, h_all->nb[1], h_all->nb[1]));
 
-        ggml_tensor * draft_lm = ds.lm_head_q4 ? ds.lm_head_q4 : w.output;
-        ws.base_logits = lora_apply(
-            c, w.lora.get(), w.output, h_spec, ggml_mul_mat(c, draft_lm, h_spec));
+        const int draft_vocab_pad   = compact ? Inkling2ShortlistMap::rows : w.n_vocab_padded;
+        const int draft_vocab_unpad = compact ? Inkling2ShortlistMap::rows : w.n_vocab_unpadded;
+        ggml_tensor * draft_lm = compact ? cache.dspark_shortlist.lm_head()
+                                         : (ds.lm_head_q4 ? ds.lm_head_q4 : w.output);
+        ggml_tensor * draft_fw = compact ? cache.dspark_shortlist.fold_weight() : ds.fold_weight;
+        ggml_tensor * draft_fb = compact ? cache.dspark_shortlist.fold_bias()   : ds.fold_bias;
+        ws.base_logits = compact
+            ? ggml_mul_mat(c, draft_lm, h_spec)
+            : lora_apply(c, w.lora.get(), w.output, h_spec, ggml_mul_mat(c, draft_lm, h_spec));
 
         ggml_tensor * f_rnn = ggml_inkling2_dspark_mix_norm(
             c, cache.last_taps_dev, ds.fuse_alpha[3], ds.markov_dflare_norm, ds.rms_eps);
@@ -2311,12 +2550,13 @@ bool inkling2_dspark_draft_stochastic(
             struct ggml_init_params sgp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false) + 4096, nullptr, true };
             sg.ctx = ggml_init(sgp);
             sg.gf  = ggml_new_graph_custom(sg.ctx, 32, false);
+            sg.gf->uid = ggml_graph_next_uid();
             ggml_context * sc = sg.ctx;
 
             sg.prev_tok = ggml_new_tensor_1d(sc, GGML_TYPE_I32, 1);
             ggml_set_input(sg.prev_tok);
 
-            sg.base_ref = ggml_new_tensor_2d(sc, GGML_TYPE_F32, w.n_vocab_padded, 1);
+            sg.base_ref = ggml_new_tensor_2d(sc, GGML_TYPE_F32, draft_vocab_pad, 1);
             sg.base_ref->data   = (char *) ws.base_logits->data + (size_t) step * ws.base_logits->nb[1];
             sg.base_ref->buffer = ws.base_logits->buffer;
 
@@ -2333,8 +2573,8 @@ bool inkling2_dspark_draft_stochastic(
                                                  (size_t) ds.markov_rank * sizeof(float));
             ggml_tensor * st_cpy = ggml_cpy(sc, next_st, state_out);
             sg.cands = inkling2_dspark_markov_top_cands(
-                sc, sg.base_ref, latent, ds.fold_weight, ds.fold_bias,
-                w.n_vocab_unpadded, w.logit_softcap, sample_temp);
+                sc, sg.base_ref, latent, draft_fw, draft_fb,
+                draft_vocab_unpad, w.logit_softcap, sample_temp);
             ggml_set_output(sg.cands);
             ggml_build_forward_expand(sg.gf, st_cpy);
             ggml_build_forward_expand(sg.gf, sg.cands);
@@ -2349,6 +2589,7 @@ bool inkling2_dspark_draft_stochastic(
         ws.kv_span = kv_span;
         ws.n_spec  = build_n_spec;
         ws.temp    = sample_temp;
+        ws.compact = compact;
         ws.built   = true;
     }
 
@@ -2378,6 +2619,16 @@ bool inkling2_dspark_draft_stochastic(
             return false;
         }
         ggml_backend_tensor_get(sg.cands, cands_buf, 0, sizeof(cands_buf));
+        if (compact) {
+            const auto & gids = cache.dspark_shortlist.ids();
+            const int cnt = std::min(cands_buf[0], kInkling2TopCandsMax);
+            for (int j = 0; j < cnt; ++j) {
+                const int32_t lid = cands_buf[5 + 2 * j];
+                if (lid >= 0 && lid < (int32_t) gids.size()) {
+                    cands_buf[5 + 2 * j] = gids[(size_t) lid];
+                }
+            }
+        }
 
         auto & q_dist = out_draft_dists[(size_t) step];
         q_dist.clear();

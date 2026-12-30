@@ -229,6 +229,8 @@ public:
     void run() {
         while (true) {
             reap_disconnected_waiters();
+            if (server_.stopping_.load()) break;
+            server_.service_cache_ops(&engine_);
             admit_phase();
             if (server_.stopping_.load()) break;
 
@@ -1207,6 +1209,7 @@ private:
                 cand.job = server_.dequeue_for(
                     std::chrono::milliseconds(
                         server_.config_.shared_prefix_warm_grace_ms));
+                server_.service_cache_ops(&engine_);
             }
             while (can_warm && !cand.job && !server_.stopping_.load() &&
                    server_.kv_cache_.warm_pending() &&
@@ -1219,8 +1222,9 @@ private:
             }
             if (!cand.job) {
                 cand.job = !server_.kv_cache_.reads_to_reap()
-                    ? server_.dequeue()
+                    ? server_.dequeue(&engine_)
                     : server_.dequeue_for(std::chrono::milliseconds(5));
+                server_.service_cache_ops(&engine_);
             }
             if (cand.job) cand.source = JobSource::FreshWokeFromIdle;
             return cand;
@@ -1229,6 +1233,7 @@ private:
         if (live_slots_ == 0 && drains_.empty()) {
             // Disk reads or PFlash compression may still be in flight.
             cand.job = server_.dequeue_for(std::chrono::milliseconds(2));
+            server_.service_cache_ops(&engine_);
             if (!cand.job && pflash_busy()) {
                 std::unique_lock<std::mutex> lk(pflash_stage_.mu);
                 pflash_stage_.done_cv.wait_for(lk, std::chrono::milliseconds(2), [this] {
@@ -1243,6 +1248,7 @@ private:
         // all ongoing decode paths only poll.
         if (idle_admission_deadline > now) {
             cand.job = server_.dequeue_for(idle_admission_deadline - now);
+            server_.service_cache_ops(&engine_);
             if (!cand.job) {
                 idle_admission_deadline = {};
             } else {
@@ -1868,8 +1874,8 @@ private:
                     const bool starved = s.prefill_starved_steps >= kShortFirstSteps;
                     const uint64_t tier = is_prefix_leader(c.slot) ? 0ULL
                         : (!is_bg && starved) ? 1ULL
-                        : (!is_bg) ? 2ULL
-                        : starved ? 3ULL
+                        : starved ? 2ULL
+                        : (!is_bg) ? 3ULL
                         : 4ULL;
                     const uint64_t rem = starved
                         ? 0ULL
@@ -2488,6 +2494,7 @@ private:
         while (ServerJob * queued = server_.take_queued_job()) {
             fail_shutdown_job(queued);
         }
+        server_.cancel_queued_cache_ops();
         server_.status_.set_scheduler_waiting(0, 0, 0.0);
     }
 };

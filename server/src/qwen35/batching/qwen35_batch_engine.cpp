@@ -915,6 +915,14 @@ int Qwen35BatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
     return (int)checkpoint.id - 1;
 }
 
+bool Qwen35BatchEngine::clear_idle_slot(int slot) {
+    (void)slot;
+    // Idle paged slots hold no per-slot GPU state to clear; warm GPU prefix
+    // blocks are pinned per RAM checkpoint and released via RAM clear /
+    // discard_prefix_store().
+    return false;
+}
+
 void Qwen35BatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int cap = max_context();
