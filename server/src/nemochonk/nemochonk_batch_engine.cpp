@@ -1295,6 +1295,9 @@ BatchEngine::PrefillOutput NemochonkBatchEngine::prefill_slot(int slot, int max_
                                           s.sampler, s.history, s.rng);
         s.history.push_back(tok);
         s.pending = tok;
+        // Initialize per-request dynamic 32K Q4_0 Anti-Cone draft shortlist.
+        nemochonk_draft_shortlist_reset(cache, owner_.w_, s.prompt.data(), (int) s.prompt.size());
+        nemochonk_draft_shortlist_observe(cache, owner_.w_, &tok, 1);
         out.status = PrefillOutput::Status::completed;
         out.token = tok;
     } else {
@@ -1368,6 +1371,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_ar(int slot, int32_t inpu
     }
     s.history.push_back(tok);
     s.pending = tok;
+    nemochonk_draft_shortlist_observe(cache, owner_.w_, &tok, 1);
     out.token = tok;
     return out;
 }
@@ -1675,6 +1679,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     }
     cache.cur_pos = pos + retained;
     s.pending = final_tok;
+    nemochonk_draft_shortlist_observe(cache, owner_.w_, new_tokens.data(), (int) new_tokens.size());
 
     out.token = new_tokens.back();
     if (new_tokens.size() > 1) {
@@ -1706,7 +1711,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_slot(
     if (s.history.back() != input_token) {
         s.history.back() = input_token;
     }
-    int k = allow_spec ? std::min(owner_.mtp_depth_, NEMOCHONK_MTP_MAX_DEPTH) : 0;
+    const int k = allow_spec ? std::min(owner_.mtp_depth_, NEMOCHONK_MTP_MAX_DEPTH) : 0;
     if (k > 0 && s.mtp_ok && cache_of(slot).mtp_k &&
         s.pending_h.size() == (size_t) owner_.w_.n_embd) {
         return decode_mtp(slot, input_token, k);
@@ -1865,6 +1870,7 @@ NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
         }
         ca.cur_pos = pos + retained;
         s.pending = final_tok;
+        nemochonk_draft_shortlist_observe(ca, owner_.w_, new_tokens.data(), (int) new_tokens.size());
         dout.token = new_tokens.back();
         if (new_tokens.size() > 1) {
             dout.committed_tokens.assign(new_tokens.begin(), new_tokens.end() - 1);

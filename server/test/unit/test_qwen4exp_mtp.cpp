@@ -82,6 +82,78 @@ int main() {
     CHECK(qwen4exp_mtp_vocab_ids(10, 1, {8, 9}) == std::vector<int32_t>({8, 9}));
     CHECK(qwen4exp_mtp_vocab_ids(10, 0, {8}).empty());
 
+    // Dynamic request-local shortlist: pinned control tokens stay immutable,
+    // ring wraparound + canonical re-admission preserves exact bijection, and
+    // two-pass canonical restoration prevents cross-tenant leakage.
+    {
+        const int kVocab = 128;
+        const std::vector<int32_t> pinned = {120, 125};
+        std::vector<int32_t> l2g = qwen4exp_mtp_vocab_ids(kVocab, 32, pinned);
+        const std::vector<int32_t> orig = l2g;
+        Qwen4ExpMtpDynamicVocab dyn;
+        dyn.init(l2g, kVocab, pinned, /*max_ring=*/8);
+        CHECK(dyn.enabled());
+        CHECK(dyn.ring_slots.size() == 8);
+        // Pinned control IDs (120, 125) must never appear in mutable ring slots.
+        for (int32_t s : dyn.ring_slots) {
+            CHECK(l2g[(size_t) s] != 120 && l2g[(size_t) s] != 125);
+        }
+        auto check_bijection = [&]() {
+            int cnt = 0;
+            for (int s = 0; s < (int) l2g.size(); ++s) {
+                const int32_t g = l2g[(size_t) s];
+                CHECK(g >= 0 && g < kVocab);
+                CHECK(dyn.g2l[(size_t) g] == s);
+            }
+            for (int g = 0; g < kVocab; ++g) {
+                if (dyn.g2l[(size_t) g] >= 0) {
+                    ++cnt;
+                    CHECK(l2g[(size_t) dyn.g2l[(size_t) g]] == g);
+                }
+            }
+            CHECK(cnt == (int) l2g.size());
+        };
+        // Admit 10 new tokens (wrapping past 8-slot ring), then re-admit an evicted canonical ring ID.
+        const int32_t evicted_canon = orig[(size_t) dyn.ring_slots[1]];
+        int32_t slot = -1;
+        for (int i = 0; i < 10; ++i) {
+            CHECK(dyn.admit(l2g, 60 + i, slot));
+        }
+        CHECK(dyn.g2l[(size_t) evicted_canon] == -1);
+        CHECK(dyn.admit(l2g, evicted_canon, slot));
+        CHECK(dyn.g2l[120] >= 0 && dyn.g2l[125] >= 0);  // pinned tokens intact
+        check_bijection();
+
+        // Two-pass restore must recover exact original canonical table with zero clobbering.
+        std::vector<std::pair<int32_t, int32_t>> restored;
+        dyn.plan_restore(restored);
+        CHECK(restored.size() == 8);
+        CHECK(dyn.is_dirty());  // still dirty until device writes commit
+        dyn.commit_restore(l2g);
+        CHECK(!dyn.is_dirty());
+        CHECK(l2g == orig);
+        check_bijection();
+
+        // Prompt warming must protect already-resident recent ring tokens and insert
+        // missing prompt tokens oldest-first (matching Inkling2's shortlist warming).
+        const int32_t recent_ring_tok = orig[(size_t) dyn.ring_slots[0]];
+        const std::vector<int32_t> prompt = {90, 91, recent_ring_tok};
+        std::vector<int32_t> missing_warm;
+        std::vector<uint8_t> protect_ring;
+        dyn.plan_warm(prompt.data(), (int) prompt.size(), missing_warm, protect_ring);
+        CHECK(missing_warm == std::vector<int32_t>({90, 91}));
+        CHECK(protect_ring[0] == 1);
+        for (int32_t tok : missing_warm) {
+            int32_t s = -1;
+            CHECK(dyn.admit(l2g, tok, s, &protect_ring));
+            CHECK(s != dyn.ring_slots[0]);
+        }
+        CHECK(dyn.g2l[(size_t) recent_ring_tok] == dyn.ring_slots[0]);
+        CHECK(l2g[(size_t) dyn.ring_slots[1]] == 90);
+        CHECK(l2g[(size_t) dyn.ring_slots[2]] == 91);
+        check_bijection();
+    }
+
     // The MTP verify-width controller (the shared AdaptiveSpecWidth in qwen4exp's configuration). After a
     // long run of full rejections it still probes wider widths, and a clean run takes it back to the cap.
     auto recover = qwen4exp_mtp_width_controller();

@@ -5,14 +5,12 @@
 #include "inkling2_2dsd_draft.h"
 #include "inkling2_2dsd_graph.h"
 
-#include "common/sampler.h"
+#include "inkling2_2dsd_sampling.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -26,60 +24,14 @@ static uint32_t compute_pool_blocks(int max_ctx, int n_slots) {
     return total <= std::numeric_limits<uint32_t>::max() ? (uint32_t) total : 0;
 }
 
-static bool sampler_uses_fast_gpu(const SamplerCfg & s) {
-    return s.needs_logit_processing() && s.temp > 0.0f &&
-           s.rep_pen <= 1.0f && s.freq_pen == 0.0f &&
-           s.pres_pen == 0.0f && s.constraint == nullptr;
-}
-
-static bool try_build_exact_cands_row(const int32_t * rc,
-                                      const SamplerCfg & sampler,
-                                      std::vector<std::pair<int32_t, float>> & out_probs,
-                                      double & out_cum) {
-    const int cnt = rc[0];
-    if (cnt <= 0 || cnt > 256) return false;
-    float gmax = 0.0f, Z = 0.0f;
-    std::memcpy(&gmax, &rc[1], sizeof(float));
-    std::memcpy(&Z,    &rc[2], sizeof(float));
-    if (!(Z > 0.0f) || !std::isfinite(Z)) return false;
-    struct Cand { float v; int32_t id; };
-    Cand cands[256];
-    for (int j = 0; j < cnt; ++j) {
-        std::memcpy(&cands[j].v, &rc[4 + 2 * j], sizeof(float));
-        cands[j].id = rc[4 + 2 * j + 1];
-        if (!std::isfinite(cands[j].v)) return false;
-    }
-    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
-        return a.v > b.v || (a.v == b.v && a.id < b.id);
-    });
-    const int k_lim = (sampler.top_k > 0 && sampler.top_k < cnt) ? sampler.top_k : cnt;
-    const float inv_t = 1.0f / std::max(sampler.temp, 1e-6f);
-    out_probs.clear();
-    out_probs.reserve((size_t) k_lim);
-    out_cum = 0.0;
-    for (int j = 0; j < k_lim; ++j) {
-        const float p = std::exp((cands[j].v - gmax) * inv_t) / Z;
-        out_probs.push_back({ cands[j].id, p });
-        out_cum += p;
-        if (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) {
-            break;
-        }
-    }
-    const bool exact_ok =
-        (sampler.top_k > 0 && cnt >= sampler.top_k) ||
-        (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) ||
-        (out_cum >= 0.9995);
-    return exact_ok && !out_probs.empty() && out_cum > 0.0;
-}
-
 static int resolve_draft_window() {
     return 2048;
 }
 
 class SlotCommitRunner final : public Inkling2TwoDSDRunner {
 public:
-    SlotCommitRunner(ggml_backend_t b, const Inkling2Weights & w, Inkling2Cache & c)
-        : b_(b), w_(w), c_(c) {}
+    SlotCommitRunner(ggml_backend_t b, const Inkling2Weights & w, Inkling2Cache & c, Inkling2DraftShortlist & shortlist)
+        : b_(b), w_(w), c_(c), shortlist_(shortlist) {}
 
     int prefix_length() const override { return c_.tree.prefix_len; }
     int max_nodes() const override { return c_.tree.max_nodes; }
@@ -94,13 +46,14 @@ public:
     }
     bool draft_batch(const std::vector<Inkling2TwoDSDDraftReq> & reqs,
                      std::vector<Inkling2TwoDSDDraftOut> & out) override {
-        return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out);
+        return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out, &shortlist_);
     }
 
 private:
     ggml_backend_t b_;
     const Inkling2Weights & w_;
     Inkling2Cache & c_;
+    Inkling2DraftShortlist & shortlist_;
 };
 
 } // namespace
@@ -108,6 +61,7 @@ private:
 struct Inkling2SeqEngine::SlotState {
     std::vector<int32_t> prompt;
     int prefill_pos = 0;
+    Inkling2DraftShortlist shortlist;
     std::unique_ptr<SlotCommitRunner> runner;
     std::unique_ptr<Inkling2TwoDSDSession> session;
     Inkling2TwoDSDStats stats;
@@ -124,9 +78,7 @@ struct Inkling2SeqEngine::SlotState {
     // Transient per-micro-step sampling bridge (valid only during apply_step_and_verify)
     const Inkling2TwoDSDAdvanceSampleOut * cur_batch_sample = nullptr;
     const std::vector<int> * cur_global_readout_idx = nullptr;
-    bool cur_fast_gpu_active = false;
     std::vector<int32_t> cur_penalty_hist;
-    std::vector<float> scratch_logits;
     Inkling2TwoDSDSamplerHooks hooks;
 };
 
@@ -178,10 +130,16 @@ bool Inkling2SeqEngine::init_slot_views() {
         if (!make_inkling2_slot_view(multi_cache_, weights_, s, slot_caches_[(size_t) s])) {
             return false;
         }
-        slot_state_[(size_t) s]->runner =
-            std::make_unique<SlotCommitRunner>(backend_, weights_, slot_caches_[(size_t) s]);
+        auto & st = *slot_state_[(size_t) s];
+        st.runner = std::make_unique<SlotCommitRunner>(backend_, weights_, slot_caches_[(size_t) s], st.shortlist);
     }
     return true;
+}
+
+size_t Inkling2SeqEngine::shortlist_bytes() const {
+    size_t bytes = 0;
+    for (const auto & st : slot_state_) bytes += st->shortlist.device_bytes();
+    return bytes;
 }
 
 void Inkling2SeqEngine::release_device_state() {
@@ -190,6 +148,7 @@ void Inkling2SeqEngine::release_device_state() {
         slot_state_[(size_t) s]->session.reset();
         slot_state_[(size_t) s]->runner.reset();
         free_inkling2_cache(slot_caches_[(size_t) s]);
+        slot_state_[(size_t) s]->shortlist.release();
     }
 }
 
@@ -207,7 +166,6 @@ void Inkling2SeqEngine::reset_slot_session(int slot) {
     st.session.reset();
     st.cur_batch_sample = nullptr;
     st.cur_global_readout_idx = nullptr;
-    st.cur_fast_gpu_active = false;
     st.cur_penalty_hist.clear();
 }
 
@@ -683,6 +641,7 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit_with_prefix(
     SlotState & st = *slot_state_[(size_t) slot];
     Inkling2Cache & sc = slot_caches_[(size_t) slot];
     reset_slot_session(slot);
+    st.shortlist.begin(weights_, prompt);
     st.prompt = prompt;
     st.prefill_pos = 0;
     st.draft_window_rebased = false;
@@ -905,6 +864,7 @@ void Inkling2SeqEngine::retire(int slot) {
             st.last_used_seq = ++use_seq_;
         }
         reset_slot_session(slot);
+        st.shortlist.clear_pending_prompt();
         st.prompt.clear();
         st.prefill_pos = 0;
     }
@@ -1009,11 +969,11 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
         const bool is_last = (st.prefill_pos + take >= sl.prompt_len);
         const bool is_greedy = !sl.sampler.needs_logit_processing();
         int32_t first_tok = -1;
-        std::vector<float> last_logits;
+        Inkling2TwoDSDDepthRSample first;
         const bool ok = inkling2_2dsd_prefill_chunk(
             backend_, weights_, sc,
             st.prompt.data() + st.prefill_pos, take, st.prefill_pos,
-            is_last, first_tok, (is_last && !is_greedy) ? &last_logits : nullptr);
+            is_last, first_tok, (is_last && !is_greedy) ? &first.logits : nullptr);
         if (!ok) {
             invalidate_slot_live_state(s);
             rollback_step_captures();
@@ -1040,13 +1000,19 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             st.prefill_pos == sl.pending_capture.checkpoint.tokens) {
             const PrefixCaptureTicket ticket = sl.pending_capture;
             sl.pending_capture = {};
-            po.prefix_store = capture_inline_prefix(s, ticket, last_logits);
+            po.prefix_store = capture_inline_prefix(s, ticket, first.logits);
         }
         if (is_last) {
-            if (!is_greedy && !last_logits.empty()) {
-                auto ph = sl.penalty_history();
-                first_tok = sample_logits(last_logits.data(), n_vocab, sl.sampler, ph, sl.rng);
+            if (!is_greedy) {
+                first_tok = inkling2_sample_target(first, n_vocab, sl.sampler,
+                                                    sl.penalty_history(), sl.rng);
+                if (first_tok < 0) {
+                    result.prefills.clear();
+                    result.error = "inkling2 2dsd missing prefill logits";
+                    return result;
+                }
             }
+            st.shortlist.observe(first_tok);
             slots_.commit_prefill(s);
             po.status = PrefillOutput::Status::completed;
             po.token = first_tok;
@@ -1102,53 +1068,14 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
         } else {
             reset_slot_session(s);
             if (!is_greedy) {
-                st.scratch_logits.resize((size_t) n_vocab);
-                st.hooks.capture = [&st, &sl, n_vocab](int local_row_idx, Inkling2TwoDSDDepthRSample & out) {
-                    out.top_cands.clear();
-                    out.logits.clear();
-                    if (!st.cur_batch_sample || !st.cur_global_readout_idx) return;
-                    if (local_row_idx < 0 || local_row_idx >= (int) st.cur_global_readout_idx->size()) return;
-                    const int g_idx = (*st.cur_global_readout_idx)[(size_t) local_row_idx];
-                    if (st.cur_fast_gpu_active &&
-                        (size_t) (g_idx + 1) * 516 <= st.cur_batch_sample->top_cands.size()) {
-                        const int32_t * rc = st.cur_batch_sample->top_cands.data() + (size_t) g_idx * 516;
-                        std::vector<std::pair<int32_t, float>> tmp_probs;
-                        double tmp_cum = 0.0;
-                        if (try_build_exact_cands_row(rc, sl.sampler, tmp_probs, tmp_cum)) {
-                            out.top_cands.assign(rc, rc + 516);
-                            return;
-                        }
-                    }
-                    if (st.cur_batch_sample->logits_dev) {
-                        out.logits.resize((size_t) n_vocab);
-                        ggml_backend_tensor_get(
-                            st.cur_batch_sample->logits_dev, out.logits.data(),
-                            (size_t) g_idx * (size_t) n_vocab * sizeof(float),
-                            (size_t) n_vocab * sizeof(float));
-                    }
+                st.hooks.capture = [&st, &sl](int row, Inkling2TwoDSDDepthRSample & out) {
+                    if (!st.cur_batch_sample || !st.cur_global_readout_idx ||
+                        (size_t) row >= st.cur_global_readout_idx->size()) return;
+                    inkling2_capture_target(*st.cur_batch_sample, (*st.cur_global_readout_idx)[row], sl.sampler, out);
                 };
-                st.hooks.sample = [&st, &sl, n_vocab](const Inkling2TwoDSDDepthRSample & payload,
-                                                      int32_t greedy_tok) -> int32_t {
-                    if (payload.top_cands.size() >= 516) {
-                        std::vector<std::pair<int32_t, float>> probs;
-                        double cum = 0.0;
-                        if (try_build_exact_cands_row(payload.top_cands.data(), sl.sampler, probs, cum)) {
-                            std::uniform_real_distribution<double> u01(0.0, cum);
-                            const double r = u01(sl.rng);
-                            double acc = 0.0;
-                            for (size_t j = 0; j < probs.size(); ++j) {
-                                acc += probs[j].second;
-                                if (r <= acc || j + 1 == probs.size()) return probs[j].first;
-                            }
-                        }
-                    }
-                    if (!payload.logits.empty()) {
-                        std::memcpy(st.scratch_logits.data(), payload.logits.data(),
-                                    (size_t) n_vocab * sizeof(float));
-                        return sample_logits(st.scratch_logits.data(), n_vocab,
-                                             sl.sampler, st.cur_penalty_hist, sl.rng);
-                    }
-                    return greedy_tok;
+                st.hooks.sample = [&st, &sl, n_vocab](const Inkling2TwoDSDDepthRSample & payload, int) {
+                    return inkling2_sample_target(payload, n_vocab, sl.sampler,
+                                                   st.cur_penalty_hist, sl.rng);
                 };
             }
             st.session = std::make_unique<Inkling2TwoDSDSession>(
@@ -1179,7 +1106,7 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             st.session->collect_draft_reqs(reqs, plan_heads, plan_widths);
             if (!reqs.empty()) {
                 std::vector<Inkling2TwoDSDDraftOut> outs;
-                if (!inkling2_2dsd_draft_batch(backend_, weights_, slot_caches_[(size_t) s], reqs, outs) ||
+                if (!st.runner->draft_batch(reqs, outs) ||
                     outs.size() != reqs.size()) {
                     for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);
                     rollback_step_captures();
@@ -1228,7 +1155,7 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             }
             if (sl.sampler.needs_logit_processing()) {
                 any_stochastic = true;
-                if (!sampler_uses_fast_gpu(sl.sampler)) {
+                if (sl.sampler.seeded() || !inkling2_can_use_candidates(sl.sampler)) {
                     all_fast_same_temp = false;
                 } else if (shared_fast_temp == 0.0f) {
                     shared_fast_temp = sl.sampler.temp;
@@ -1288,7 +1215,6 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
 
             st.cur_batch_sample = any_stochastic ? &batch_sample : nullptr;
             st.cur_global_readout_idx = &per_slot_gidx[(size_t) idx];
-            st.cur_fast_gpu_active = (batch_sample.fast_temp > 0.0f) && sampler_uses_fast_gpu(sl.sampler);
 
             // Prepare live penalty history (generated tokens so far + fed token `in.token`)
             st.cur_penalty_hist.clear();
@@ -1301,6 +1227,7 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
             const int max_emit = in.allow_speculation ? std::min(max_decode_tokens(), rem_ctx) : 1;
             std::vector<int32_t> emitted;
             auto on_commit = [&](int32_t & tok) -> bool {
+                st.shortlist.observe(tok);
                 emitted.push_back(tok);
                 if (sl.sampler.needs_logit_processing()) {
                     st.cur_penalty_hist.push_back(tok);
@@ -1320,7 +1247,6 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
 
             st.cur_batch_sample = nullptr;
             st.cur_global_readout_idx = nullptr;
-            st.cur_fast_gpu_active = false;
 
             if (!ok) {
                 for (int p : pending_idx) invalidate_slot_live_state(plan.decode[(size_t) p].slot);

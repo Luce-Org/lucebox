@@ -78,6 +78,7 @@ public:
 
     // Drop per-slot view graph workspaces before the backend frees/rebuilds multi_cache.
     void release_device_state();
+    size_t shortlist_bytes() const;
     // Rebuild zero-copy per-slot views after multi_cache is reinstated.
     bool reinstate_device_state(int prefill_chunk);
 

@@ -828,11 +828,11 @@ bool load_inkling2_gguf(const std::string & path,
         out.output_tail = nullptr;
         out.output_tail_rows = 0;
 
-        const size_t n_exp_t = (size_t) out.n_layer_phys * 2 + 4;
+        const size_t n_exp_t = (size_t) out.n_layer_phys * 3 + 4;
         struct ggml_init_params egp = { n_exp_t * ggml_tensor_overhead() + 4096, nullptr, true };
         out.expert_ctx = ggml_init(egp);
 
-        expert_kept_spans.reserve((size_t) out.n_layer_phys * 2);
+        expert_kept_spans.reserve(n_exp_t);
         for (int i = 0; i < out.n_layer_phys; ++i) {
             auto & L = out.layers[i];
             L.exp_gate_up_tail = ggml_new_tensor_3d(
@@ -849,6 +849,19 @@ bool load_inkling2_gguf(const std::string & path,
             expert_kept_spans.push_back(Inkling2KeptSpan{
                 L.exp_down_tail, 0, data_offset + gguf_get_tensor_offset(g, tid_dn),
                 ggml_nbytes(L.exp_down_tail), 0});
+
+            // Mirror each global bias once per physical layer. The same
+            // file spans and tensor names survive a kept-plan reinstate.
+            auto * bias = L.attn_rel_bias;
+            if (!L.is_swa && out.d_rel == 16 && bias->type == GGML_TYPE_F32 &&
+                    bias->ne[0] == 16 && bias->ne[1] == out.rel_extent && ggml_is_contiguous(bias)) {
+                const int64_t tid = gguf_find_tensor(g, bias->name);
+                GGML_ASSERT(tid >= 0);
+                auto * replica = ggml_dup_tensor(out.expert_ctx, bias);
+                ggml_set_name(replica, bias->name);
+                expert_kept_spans.push_back(Inkling2KeptSpan{
+                    replica, 0, data_offset + gguf_get_tensor_offset(g, tid), ggml_nbytes(replica), 0});
+            }
         }
 
         std::string expert_err;
