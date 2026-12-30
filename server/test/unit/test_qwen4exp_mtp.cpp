@@ -133,6 +133,25 @@ int main() {
         CHECK(!dyn.is_dirty());
         CHECK(l2g == orig);
         check_bijection();
+
+        // Prompt warming must protect already-resident recent ring tokens and insert
+        // missing prompt tokens oldest-first (matching Inkling2's shortlist warming).
+        const int32_t recent_ring_tok = orig[(size_t) dyn.ring_slots[0]];
+        const std::vector<int32_t> prompt = {90, 91, recent_ring_tok};
+        std::vector<int32_t> missing_warm;
+        std::vector<uint8_t> protect_ring;
+        dyn.plan_warm(prompt.data(), (int) prompt.size(), missing_warm, protect_ring);
+        CHECK(missing_warm == std::vector<int32_t>({90, 91}));
+        CHECK(protect_ring[0] == 1);
+        for (int32_t tok : missing_warm) {
+            int32_t s = -1;
+            CHECK(dyn.admit(l2g, tok, s, &protect_ring));
+            CHECK(s != dyn.ring_slots[0]);
+        }
+        CHECK(dyn.g2l[(size_t) recent_ring_tok] == dyn.ring_slots[0]);
+        CHECK(l2g[(size_t) dyn.ring_slots[1]] == 90);
+        CHECK(l2g[(size_t) dyn.ring_slots[2]] == 91);
+        check_bijection();
     }
 
     // The MTP verify-width controller (the shared AdaptiveSpecWidth in qwen4exp's configuration). After a

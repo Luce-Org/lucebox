@@ -1214,6 +1214,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             expert_nodes.push_back(logits_expert);
             const int64_t lrows = (all_logits && n_tokens > 1) ? (int64_t) n_tokens : 1;
             if (greedy_only) {
+                ggml_set_output(logits_expert);
                 best_expert = ggml_argmax(ctx, logits_expert);
                 ggml_set_output(best_expert);
                 expert_nodes.push_back(best_expert);
@@ -1247,6 +1248,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             logits = ggml_mul_mat(ctx, w.output_target, in_t);
             ggml_set_name(logits, all_logits ? "logits_all_target" : "logits_target");
             if (greedy_only) {
+                ggml_set_output(logits);
                 best_target = ggml_argmax(ctx, logits);
                 ggml_set_output(best_target);
                 ggml_tensor * lt_col = (lrows > 1)
@@ -1284,6 +1286,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             }
             const int64_t lrows = (all_logits && n_tokens > 1) ? (int64_t) n_tokens : 1;
             if (greedy_only) {
+                ggml_set_output(logits);
                 best_target = ggml_argmax(ctx, logits);
                 ggml_set_output(best_target);
                 ggml_build_forward_expand(gf, best_target);
@@ -1600,6 +1603,8 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
             std::memcpy(out_greedy_tok, id_t.data(), sizeof(int32_t) * logit_rows);
         }
         out_logits.clear();
+        if (out_logits_tensor) *out_logits_tensor = logits;
+        if (out_logits_expert_tensor) *out_logits_expert_tensor = logits_expert;
     } else if (want_top_k) {
         const size_t k_cnt = (size_t) top_k;
         const bool has_exp = (top_ids_expert != nullptr && top_vals_expert != nullptr);
@@ -1828,6 +1833,7 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
             logits_expert = ggml_mul_mat(ctx, w.output_expert, x);
             expert_nodes.push_back(logits_expert);
             if (greedy_only) {
+                ggml_set_output(logits_expert);
                 best_expert = ggml_argmax(ctx, logits_expert);
                 ggml_set_output(best_expert);
                 expert_nodes.push_back(best_expert);

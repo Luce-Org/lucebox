@@ -4,10 +4,10 @@
 #include "inkling2/inkling2_2dsd_sampling.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <array>
 #include <random>
 #include <string>
 #include <utility>
@@ -93,8 +93,6 @@ TEST_CASE(Inkling2TopCandsFixture, weights_match_the_sampler_chain) {
                     }
                     ++settled;
                     if (top_k > row[0]) ++settled_past_cands;
-                    std::sort(fast.begin(), fast.end());
-                    std::sort(ref.begin(), ref.end());
                     if (fast != ref) {
                         failures += "row " + std::to_string(r) + " temp " + std::to_string(temp) +
                                     " top_k " + std::to_string(top_k) + " top_p " + std::to_string(top_p) + "\n";
@@ -151,7 +149,7 @@ TEST_CASE(Inkling2TopCandsFixture, exhaustive_ties_boundaries_and_temperature_fl
     std::vector<float> logits(4);
     const float choices[] = {0, -0.0004f, -1, -14};
     for (int pattern = 0; pattern < 256; ++pattern) {
-        for (int i = 0; i < 4; ++i) logits[i] = choices[(pattern >> (2*i)) & 3];
+        for (int i = 0; i < 4; ++i) logits[i] = choices[(pattern >> (2 * i)) & 3];
         for (float t : {1e-5f, 0.5f, 1.0f, 2.0f}) {
             CHECK(kernel_row(logits, t, rng, row));
             for (int k = 0; k <= 5; ++k) {
@@ -166,12 +164,133 @@ TEST_CASE(Inkling2TopCandsFixture, exhaustive_ties_boundaries_and_temperature_fl
                         continue;
                     }
                     sampler_distribution(logits.data(), 4, cfg, {}, ref);
-                    std::sort(fast.begin(), fast.end());
-                    std::sort(ref.begin(), ref.end());
                     CHECK(fast == ref);
                 }
             }
         }
+    }
+}
+
+// Regression for weight-tie ranking and float vs double softmax normalization:
+// inkling2_top_cands_distribution must match sampler_distribution bit-for-bit,
+// and inkling2_top_cands_sample_distribution + sampler_draw must match sample_logits
+// bit-for-bit for identical RNG streams.
+TEST_CASE(Inkling2TopCandsFixture, exact_weight_tie_and_sample_logits_parity) {
+    std::mt19937_64 rng(7331);
+    std::vector<int32_t> row;
+
+    // Counterexample 1: distinct raw logits [0, 1e-17] collapse to identical
+    // double exp weights (1.0). sampler_distribution breaks weight ties by lowest ID
+    // (token 0), while sample_logits ranks raw logits first (token 1).
+    {
+        std::vector<float> logits(2048, -20.0f);
+        logits[0] = 0.0f;
+        logits[1] = 1e-17f;
+        SamplerCfg cfg;
+        cfg.temp = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 0.25f;
+        CHECK(kernel_row(logits, cfg.temp, rng, row));
+
+        Inkling2Distribution fast_dist, ref_dist;
+        sampler_distribution(logits.data(), (int) logits.size(), cfg, {}, ref_dist);
+        CHECK(inkling2_top_cands_distribution(row.data(), (int) logits.size(), cfg, fast_dist));
+        CHECK(fast_dist == ref_dist);
+        CHECK(fast_dist.size() == 1 && fast_dist[0].second == 0);
+
+        Inkling2Distribution fast_samp;
+        // Distinct logits [0, 1e-17] collapse to identical float/double weights at the
+        // cut boundary, so sample_distribution falls back to sample_logits directly.
+        CHECK(!inkling2_top_cands_sample_distribution(row.data(), (int) logits.size(), cfg, fast_samp));
+        CHECK(fast_samp.empty());
+    }
+
+    // Counterexample 2: low temperature (0.001 -> inv_t = 1000) where float
+    // exp(x * inv_t - maxv) in sample_logits differs from double exp((double)x * inv_t - maxv).
+    {
+        const int vocab = 1024;
+        std::vector<float> logits(vocab, -10.0f);
+        logits[0] = 12.3456f;
+        logits[1] = 12.3455f;
+        logits[2] = 12.3440f;
+        logits[3] = 12.3420f;
+        SamplerCfg cfg;
+        cfg.temp = 0.001f;
+        cfg.top_k = 0;
+        cfg.top_p = 0.23f;
+        CHECK(kernel_row(logits, cfg.temp, rng, row));
+
+        Inkling2Distribution fast_dist, ref_dist;
+        sampler_distribution(logits.data(), vocab, cfg, {}, ref_dist);
+        if (inkling2_top_cands_distribution(row.data(), vocab, cfg, fast_dist)) {
+            std::sort(fast_dist.begin(), fast_dist.end());
+            std::sort(ref_dist.begin(), ref_dist.end());
+            CHECK(fast_dist == ref_dist);
+        }
+
+        Inkling2Distribution fast_samp;
+        const bool host_only = sample_logits_host_only(cfg, vocab);
+        CHECK(inkling2_top_cands_sample_distribution(row.data(), vocab, cfg, fast_samp) == host_only);
+        if (host_only) {
+            for (uint64_t seed = 1; seed <= 256; ++seed) {
+                std::mt19937_64 r1(seed), r2(seed);
+                const int got = sampler_draw(fast_samp, std::uniform_real_distribution<double>()(r1));
+                const int ref = sample_logits(logits.data(), vocab, cfg, {}, r2);
+                CHECK(got == ref);
+            }
+        }
+    }
+
+    // Counterexample 3: tied retained entries in unrestricted top_p must fall
+    // back because nucleus_cutoff's value-only sort leaves tied survivors in
+    // unspecified order (distribution order and identical-RNG draws could differ).
+    {
+        const int vocab = 256;
+        std::vector<float> logits(vocab, -20.0f);
+        logits[0] = 1.0f;
+        logits[5] = 1.0f;
+        logits[9] = 0.0f;
+        SamplerCfg cfg;
+        cfg.temp = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 0.80f; // retains both tied tokens 0 and 5
+        CHECK(kernel_row(logits, cfg.temp, rng, row));
+        Inkling2Distribution fast_dist, fast_samp;
+        CHECK(!inkling2_top_cands_distribution(row.data(), vocab, cfg, fast_dist));
+        CHECK(fast_dist.empty());
+        CHECK(!inkling2_top_cands_sample_distribution(row.data(), vocab, cfg, fast_samp));
+        CHECK(fast_samp.empty());
+    }
+
+    // Broad randomized sweep verifying inkling2_top_cands_sample_distribution matches
+    // sample_logits on identical uniform draws across temperatures, top_k, and top_p.
+    {
+        const int vocab = 1024;
+        int sampled_settled = 0;
+        for (int r = 0; r < 24; ++r) {
+            const auto logits = lm_row(vocab, r % 2 ? 4 : 20, 14.0f, rng);
+            for (float temp : {0.001f, 0.6f, 0.8f, 1.0f}) {
+                if (!kernel_row(logits, temp, rng, row)) continue;
+                for (int top_k : {0, 1, 5, 20, 40}) {
+                    for (float top_p : {0.23f, 0.5f, 0.9f, 0.95f, 1.0f}) {
+                        SamplerCfg cfg;
+                        cfg.temp = temp;
+                        cfg.top_k = top_k;
+                        cfg.top_p = top_p;
+                        Inkling2Distribution fast_samp;
+                        if (!inkling2_top_cands_sample_distribution(row.data(), vocab, cfg, fast_samp)) continue;
+                        ++sampled_settled;
+                        for (uint64_t seed = 1; seed <= 8; ++seed) {
+                            std::mt19937_64 r1(seed * 17 + (uint64_t) r), r2(seed * 17 + (uint64_t) r);
+                            const int got = sampler_draw(fast_samp, std::uniform_real_distribution<double>()(r1));
+                            const int ref = sample_logits(logits.data(), vocab, cfg, {}, r2);
+                            CHECK(got == ref);
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(sampled_settled > 200);
     }
 }
 
@@ -188,27 +307,31 @@ TEST_CASE(Inkling2TopCandsFixture, malformed_and_history_dependent_rows) {
         bad[i] = -1;
         CHECK(!inkling2_top_cands_distribution(bad.data(), 3, cfg, p));
         CHECK(p.empty());
+        CHECK(!inkling2_top_cands_sample_distribution(bad.data(), 3, cfg, p));
+        CHECK(p.empty());
     }
     auto bad = row;
     bad[0] = 257;
     CHECK(!inkling2_top_cands_distribution(bad.data(), 1000, cfg, p));
+    CHECK(!inkling2_top_cands_sample_distribution(bad.data(), 1000, cfg, p));
     bad = row;
     bad[5] = bad[7];
     CHECK(!inkling2_top_cands_distribution(bad.data(), 3, cfg, p));
+    CHECK(!inkling2_top_cands_sample_distribution(bad.data(), 3, cfg, p));
     for (auto modifier : {&SamplerCfg::freq_pen, &SamplerCfg::pres_pen, &SamplerCfg::rep_pen}) {
         auto modified = cfg;
         modified.*modifier = 1.1f;
         CHECK(!inkling2_top_cands_distribution(row.data(), 3, modified, p));
+        CHECK(!inkling2_top_cands_sample_distribution(row.data(), 3, modified, p));
     }
 }
 
 namespace {
-struct Inkling2DiceFixture {};
+struct Inkling2TwoDSDSamplingFixture {};
 
-// Use the real executor (including d1 freezes, d2 forks, and bonus restarts).
-// Target logits depend on the parent and position, so a stale branch changes
-// the AR reference. The stationary mode supplies known marginals.
-struct DiceRunner final : Inkling2TwoDSDRunner {
+// Exercise the real 2DSD executor (including d1 freezes, d2 forks, and bonus restarts).
+// Target logits depend on the parent and position, so a stale branch changes the AR reference.
+struct SamplingRunner final : Inkling2TwoDSDRunner {
     int prefix = 11;
     int proposal = 0;
     bool stationary = false;
@@ -249,26 +372,18 @@ struct DiceRunner final : Inkling2TwoDSDRunner {
                 auto q = target(pos, parent);
                 if (proposal == 1) std::reverse(q.begin(), q.end());
                 if (proposal == 2) std::fill(q.begin(), q.end(), 0.f);
-                std::vector<std::pair<double, int>> ranked;
-                for (int v = 0; v < 6; ++v) {
-                    const double g = ggml_inkling2_gumbel(r.dice.nonce, pos, v);
-                    ranked.emplace_back(q[v] + r.dice.temperature * g, v);
-                }
-                std::sort(ranked.rbegin(), ranked.rend());
-                parent = ranked[0].second;
+                parent = (int) (std::max_element(q.begin(), q.end()) - q.begin());
                 d.tokens.push_back(parent);
-                if (r.dice.enabled()) d.alternatives.push_back(ranked[1].second);
             }
         }
         return true;
     }
 };
 
-bool run_dice(DiceRunner & runner, const SamplerCfg & cfg, uint64_t seed, int length,
-              Inkling2TwoDSDStats & stats, std::vector<int32_t> & tokens, bool missing = false) {
+bool run_sampled_2dsd(SamplingRunner & runner, const SamplerCfg & cfg, uint64_t seed, int length,
+                      Inkling2TwoDSDStats & stats, std::vector<int32_t> & tokens, bool missing = false) {
     std::mt19937_64 rng(seed);
     Inkling2TwoDSDSamplerHooks hooks;
-    hooks.dice = inkling2_request_dice(cfg, rng);
     hooks.capture = [&](int row, Inkling2TwoDSDDepthRSample & payload) {
         if (!missing) payload.logits = runner.readouts[row];
     };
@@ -276,11 +391,11 @@ bool run_dice(DiceRunner & runner, const SamplerCfg & cfg, uint64_t seed, int le
     hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int pos) {
         ++draws;
         if (pos != 11 + draws) return -1;
-        return inkling2_sample_target(payload, 6, pos, cfg, tokens, rng, hooks.dice);
+        return inkling2_sample_target(payload, 6, cfg, tokens, rng);
     };
     Inkling2TwoDSDDepthRSample first;
     first.logits = runner.target(11, 0);
-    const int first_tok = inkling2_sample_target(first, 6, 11, cfg, tokens, rng, hooks.dice);
+    const int first_tok = inkling2_sample_target(first, 6, cfg, tokens, rng);
     auto commit = [&](int32_t & tok) {
         tokens.push_back(tok);
         return (int) tokens.size() < length;
@@ -293,7 +408,7 @@ bool run_dice(DiceRunner & runner, const SamplerCfg & cfg, uint64_t seed, int le
 }
 } // namespace
 
-TEST_CASE(Inkling2DiceFixture, identical_to_autoregression_across_proposals_and_seeds) {
+TEST_CASE(Inkling2TwoDSDSamplingFixture, identical_to_autoregression_across_proposals_and_seeds) {
     int forks = 0, bonus = 0, main = 0;
     for (int mode = 0; mode < 6; ++mode) {
         SamplerCfg cfg;
@@ -311,25 +426,18 @@ TEST_CASE(Inkling2DiceFixture, identical_to_autoregression_across_proposals_and_
         for (int n = 0; n < 8; ++n) {
             const uint64_t seed = cfg.seeded() ? cfg.seed : uint64_t(971 + n);
             std::mt19937_64 rng(seed);
-            const uint64_t nonce = cfg.seeded() ? 0 : rng();
-            DiceRunner runner;
+            SamplingRunner runner;
             std::vector<int32_t> ref;
             for (int pos = 11; pos < 75; ++pos) {
                 auto logits = runner.target(pos, ref.empty() ? 0 : ref.back());
-                if (cfg.seeded()) {
-                    ref.push_back(sample_logits(logits.data(), 6, cfg, ref, rng));
-                } else {
-                    Inkling2Distribution p;
-                    sampler_distribution(logits.data(), 6, cfg, ref, p);
-                    ref.push_back(inkling2_gumbel_max(p, nonce, pos));
-                }
+                ref.push_back(sample_logits(logits.data(), 6, cfg, ref, rng));
             }
             for (int proposal = 0; proposal < 3; ++proposal) {
-                DiceRunner tree;
+                SamplingRunner tree;
                 tree.proposal = proposal;
                 Inkling2TwoDSDStats stats;
                 std::vector<int32_t> got;
-                CHECK(run_dice(tree, cfg, seed, 64, stats, got));
+                CHECK(run_sampled_2dsd(tree, cfg, seed, 64, stats, got));
                 CHECK(got == ref);
                 forks += stats.commit_fork;
                 bonus += stats.commit_bonus;
@@ -340,17 +448,17 @@ TEST_CASE(Inkling2DiceFixture, identical_to_autoregression_across_proposals_and_
     CHECK(forks > 0 && bonus > 0 && main > 0);
 }
 
-TEST_CASE(Inkling2DiceFixture, missing_payload_cannot_emit_argmax) {
+TEST_CASE(Inkling2TwoDSDSamplingFixture, missing_payload_cannot_emit_argmax) {
     SamplerCfg cfg;
     cfg.temp = 1;
-    DiceRunner runner;
+    SamplingRunner runner;
     Inkling2TwoDSDStats stats;
     std::vector<int32_t> got;
-    CHECK(run_dice(runner, cfg, 79, 10, stats, got, true));
+    CHECK(run_sampled_2dsd(runner, cfg, 79, 10, stats, got, true));
     CHECK(got.size() == 1);
 }
 
-TEST_CASE(Inkling2DiceFixture, sampled_tree_marginals) {
+TEST_CASE(Inkling2TwoDSDSamplingFixture, sampled_tree_marginals) {
     std::mt19937_64 seeds(5968);
     for (int mode = 0; mode < 3; ++mode) {
         SamplerCfg cfg;
@@ -361,16 +469,16 @@ TEST_CASE(Inkling2DiceFixture, sampled_tree_marginals) {
         constexpr int rounds = 4000, length = 8;
         int hist[6] = {};
         for (int r = 0; r < rounds; ++r) {
-            DiceRunner runner;
+            SamplingRunner runner;
             runner.stationary = true;
             runner.proposal = mode;
             Inkling2TwoDSDStats stats;
             std::vector<int32_t> got;
-            CHECK(run_dice(runner, cfg, seeds(), length, stats, got));
+            CHECK(run_sampled_2dsd(runner, cfg, seeds(), length, stats, got));
             for (int id : got) ++hist[id];
         }
         Inkling2Distribution p;
-        DiceRunner reference;
+        SamplingRunner reference;
         reference.stationary = true;
         sampler_distribution(reference.target(0, 0).data(), 6, cfg, {}, p);
         double chi2 = 0;
@@ -413,17 +521,14 @@ TEST_CASE(Inkling2TopCandsFixture, capture_falls_back_to_the_correct_full_row) {
             CHECK(payload.probs.empty());
             CHECK(payload.logits == std::vector<float>(logits.begin() + 4, logits.end()));
         }
-        if (!cfg.seeded()) {
-            Inkling2Distribution p;
-            sampler_distribution(logits.data() + 4, 4, cfg, {}, p);
-            for (uint64_t nonce = 0; nonce < 500; ++nonce) {
-                CHECK(inkling2_sample_target(payload, 4, 5, cfg, {}, rng, {nonce, 1}) ==
-                      inkling2_gumbel_max(p, nonce, 5));
-            }
+        for (uint64_t seed = 1; seed <= 64; ++seed) {
+            std::mt19937_64 r1(seed), r2(seed);
+            CHECK(inkling2_sample_target(payload, 4, cfg, {}, r1) ==
+                  sample_logits(logits.data() + 4, 4, cfg, {}, r2));
         }
     }
     inkling2_capture_target(batch, 2, cfg, payload);
-    CHECK(inkling2_sample_target(payload, 4, 5, cfg, {}, rng, {}) < 0);
+    CHECK(inkling2_sample_target(payload, 4, cfg, {}, rng) < 0);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_backend_free(cpu);
@@ -526,6 +631,68 @@ TEST_CASE(Inkling2ShortlistFixture, physical_q4_rows_match_the_map_after_slot_re
     ggml_backend_free(cpu);
 }
 
+// Regression for P1: if replayed cold observations disable the shortlist during
+// cold prepare(), the newly allocated device buffer must be released so the
+// next request performs a full cold upload instead of reading uninitialized IDs.
+TEST_CASE(Inkling2ShortlistFixture, cold_init_failure_releases_buffer_for_next_request) {
+    using Map = Inkling2ShortlistMap;
+    auto * cpu = ggml_backend_cpu_init();
+    auto * ctx = ggml_init({4096, nullptr, true});
+    Inkling2Weights w;
+    w.twodsd.vocab_size = 40000;
+    w.eos_id = 39999;
+    w.eos_chat_id = 39998;
+    w.twodsd.lm_head_q4 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, w.twodsd.vocab_size);
+    auto * full = w.twodsd.lm_head_q4;
+    auto * buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    std::vector<uint8_t> bytes(ggml_nbytes(full), 0);
+    // Make low IDs [0..7231] strongly parallel (+56) to mean_w so mean_w > 0,
+    // while high IDs [7232..39999] are anti-parallel (-8). Anti-Cone then selects
+    // [7232..39999] as canonical top-32K and excludes [0..7231].
+    const uint16_t fp16_one = 0x3c00u;
+    const uint16_t fp16_eight = 0x4800u;
+    for (int i = 0; i < w.twodsd.vocab_size; ++i) {
+        uint8_t * row = &bytes[(size_t) i * full->nb[1]];
+        const uint16_t scale = (i >= 7232) ? fp16_one : fp16_eight;
+        const uint8_t qbyte = (i >= 7232) ? 0x00u : 0xFFu;
+        std::memcpy(row, &scale, sizeof(scale));
+        std::memset(row + 2, qbyte, full->nb[1] - 2);
+        std::memcpy(row + 6, &i, sizeof(i));
+    }
+    ggml_backend_tensor_set(full, bytes.data(), 0, bytes.size());
+
+    Inkling2DraftShortlist shortlist;
+    shortlist.begin(w, {});
+    // Before cold prepare(), map uses identity [0..32767], so observing [0..29]
+    // looks like 100% hits (active stays true), while accumulating in pending_cold_obs_.
+    // Once cold prepare() re-ranks via Anti-Cone, [0..29] all miss -> disables map!
+    for (int i = 0; i < 30; ++i) shortlist.observe(i);
+    CHECK(!shortlist.prepare(cpu));
+    CHECK(shortlist.device_bytes() == 0);
+    CHECK(shortlist.projection() == nullptr && shortlist.global_ids() == nullptr);
+
+    // Next request must cleanly allocate and upload ALL 32,768 IDs and rows.
+    shortlist.begin(w, {123});
+    CHECK(shortlist.prepare(cpu));
+    auto * compact = shortlist.projection();
+    auto * ids = shortlist.global_ids();
+    CHECK(compact != nullptr && ids != nullptr);
+    std::vector<int32_t> map(Map::rows);
+    std::vector<uint8_t> got(ggml_nbytes(compact));
+    ggml_backend_tensor_get(ids, map.data(), 0, ggml_nbytes(ids));
+    ggml_backend_tensor_get(compact, got.data(), 0, got.size());
+    for (int i = 0; i < Map::rows; ++i) {
+        CHECK(map[i] >= 0 && map[i] < w.twodsd.vocab_size);
+        CHECK(std::memcmp(&got[(size_t) i * compact->nb[1]],
+                          &bytes[(size_t) map[i] * full->nb[1]], full->nb[1]) == 0);
+    }
+
+    shortlist.release();
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+}
+
 TEST_CASE(Inkling2ShortlistFixture, anticone_recovers_high_id_antiparallel_q4_rows) {
     using Map = Inkling2ShortlistMap;
     auto * cpu = ggml_backend_cpu_init();
@@ -565,41 +732,4 @@ TEST_CASE(Inkling2ShortlistFixture, anticone_recovers_high_id_antiparallel_q4_ro
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     ggml_backend_free(cpu);
-}
-
-TEST_CASE(Inkling2DiceFixture, alternate_child_then_miss_stops_the_walk) {
-    DiceRunner runner;
-    Inkling2TwoDSDStats stats;
-    auto cfg = inkling2_2dsd_default_config(1, 3);
-    Inkling2TwoDSDSamplerHooks hooks;
-    hooks.dice = {0, 0.8f}; // zero is a valid nonce
-    hooks.capture = [](int, Inkling2TwoDSDDepthRSample & out) {
-        out.probs = {{1.0f, 4}};
-    };
-    std::vector<int> draws;
-    hooks.sample = [&](const Inkling2TwoDSDDepthRSample & p, int pos) {
-        draws.push_back(pos);
-        return inkling2_gumbel_max(p.probs, hooks.dice.nonce, pos);
-    };
-    Inkling2TwoDSDSession session(runner, cfg, stats, 40, &hooks);
-    std::string err;
-    CHECK(session.seed_cursor(0, 11, err));
-    std::vector<Inkling2TwoDSDDraftReq> reqs;
-    std::vector<int> heads, widths;
-    session.collect_draft_reqs(reqs, heads, widths);
-    CHECK(reqs.size() == 1 && reqs[0].dice.enabled() && reqs[0].anchor_pos == 11);
-    Inkling2TwoDSDDraftOut draft;
-    draft.tokens = {1, 2};
-    draft.alternatives = {4, 5};
-    session.apply_draft_outs(heads, widths, {draft});
-    std::vector<int> ids, rows;
-    std::vector<int32_t> greedy;
-    std::vector<Inkling2TwoDSDNodeDesc> nodes;
-    CHECK(session.collect_active(ids, nodes, err));
-    CHECK(runner.advance_nodes(nodes, session.readout_mask(), rows, greedy));
-    bool stopped = false;
-    CHECK(session.apply_step_and_verify(ids, rows, greedy, [](int32_t &) { return true; }, stopped, err));
-    CHECK(!stopped && stats.commit_fork == 1 && stats.commit_bonus == 1);
-    CHECK(draws == std::vector<int>({12, 13}));
-    CHECK(session.cursor_pos() == 13 && session.cursor_token() == 4 && session.cursor_depth() == 0);
 }

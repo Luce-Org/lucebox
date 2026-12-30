@@ -14,23 +14,22 @@
 namespace luce::common {
 namespace {
 
-// Subop 48 returns [primary[L], alternate[L]] in global IDs. Keep
-// subop 40 for the original full-vocabulary greedy graph.
+// Subop 48 returns winning global token IDs [L] from compact local candidate IDs.
+// Keep subop 40 for the original full-vocabulary greedy graph.
 static ggml_tensor * inkling2_2dsd_markov_topk_step(
         ggml_context * c, ggml_tensor * cand_ids, ggml_tensor * base_logits,
-        ggml_tensor * prev_tok, const Inkling2TwoDSDWeights & td, int step,
-        ggml_tensor * rank_meta, ggml_tensor * global_ids) {
-    ggml_tensor * res = ggml_new_tensor_1d(c, GGML_TYPE_I32, prev_tok->ne[0] * (rank_meta ? 2 : 1));
+        ggml_tensor * prev_tok, const Inkling2TwoDSDWeights & td,
+        ggml_tensor * global_ids) {
+    ggml_tensor * res = ggml_new_tensor_1d(c, GGML_TYPE_I32, prev_tok->ne[0]);
     res->op = GGML_OP_INKLING2_OP;
     res->src[0] = cand_ids;
     res->src[1] = base_logits;
     res->src[2] = prev_tok;
     res->src[3] = td.markov_w1;
     res->src[4] = td.markov_w2;
-    res->src[5] = rank_meta;
-    res->src[6] = global_ids;
-    set_op_i32(res, 0, rank_meta ? 48 : 40);
-    set_op_i32(res, 1, rank_meta ? step + 1 : td.vocab_size);
+    res->src[5] = global_ids;
+    set_op_i32(res, 0, global_ids ? 48 : 40);
+    set_op_i32(res, 1, global_ids ? 0 : td.vocab_size);
     return res;
 }
 
@@ -294,6 +293,7 @@ bool Inkling2DraftShortlist::prepare(ggml_backend_t backend) {
         }
         clear_pending_prompt();
         if (!map_.active()) {
+            release();
             return false;
         }
     }
@@ -432,9 +432,6 @@ bool inkling2_2dsd_draft_batch(
 
     int max_span = 0;
     for (const auto & r : requests) {
-        // A graph batch belongs to exactly one slot/request.
-        if (r.dice.nonce != requests.front().dice.nonce ||
-            r.dice.temperature != requests.front().dice.temperature) return false;
         max_span = std::max(max_span, (int) r.span_slots.size());
     }
     if (max_span > 16) {
@@ -453,13 +450,10 @@ bool inkling2_2dsd_draft_batch(
     }
     const int64_t kv_span = std::min<int64_t>(tc.draft_cap, ((kv_used + 255) / 256) * 256);
 
-    const auto dice = requests.front().dice;
     const bool compact = shortlist && shortlist->prepare(target_backend);
     const int draft_vocab = compact ? Inkling2ShortlistMap::rows : td.vocab_size;
-    const bool ranked = compact || dice.enabled();
-    // L_b is in [1,8]. Give each graph variant a disjoint bucket range.
-    // Temperature, nonce, positions, and map contents are replay inputs.
-    const int variant = compact ? 2 : ranked ? 1 : 0;
+    // L_b is in [1,8]. Keep full-vocab (0) and compact-shortlist (1) graphs disjoint.
+    const int variant = compact ? 1 : 0;
     const auto key = std::make_tuple(variant * 8 + L_b, S_b, kv_span);
     const int meta_size = 3 + L_b;
     auto & g = tc.draft_graphs[key];
@@ -475,7 +469,7 @@ bool inkling2_2dsd_draft_batch(
         g.inp_heads      = ggml_new_tensor_1d(c, GGML_TYPE_I32, L_b);
         g.inp_block_pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, B * L_b);
         g.inp_block_wpos = ggml_new_tensor_1d(c, GGML_TYPE_I32, B * L_b);
-        g.inp_draft_meta = ggml_new_tensor_1d(c, GGML_TYPE_I32, ranked ? 2 * meta_size : meta_size);
+        g.inp_draft_meta = ggml_new_tensor_1d(c, GGML_TYPE_I32, meta_size);
         ggml_set_input(g.inp_heads);
         ggml_set_input(g.inp_block_pos);
         ggml_set_input(g.inp_block_wpos);
@@ -578,8 +572,6 @@ bool inkling2_2dsd_draft_batch(
         }
 
         ggml_tensor * topk_cands = ggml_inkling2_dspark_topk_cands(c, base_logits, draft_vocab);
-        ggml_tensor * rank_meta = ranked
-            ? ggml_view_1d(c, g.inp_draft_meta, meta_size, meta_size * sizeof(int32_t)) : nullptr;
 
         ggml_tensor * prev = g.inp_heads; // I32 [L_b]
         ggml_tensor * before_all = nullptr;
@@ -592,9 +584,9 @@ bool inkling2_2dsd_draft_batch(
             ggml_tensor * cands_s = ggml_view_2d(
                 c, topk_cands, 1024, L_b, topk_cands->nb[1],
                 (size_t) (s * L_b) * topk_cands->nb[1]);
-            auto * picks = inkling2_2dsd_markov_topk_step(c, cands_s, base_s, prev, td, s, rank_meta,
+            auto * picks = inkling2_2dsd_markov_topk_step(c, cands_s, base_s, prev, td,
                                                          compact ? shortlist->global_ids() : nullptr);
-            prev = ranked ? ggml_view_1d(c, picks, L_b, 0) : picks;
+            prev = picks;
             tokens_all = (s == 0) ? picks : ggml_concat(c, tokens_all, picks, 0);
         }
 
@@ -629,12 +621,7 @@ bool inkling2_2dsd_draft_batch(
     std::vector<int32_t> heads(L_b, requests[0].head_token);
     std::vector<int32_t> blk_pos(B * L_b, 0);
     std::vector<int32_t> blk_wpos(B * L_b, scratch_kv);
-    std::vector<int32_t> dmeta(ranked ? 2 * meta_size : meta_size, 0);
-    if (ranked) {
-        dmeta[meta_size] = (int32_t) dice.nonce;
-        dmeta[meta_size + 1] = (int32_t) (dice.nonce >> 32);
-        std::memcpy(&dmeta[meta_size + 2], &dice.temperature, sizeof(float));
-    }
+    std::vector<int32_t> dmeta(meta_size, 0);
     dmeta[0] = pref_len_kv;
     dmeta[1] = L_b;
     dmeta[2] = S_b;
@@ -651,7 +638,6 @@ bool inkling2_2dsd_draft_batch(
         const int slen   = (l < n_req) ? (int) req.span_slots.size() : 0;
         heads[l]     = req.head_token;
         dmeta[3 + l] = slen;
-        if (ranked) dmeta[meta_size + 3 + l] = req.anchor_pos;
 
         const int depth_idx = std::clamp(req.depth - 1, 0, tc.n_depths - 1);
         for (int j = 0; j < slen; ++j) {
@@ -681,8 +667,7 @@ bool inkling2_2dsd_draft_batch(
         return false;
     }
 
-    const int stride = ranked ? 2 * L_b : L_b;
-    std::vector<int32_t> all_toks((size_t) n_spec * stride);
+    std::vector<int32_t> all_toks((size_t) n_spec * L_b);
     std::vector<float>   all_conf((size_t) n_spec * L_b);
     ggml_backend_tensor_get(g.out_tokens, all_toks.data(), 0, all_toks.size() * sizeof(int32_t));
     ggml_backend_tensor_get(g.out_conf,   all_conf.data(), 0, all_conf.size() * sizeof(float));
@@ -690,11 +675,9 @@ bool inkling2_2dsd_draft_batch(
     out.resize(n_req);
     for (int l = 0; l < n_req; ++l) {
         out[l].tokens.resize(n_spec);
-        if (dice.enabled()) out[l].alternatives.resize(n_spec);
         out[l].confidence.resize(n_spec);
         for (int s = 0; s < n_spec; ++s) {
-            out[l].tokens[s]     = all_toks[(size_t) s * stride + l];
-            if (dice.enabled()) out[l].alternatives[s] = all_toks[(size_t) s * stride + L_b + l];
+            out[l].tokens[s]     = all_toks[(size_t) s * L_b + l];
             out[l].confidence[s] = all_conf[(size_t) s * L_b + l];
         }
     }

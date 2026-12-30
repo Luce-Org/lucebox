@@ -15,14 +15,7 @@
 
 namespace luce::common {
 
-struct Inkling2Dice {
-    uint64_t nonce = 0;
-    float temperature = 0;
-    bool enabled() const { return temperature > 0; }
-};
-
 struct Inkling2TwoDSDDraftReq {
-    Inkling2Dice     dice;
     int32_t          head_token = 0;
     int              anchor_pos = 0; // parent_pos + 1 = prefix_len + span_slots.size()
     int              depth      = 3; // 1, 2, or 3 (drafting parent's readout depth)
@@ -31,7 +24,6 @@ struct Inkling2TwoDSDDraftReq {
 
 struct Inkling2TwoDSDDraftOut {
     std::vector<int32_t> tokens;     // size = block_size - 1 (7)
-    std::vector<int32_t> alternatives; // second distinct Gumbel-ranked token per slot, DICE only
     std::vector<float>   confidence; // size = block_size - 1 (7), probabilities in [0, 1]
 };
 

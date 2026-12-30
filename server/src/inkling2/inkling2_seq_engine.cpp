@@ -642,8 +642,6 @@ BatchEngine::AdmitResult Inkling2SeqEngine::admit_with_prefix(
     Inkling2Cache & sc = slot_caches_[(size_t) slot];
     reset_slot_session(slot);
     st.shortlist.begin(weights_, prompt);
-    // Keep maximal rejection coupling default (shared-Gumbel DICE regressed sampled ar).
-    st.hooks.dice = {};
     st.prompt = prompt;
     st.prefill_pos = 0;
     st.draft_window_rebased = false;
@@ -1006,8 +1004,8 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
         }
         if (is_last) {
             if (!is_greedy) {
-                first_tok = inkling2_sample_target(first, n_vocab, sl.prompt_len, sl.sampler,
-                                                    sl.penalty_history(), sl.rng, st.hooks.dice);
+                first_tok = inkling2_sample_target(first, n_vocab, sl.sampler,
+                                                    sl.penalty_history(), sl.rng);
                 if (first_tok < 0) {
                     result.prefills.clear();
                     result.error = "inkling2 2dsd missing prefill logits";
@@ -1075,9 +1073,9 @@ BatchEngine::StepResult Inkling2SeqEngine::step(const StepPlan & plan) {
                         (size_t) row >= st.cur_global_readout_idx->size()) return;
                     inkling2_capture_target(*st.cur_batch_sample, (*st.cur_global_readout_idx)[row], sl.sampler, out);
                 };
-                st.hooks.sample = [&st, &sl, n_vocab](const Inkling2TwoDSDDepthRSample & payload, int pos) {
-                    return inkling2_sample_target(payload, n_vocab, pos, sl.sampler,
-                                                   st.cur_penalty_hist, sl.rng, st.hooks.dice);
+                st.hooks.sample = [&st, &sl, n_vocab](const Inkling2TwoDSDDepthRSample & payload, int) {
+                    return inkling2_sample_target(payload, n_vocab, sl.sampler,
+                                                   st.cur_penalty_hist, sl.rng);
                 };
             }
             st.session = std::make_unique<Inkling2TwoDSDSession>(

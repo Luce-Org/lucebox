@@ -88,7 +88,7 @@ static void inkling2_clip_qr_rel_table(
     // for the remote bias calculation. Extent zero addresses just -sink.
     GGML_ASSERT(!saturated || out_factors);
     const int64_t rt_elems = saturated ? 0 : (rel_extent + 1) * n_head * T;
-    const int64_t factors = out_factors ? (d_rel + 1) * n_head * T : 0;
+    const int64_t factors = out_factors ? (int64_t) (d_rel + 1) * n_head * T : 0;
     ggml_tensor * buf = ggml_new_tensor_1d(c, GGML_TYPE_F32, q_elems + rt_elems + factors);
     buf->op = GGML_OP_INKLING2_OP;
     buf->src[0] = q_raw;
@@ -117,7 +117,7 @@ static void inkling2_clip_qr_rel_table(
         *out_factors = ggml_view_1d(c, buf, factors, (q_elems + rt_elems) * sizeof(float));
     }
     const int64_t rows = saturated ? 1 : rel_extent + 1;
-    const int64_t offset = saturated ? q_elems + d_rel * n_head * T : q_elems;
+    const int64_t offset = saturated ? q_elems + (int64_t) d_rel * n_head * T : q_elems;
     *out_rt = ggml_view_3d(c, buf, rows, n_head, T, rows * sizeof(float),
                            rows * n_head * sizeof(float), offset * sizeof(float));
 }
@@ -2125,7 +2125,10 @@ bool Inkling2DSparkShortlist::prepare(ggml_backend_t backend) {
             }
         }
         clear_pending_prompt();
-        if (!map_.active()) return false;
+        if (!map_.active()) {
+            release();
+            return false;
+        }
     }
     if (!cold && !map_.pending()) return true;
 

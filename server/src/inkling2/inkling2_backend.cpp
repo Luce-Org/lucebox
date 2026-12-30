@@ -702,6 +702,7 @@ ModelBackend::MemoryReport Inkling2Backend::memory_report_for(
         if (cache.dspark_kv_buf) {
             allocated += ggml_backend_buffer_get_size(cache.dspark_kv_buf);
         }
+        allocated += cache.dspark_shortlist.device_bytes();
 
         // When cache.tree.active is true, k_cache/v_cache/conv_state are zero-copy
         // aliases (alias_ctx) into tree.prefix_* inside cache.buf.
@@ -904,8 +905,6 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     if (use_2dsd) {
         std::mt19937_64 rng_2d;
         if (!is_greedy) rng_2d.seed(request_rng_seed(req.sampler));
-        // Keep maximal rejection coupling default (shared-Gumbel DICE regressed sampled ar).
-        const Inkling2Dice dice{};
         const auto t_pre0 = std::chrono::steady_clock::now();
         int pos_2d = restored;
         int32_t first_tok = -1;
@@ -1007,8 +1006,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             history_2d = req.prompt;
             Inkling2TwoDSDDepthRSample first;
             first.logits = std::move(first_logits);
-            first_tok = inkling2_sample_target(first, n_vocab_2d, n_prompt_2d, req.sampler,
-                                                history_2d, rng_2d, dice);
+            first_tok = inkling2_sample_target(first, n_vocab_2d, req.sampler,
+                                                history_2d, rng_2d);
             if (first_tok < 0) {
                 result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd missing prefill logits");
                 return result;
@@ -1069,12 +1068,11 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
         Inkling2TwoDSDSamplerHooks sample_hooks;
         if (!is_greedy) {
-            sample_hooks.dice = dice;
             sample_hooks.capture = [&](int row, Inkling2TwoDSDDepthRSample & out) {
                 inkling2_capture_target(last_sample, row, req.sampler, out);
             };
-            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int pos) {
-                return inkling2_sample_target(payload, n_vocab_2d, pos, req.sampler, history_2d, rng_2d, dice);
+            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int) {
+                return inkling2_sample_target(payload, n_vocab_2d, req.sampler, history_2d, rng_2d);
             };
         }
 
@@ -1207,7 +1205,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     auto sample_row_fast = [&](const Inkling2ForwardOut & fr, int row_idx) -> int32_t {
         if (!fr.top_cands.empty()) {
             const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
-            if (inkling2_top_cands_distribution(rc, n_vocab, req.sampler, fast_cands)) {
+            if (inkling2_top_cands_sample_distribution(rc, n_vocab, req.sampler, fast_cands)) {
                 return sampler_draw(fast_cands, std::uniform_real_distribution<double>()(rng));
             }
             // Rare fallback (flat high-temperature distribution): fetch only this single row

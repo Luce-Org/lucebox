@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -174,6 +175,45 @@ public:
     Inkling2DSparkShortlist() = default;
     Inkling2DSparkShortlist(const Inkling2DSparkShortlist &) = delete;
     Inkling2DSparkShortlist & operator=(const Inkling2DSparkShortlist &) = delete;
+    Inkling2DSparkShortlist(Inkling2DSparkShortlist && o) noexcept
+        : map_(std::move(o.map_)),
+          canonical_ids_(std::move(o.canonical_ids_)),
+          last_prompt_(std::move(o.last_prompt_)),
+          pending_cold_obs_(std::move(o.pending_cold_obs_)),
+          vocab_size_(std::exchange(o.vocab_size_, 0)),
+          eos_id_(std::exchange(o.eos_id_, -1)),
+          eos_chat_id_(std::exchange(o.eos_chat_id_, -1)),
+          ctx_(std::exchange(o.ctx_, nullptr)),
+          buffer_(std::exchange(o.buffer_, nullptr)),
+          full_lm_(std::exchange(o.full_lm_, nullptr)),
+          full_fw_(std::exchange(o.full_fw_, nullptr)),
+          full_fb_(std::exchange(o.full_fb_, nullptr)),
+          lm_head_(std::exchange(o.lm_head_, nullptr)),
+          fold_w_(std::exchange(o.fold_w_, nullptr)),
+          fold_b_(std::exchange(o.fold_b_, nullptr)),
+          global_ids_(std::exchange(o.global_ids_, nullptr)) {}
+    Inkling2DSparkShortlist & operator=(Inkling2DSparkShortlist && o) noexcept {
+        if (this != &o) {
+            release();
+            map_ = std::move(o.map_);
+            canonical_ids_ = std::move(o.canonical_ids_);
+            last_prompt_ = std::move(o.last_prompt_);
+            pending_cold_obs_ = std::move(o.pending_cold_obs_);
+            vocab_size_ = std::exchange(o.vocab_size_, 0);
+            eos_id_ = std::exchange(o.eos_id_, -1);
+            eos_chat_id_ = std::exchange(o.eos_chat_id_, -1);
+            ctx_ = std::exchange(o.ctx_, nullptr);
+            buffer_ = std::exchange(o.buffer_, nullptr);
+            full_lm_ = std::exchange(o.full_lm_, nullptr);
+            full_fw_ = std::exchange(o.full_fw_, nullptr);
+            full_fb_ = std::exchange(o.full_fb_, nullptr);
+            lm_head_ = std::exchange(o.lm_head_, nullptr);
+            fold_w_ = std::exchange(o.fold_w_, nullptr);
+            fold_b_ = std::exchange(o.fold_b_, nullptr);
+            global_ids_ = std::exchange(o.global_ids_, nullptr);
+        }
+        return *this;
+    }
     ~Inkling2DSparkShortlist() { release(); }
 
     void begin(const Inkling2Weights & w, const std::vector<int32_t> & prompt);
@@ -192,6 +232,7 @@ public:
     bool prepare(ggml_backend_t backend);
     void disable() { map_.disable(); }
     void release();
+    size_t device_bytes() const { return buffer_ ? ggml_backend_buffer_get_size(buffer_) : 0; }
     const std::vector<int32_t> & ids() const { return map_.ids(); }
     ggml_tensor * lm_head() const { return lm_head_; }
     ggml_tensor * fold_weight() const { return fold_w_; }

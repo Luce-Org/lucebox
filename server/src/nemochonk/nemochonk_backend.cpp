@@ -746,9 +746,9 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                                             pos, T, v_embed.data(), true, true, true,
                                             v_logits, v_hidden,
                                             !mtp_debug && !use_gpu_greedy && !target_use_topk,
-                                            use_gpu_greedy ? nullptr : &logits_t,
+                                            &logits_t,
                                             use_gpu_greedy ? greedy_toks.data() : nullptr,
-                                            use_gpu_greedy ? nullptr : &logits_e_t,
+                                            &logits_e_t,
                                             target_use_topk ? kSpecTopK : 0,
                                             target_use_topk ? &target_top_ids : nullptr,
                                             target_use_topk ? &target_top_vals : nullptr)) {
@@ -929,15 +929,11 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
 
             cache_.cur_pos = pos + retained;
             cache_.mtp_cur_pos = catch_ok ? (pos + retained) : 0;
-            if (!use_gpu_greedy) {
-                if (!cont && last_row_idx != j) {
-                    fetch_row(j);
-                }
-                if (last_row_ptr && last_row_idx == j) {
-                    last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
-                }
-            } else if (!cont) {
-                last_logits_.clear();
+            if (!cont && last_row_idx != j) {
+                fetch_row(j);
+            }
+            if (last_row_ptr && last_row_idx == j) {
+                last_logits_.assign(last_row_ptr, last_row_ptr + vocab);
             }
             // Observe emitted tokens from this round for request-local shortlist admission.
             {

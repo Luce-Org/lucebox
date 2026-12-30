@@ -165,13 +165,62 @@ struct Qwen4ExpMtpDynamicVocab {
         owner_id = 0;
     }
 
-    // Plan admission of global token `tok` into the next dynamic ring slot.
+    // Plan prompt warming from canonical restored state: select up to
+    // ring_slots.size()/2 most recent distinct non-static prompt tokens.
+    // Tokens already resident in canonical ring slots are marked protected
+    // (`protect_ring`) so inserting missing tokens (oldest-first) never evicts
+    // a more recent prompt token.
+    void plan_warm(const int32_t * prompt_tokens, int n_prompt,
+                   std::vector<int32_t> & missing_oldest_first,
+                   std::vector<uint8_t> & protect_ring) {
+        missing_oldest_first.clear();
+        protect_ring.assign(ring_slots.size(), 0);
+        if (!enabled() || !prompt_tokens || n_prompt <= 0) return;
+
+        constexpr int32_t kSelectedMissing = -2;
+        const size_t max_warm = ring_slots.size() / 2;
+        size_t selected = 0;
+        for (int i = n_prompt - 1; i >= 0 && selected < max_warm; --i) {
+            const int32_t tok = prompt_tokens[i];
+            if (tok < 0 || tok >= n_vocab) continue;
+            const int32_t slot = g2l[(size_t) tok];
+            if (slot == kSelectedMissing) continue;
+            if (slot >= 0) {
+                auto it = std::lower_bound(ring_slots.begin(), ring_slots.end(), slot);
+                if (it == ring_slots.end() || *it != slot) continue; // static base: always resident
+                const size_t ridx = (size_t) (it - ring_slots.begin());
+                if (protect_ring[ridx]) continue;
+                protect_ring[ridx] = 1;
+                ++selected;
+            } else {
+                g2l[(size_t) tok] = kSelectedMissing;
+                missing_oldest_first.push_back(tok);
+                ++selected;
+            }
+        }
+        for (int32_t tok : missing_oldest_first) {
+            g2l[(size_t) tok] = -1;
+        }
+        std::reverse(missing_oldest_first.begin(), missing_oldest_first.end());
+    }
+
+    // Plan admission of global token `tok` into the next dynamic ring slot
+    // (optionally skipping protected canonical ring slots during prompt warming).
     // Returns true and sets `out_slot` iff `tok` was not already resident.
-    bool admit(std::vector<int32_t> & l2g, int32_t tok, int32_t & out_slot) {
+    bool admit(std::vector<int32_t> & l2g, int32_t tok, int32_t & out_slot,
+               const std::vector<uint8_t> * protect_ring = nullptr) {
         if (!enabled() || tok < 0 || tok >= n_vocab) return false;
         if (g2l[(size_t) tok] >= 0) return false;
-        const size_t ridx = ring_head;
-        ring_head = (ring_head + 1) % ring_slots.size();
+        size_t ridx = ring_head;
+        if (protect_ring && protect_ring->size() == ring_slots.size()) {
+            size_t tried = 0;
+            while (tried < ring_slots.size() && (*protect_ring)[ridx]) {
+                ridx = (ridx + 1) % ring_slots.size();
+                ++tried;
+            }
+            if (tried >= ring_slots.size()) return false;
+        }
+        ring_head = (ridx + 1) % ring_slots.size();
         const int32_t slot = ring_slots[ridx];
         const int32_t old_tok = l2g[(size_t) slot];
         if (old_tok >= 0 && old_tok < n_vocab) g2l[(size_t) old_tok] = -1;

@@ -317,7 +317,7 @@ struct TrieState {
         while (nodes.at(cursor_id).depth == cfg.R) {
             const int cur_id = cursor_id;
             const auto & cur = nodes.at(cur_id);
-            // DICE and AR both sample the target once. The trie is only
+            // Speculative tree and AR both sample the target once. The trie is only
             // an index of already computed continuations for that draw.
             int32_t emit_tok = cur.readout_at(cfg.R);
             if (sampler) {
@@ -442,7 +442,6 @@ struct TrieState {
             }
 
             Inkling2TwoDSDDraftReq dr;
-            if (sampler) dr.dice = sampler->dice;
             dr.head_token = head.token;
             dr.anchor_pos = head.position;
             dr.depth      = ev.depth;
@@ -480,21 +479,6 @@ struct TrieState {
                 if (cid < 0) break;
                 nodes.at(cid).from_draft = true;
                 blocks[head_id].push_back(cid);
-                // Keep the alternate as a leaf. Later Markov steps are
-                // conditional on the primary token, never on this sibling.
-                if (sampler && sampler->dice.enabled() && s < (int) outs[i].alternatives.size() &&
-                    (int) free_slots.size() > cfg.k) {
-                    const int32_t alt = outs[i].alternatives[s];
-                    if (alt >= 0 && !nodes.at(parent_id).children.count(alt)) {
-                        const int fork = add_child(parent_id, alt, NodeRole::Fork, 0);
-                        if (fork >= 0) {
-                            nodes.at(fork).from_draft = true;
-                            nodes.at(fork).growing = false;
-                            ++stats.forks;
-                            ++stats.draft_slots;
-                        }
-                    }
-                }
                 parent_id = cid;
             }
         }

@@ -1126,25 +1126,29 @@ struct mmid_gate_extra {
 };
 #define MMID_GATE_MAGIC 0x4D474154u
 
-static bool mmid_grouped_env() {
+static std::pair<bool, bool> mmid_grouped_env_state() {
     // Bit-exact and measured equal-or-faster on small MoE verify batches, so
     // enabled by default on CUDA; LUCE_MMID_GROUPED=0 is the kill switch.
     // HIP (RDNA3/RDNA4) stays opt-in and default-off, but for the formats
     // mmid_grouped_selected names. Generic quantized types
     // have correctness coverage on gfx1151; ROCmFP2/ROCmFP3 are separately
     // enabled by the type mask after platform-specific qualification.
-    static const bool on = []() {
+    static const std::pair<bool, bool> st = []() -> std::pair<bool, bool> {
         const char * e = std::getenv("LUCE_MMID_GROUPED");
         if (e != nullptr) {
-            return e[0] == '1' && e[1] == '\0';
+            return { true, e[0] == '1' && e[1] == '\0' };
         }
 #ifdef GGML_USE_HIP
-        return false;
+        return { false, false };
 #else
-        return true;
+        return { false, true };
 #endif
     }();
-    return on;
+    return st;
+}
+
+static bool mmid_grouped_env() {
+    return mmid_grouped_env_state().second;
 }
 
 static bool mmvq_env_flag(const char * name, bool default_value = false) {
@@ -1163,20 +1167,26 @@ static bool mmvq_moe_kernel_enabled() {
     return enabled;
 }
 
-static bool mmid_grouped_type_ok(ggml_type type) {
-    // bit0 = Q4_K, bit1 = Q6_K, bit2 = Q4_0/Q8_0/Q5_K,
+static std::pair<bool, int> mmid_grouped_types_env() {
+    // bit0 = Q4_K, bit1 = Q6_K, bit2 = Q4_0/Q8_0/Q2_K/Q5_K/IQ4_NL,
     // bit3 = Q2_0_ROCMFP2/Q3_0_ROCMFPX, bit4 = ROCmFP4-fast,
-    // bit5 = ROCmFP3 only, bit6 = Q5_0, bit7 = Q4_1/Q5_1 (not in the default mask).
+    // bit5 = ROCmFP3 only, bit6 = Q5_0, bit7 = Q4_1/Q5_1,
+    // bit8 = MXFP4 (bits 7-8 are not in the default CUDA mask).
     // Q5_0 has additional architecture, batch and projection-shape guards
-    // below. LUCE_MMID_GROUPED_TYPES is an experimental override; 7 restores
-    // the policy without Q5_0.
-    static const int mask = []() {
+    // below. LUCE_MMID_GROUPED_TYPES is an explicit override; 0 disables all
+    // grouped types, and 7 restores the CUDA policy without Q5_0.
+    static const std::pair<bool, int> cfg = []() -> std::pair<bool, int> {
         const char * e = std::getenv("LUCE_MMID_GROUPED_TYPES");
         if (e == nullptr || e[0] == '\0') {
-            return 7 | 64;
+            return { false, 7 | 64 };
         }
-        return atoi(e);
+        return { true, atoi(e) };
     }();
+    return cfg;
+}
+
+static bool mmid_grouped_type_ok(ggml_type type) {
+    const int mask = mmid_grouped_types_env().second;
     switch (type) {
         case GGML_TYPE_Q5_0:
             return (mask & 64) != 0;
@@ -1203,6 +1213,8 @@ static bool mmid_grouped_type_ok(ggml_type type) {
             return (mask & (8 | 32)) != 0;
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             return (mask & 16) != 0;
+        case GGML_TYPE_MXFP4:
+            return (mask & 256) != 0;
         default:
             return false;
     }
@@ -1235,8 +1247,12 @@ static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0)
     if (!mmid_grouped_arch_ok(cc) || !mmid_grouped_device_ok() || mmvq_moe_align_shared_ids()) {
         return false;
     }
-    static const bool env_set = std::getenv("LUCE_MMID_GROUPED") != nullptr;
+    const bool types_env_set = mmid_grouped_types_env().first;
+    const bool env_set = mmid_grouped_env_state().first;
     if (env_set) {
+        if (types_env_set) {
+            return mmid_grouped_env() && mmid_grouped_type_ok(type);
+        }
         return mmid_grouped_env() && (mmid_grouped_type_ok(type) ||
 #ifdef GGML_USE_HIP
             (type == GGML_TYPE_MXFP4 && (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc)))
@@ -1244,6 +1260,9 @@ static bool mmid_grouped_selected(ggml_type type, int cc, int64_t ncols_dst = 0)
             false
 #endif
         );
+    }
+    if (types_env_set && !mmid_grouped_type_ok(type)) {
+        return false;
     }
 #ifdef GGML_USE_HIP
     const bool rdna4_wide_k = ncols_dst > MMVQ_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_RDNA4(cc) &&
@@ -1273,8 +1292,10 @@ static bool mmid_grouped_rdna4_k(ggml_type type, int cc, int64_t ncols_dst, int6
         routed_pairs > MMID_GROUPED_MAX_PAIRS) {
         return false;
     }
-    static const bool env_set = std::getenv("LUCE_MMID_GROUPED") != nullptr;
-    if (env_set && !mmid_grouped_env()) {
+    if (mmid_grouped_env_state().first && !mmid_grouped_env()) {
+        return false;
+    }
+    if (mmid_grouped_types_env().first && !mmid_grouped_type_ok(type)) {
         return false;
     }
     if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {

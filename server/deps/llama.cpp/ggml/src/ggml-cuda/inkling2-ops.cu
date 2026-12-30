@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -4106,16 +4107,16 @@ static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
         const int c = blockIdx.x * 32 + lane;
         const float w_reg = (lane < K) ? wsel[lane] : 0.0f;
         const int32_t m_reg = (lane < K) ? mask_sel[lane] : -1;
-        float acc_s[8];
+        float cur = 0.0f;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const float wk = i2_shfl(w_reg, k);
             const int32_t mk = i2_shfl(m_reg, k);
-            acc_s[k] = (c < H && k < K && mk >= 0) ? (wk * down[(size_t) k * H + c]) : 0.0f;
+            if (c < H && k < K && mk >= 0) {
+                cur += wk * down[(size_t) k * H + c];
+            }
         }
         if (c < H) {
-            float cur = acc_s[0] + acc_s[1] + acc_s[2] + acc_s[3]
-                      + acc_s[4] + acc_s[5] + acc_s[6] + acc_s[7];
             if (peer_sum) {
                 if constexpr (PEER_F16) {
                     cur += __half2float(reinterpret_cast<const half *>(peer_sum)[c]);
@@ -4127,8 +4128,12 @@ static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
             const float * st_in = state_in + (size_t) sc * 3;
             const float h0 = st_in[0], h1 = st_in[1], h2 = st_in[2];
             const float * wc = w_static + (size_t) c * 4;
-            const float acc = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * cur;
-            dst[c] = (cur + acc) * rsqrtf(5.0f) + addend[c];
+#if defined(GGML_USE_HIP)
+            const float acc = inkling2_rounded_mul(wc[0], h0) + wc[1] * h1 + wc[2] * h2 + wc[3] * cur;
+#else
+            const float acc = wc[0] * h0 + inkling2_rounded_mul(wc[1], h1) + wc[2] * h2 + wc[3] * cur;
+#endif
+            dst[c] = inkling2_rounded_mul(cur + acc, rsqrtf(5.0f)) + addend[c];
             if (write_mode >= 1 && state_out) {
                 float * so = state_out + (size_t) sc * 3;
                 so[0] = h1; so[1] = h2; so[2] = cur;
@@ -4189,9 +4194,7 @@ static __global__ void inkling2_moe_masked_sum_sconv_add_kernel(
     const float acc = wc[0] * h0 + inkling2_rounded_mul(wc[1], h1) + wc[2] * h2 + wc[3] * cur;
 #endif
     const float residual = addend[(size_t) t * add_stride + c];
-    // T=1 with a strided addend used the old fused residual too.
-    dst[idx] = T == 1 ? fmaf(cur + acc, rsqrtf(5.0f), residual)
-                      : inkling2_rounded_mul(cur + acc, rsqrtf(5.0f)) + residual;
+    dst[idx] = inkling2_rounded_mul(cur + acc, rsqrtf(5.0f)) + residual;
 
     // Mode 1 can alias state_in. Only the last wave commits, after every
     // history load. Mode 2 commits every possible accepted prefix.
@@ -6961,7 +6964,7 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 logits_tmp.get(), blk_max.get(), g_hist.get(), (int32_t *) dst->data, n_vocab, temp);
             break;
         }
-        case 48: // 2DSD: global-ID Markov ranking with optional shared Gumbels
+        case 48: // 2DSD: global-ID Markov ranking over compact shortlist candidates
             ggml_cuda_inkling2_rank(ctx, dst);
             break;
         default:
@@ -6969,10 +6972,8 @@ void ggml_cuda_op_inkling2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 }
 
-#include "ggml-inkling2-dice.h"
-
 // One warp per proposal. Only the base projection uses local coordinates.
-// The Markov chain, confidence head and random field all see global IDs.
+// The Markov chain and confidence head always see global IDs.
 template<bool Q8>
 static __global__ void inkling2_draft_scores(
         const int32_t * candidates, const float * base, int width, const int32_t * prev,
@@ -7002,65 +7003,46 @@ static __global__ void inkling2_draft_scores(
 }
 
 static __global__ void inkling2_draft_rank(
-        const int32_t * candidates, const float * scores, const int32_t * ids,
-        const int32_t * meta, int offset, int32_t * out) {
+        const int32_t * candidates, const float * scores, const int32_t * ids, int32_t * out) {
     const int leaf = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint64_t nonce = uint32_t(meta[0]) | (uint64_t(uint32_t(meta[1])) << 32);
-    const float temp = __int_as_float(meta[2]);
-    const int pos = meta[3 + leaf] + offset;
-    int tokens[4];
-    float values[4];
+    float best = -INFINITY;
+    int id = -1;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int i = leaf * 1024 + j * 256 + tid;
         const int local = candidates[i];
-        tokens[j] = ids ? ids[local] : local;
-        // Multiplication by temperature avoids division. Draft scores
-        // need no normalization, since a row constant preserves rank.
-        values[j] = isfinite(scores[i]) ? scores[i] : -INFINITY;
-        if (temp > 0) values[j] += temp * (float) ggml_inkling2_gumbel(nonce, pos, tokens[j]);
+        const int tok = ids ? ids[local] : local;
+        const float val = isfinite(scores[i]) ? scores[i] : -INFINITY;
+        if (id < 0 || val > best || (val == best && tok < id)) {
+            best = val;
+            id = tok;
+        }
     }
     __shared__ float sv[256];
     __shared__ int si[256];
-    int exclude = -1;
-    for (int pick = 0; pick < (temp > 0 ? 2 : 1); ++pick) {
-        float best = -INFINITY;
-        int id = -1;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (tokens[j] != exclude &&
-                (id < 0 || values[j] > best || (values[j] == best && tokens[j] < id))) {
-                best = values[j];
-                id = tokens[j];
-            }
+    sv[tid] = best;
+    si[tid] = id;
+    __syncthreads();
+    for (int off = 128; off > 0; off /= 2) {
+        if (tid < off && (sv[tid + off] > sv[tid] ||
+                          (sv[tid + off] == sv[tid] && si[tid + off] < si[tid]))) {
+            sv[tid] = sv[tid + off];
+            si[tid] = si[tid + off];
         }
-        sv[tid] = best;
-        si[tid] = id;
-        __syncthreads();
-        for (int off = 128; off > 0; off /= 2) {
-            if (tid < off && (sv[tid + off] > sv[tid] ||
-                              (sv[tid + off] == sv[tid] && si[tid + off] < si[tid]))) {
-                sv[tid] = sv[tid + off];
-                si[tid] = si[tid + off];
-            }
-            __syncthreads();
-        }
-        exclude = si[0];
-        if (!tid) out[pick * gridDim.x + leaf] = exclude;
         __syncthreads();
     }
-    if (!tid && !(temp > 0)) out[gridDim.x + leaf] = -1;
+    if (!tid) out[leaf] = si[0];
 }
 
 void ggml_cuda_inkling2_rank(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * cand = dst->src[0], * base = dst->src[1], * prev = dst->src[2];
-    const auto * w1 = dst->src[3], * w2 = dst->src[4], * meta = dst->src[5], * map = dst->src[6];
+    const auto * w1 = dst->src[3], * w2 = dst->src[4], * map = dst->src[5];
     const int L = (int) prev->ne[0];
     GGML_ASSERT(WARP_SIZE == 32 && cand->ne[0] == 1024 && cand->ne[1] == L && base->ne[1] == L);
     GGML_ASSERT(w1->ne[0] == 256 && w1->type == GGML_TYPE_F16 && ggml_is_contiguous(w1));
     GGML_ASSERT(w2->ne[0] == 256 && (w2->type == GGML_TYPE_Q8_0 || w2->type == GGML_TYPE_F16));
-    GGML_ASSERT(meta->ne[0] == 3 + L && dst->ne[0] == 2 * L);
+    GGML_ASSERT(dst->ne[0] == L);
     GGML_ASSERT(!map || (map->ne[0] == base->ne[0] && map->type == GGML_TYPE_I32));
     const auto * ids = map ? (const int32_t *) map->data : nullptr;
     ggml_cuda_pool_alloc<float> scores(ctx.pool(), (size_t) 1024 * L);
@@ -7073,6 +7055,5 @@ void ggml_cuda_inkling2_rank(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     if (w2->type == GGML_TYPE_Q8_0) launch(std::true_type{});
     else launch(std::false_type{});
     inkling2_draft_rank<<<L, 256, 0, ctx.stream()>>>(
-        (const int32_t *) cand->data, scores.get(), ids, (const int32_t *) meta->data,
-        ggml_get_op_params_i32(dst, 1), (int32_t *) dst->data);
+        (const int32_t *) cand->data, scores.get(), ids, (int32_t *) dst->data);
 }

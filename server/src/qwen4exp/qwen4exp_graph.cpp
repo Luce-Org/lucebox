@@ -4307,16 +4307,16 @@ void qwen4exp_mtp_vocab_reset(ggml_backend_t backend, const Qwen4ExpWeights & w,
     w.mtp_vocab_dyn.owner_id = owner_id;
     if (!prompt_tokens || n_prompt <= 0) return;
 
-    const int max_warm = (int) (w.mtp_vocab_dyn.ring_slots.size() / 2);
+    std::vector<int32_t> missing_warm;
+    std::vector<uint8_t> protect_ring;
+    w.mtp_vocab_dyn.plan_warm(prompt_tokens, n_prompt, missing_warm, protect_ring);
+
     int admitted = 0;
     int32_t min_slot = INT32_MAX, max_slot = -1;
     std::vector<float> emb_scratch;
-    for (int i = n_prompt - 1; i >= 0 && admitted < max_warm; --i) {
-        const int32_t tok = prompt_tokens[i];
-        if (tok < 0 || tok >= w.n_vocab) continue;
-        if (w.mtp_vocab_dyn.g2l[(size_t) tok] >= 0) continue;
+    for (int32_t tok : missing_warm) {
         int32_t slot = -1;
-        if (!w.mtp_vocab_dyn.admit(w.mtp_vocab_ids, tok, slot)) continue;
+        if (!w.mtp_vocab_dyn.admit(w.mtp_vocab_ids, tok, slot, &protect_ring)) continue;
         if (!q4_mtp_write_slot(backend, w, slot, tok, emb_scratch)) {
             qwen4exp_mtp_vocab_restore_canonical(backend, w);
             w.mtp_vocab_dyn.write_failed = true;

@@ -60,7 +60,6 @@ struct Inkling2TwoDSDDepthRSample {
 };
 
 struct Inkling2TwoDSDSamplerHooks {
-    Inkling2Dice dice;
     std::function<void(int readout_idx, Inkling2TwoDSDDepthRSample & out)> capture;
     std::function<int32_t(const Inkling2TwoDSDDepthRSample & payload, int pos)> sample;
 };
