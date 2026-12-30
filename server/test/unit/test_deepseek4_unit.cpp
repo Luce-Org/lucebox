@@ -4865,6 +4865,27 @@ static void test_primary_kv_plan_counts_paged_and_staging_caches() {
     TEST_ASSERT(sparse_c4.required_bytes == paged_plan.total_persistent_bytes);
     TEST_ASSERT(sparse_c4.optional_staging_bytes == 4 * one_cache);
 
+    // Sequential chunked text staging (hybrid or V4.1 staggered pre-mix, no vision)
+    // shares a single staging cache across all slots.
+    DeepSeek4PrimaryKvPlan sparse_hybrid_c8;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 8, (uint64_t)ctx, false, PrefillAttentionMode::Sparse,
+        sparse_hybrid_c8, /*assume_moe_hybrid=*/true));
+    TEST_ASSERT(sparse_hybrid_c8.optional_staging_bytes == one_cache);
+    DeepSeek4Weights w_v41 = w;
+    w_v41.hc_staggered_pre = true;
+    DeepSeek4PrimaryKvPlan sparse_v41_c8;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w_v41, ctx, true, 8, (uint64_t)ctx, false, PrefillAttentionMode::Sparse,
+        sparse_v41_c8));
+    TEST_ASSERT(sparse_v41_c8.optional_staging_bytes == one_cache);
+    // Vision still reserves per-slot staging caches even on V4.1 / hybrid.
+    DeepSeek4PrimaryKvPlan vision_v41_c4;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w_v41, ctx, true, 4, (uint64_t)ctx, true, PrefillAttentionMode::Sparse,
+        vision_v41_c4, /*assume_moe_hybrid=*/true));
+    TEST_ASSERT(vision_v41_c4.required_bytes == paged_plan.total_persistent_bytes + 4 * one_cache);
+
     // Paged Exact Text C=4 (no vision): no staging caches.
     DeepSeek4PrimaryKvPlan exact_c4;
     TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
@@ -9418,14 +9439,32 @@ static void test_paged_lone_prompt_limits() {
     single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
     TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 1);
 
+    // Resident V4.1 hybrid placements (hc_staggered_pre=true) support multi-row
+    // gathered prefill (up to 16 rows lone, 8 rows concurrent) using the
+    // batched paged MLA and grouped compressor kernels.
+    backend.w_.hc_staggered_pre = true;
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(1));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
+    const auto third = engine.admit(3, std::vector<int32_t>(64, 1), SamplerCfg{});
+    TEST_ASSERT(third.status == BatchEngine::AdmitResult::Status::admitted);
+    shared = plan_prefill_slices(
+        {{second.slot, 1}, {third.slot, 2}}, engine.step_plan_limits(0));
+    TEST_ASSERT(shared.size() == 2 && shared[0].max_tokens == 8 &&
+                shared[1].max_tokens == 8);
+    engine.retire(third.slot);
+
     // Streamed-expert hybrid placements (such as ds41-halo) cap steps at the
-    // mailbox row limit (8 rows).
+    // mailbox row limit (8 rows) and keep one prompt token per lane.
     backend.moe_hybrid_->layers.resize(1);
     backend.moe_hybrid_->layers[0].n_streamed = 1;
     TEST_ASSERT(backend.moe_hybrid_->streams_cold_experts());
     TEST_ASSERT(engine.step_plan_limits(0).max_prefill_sequences == 8);
     TEST_ASSERT(engine.step_plan_limits(8).max_prefill_sequences == 0);
     TEST_ASSERT(engine.step_plan_limits(9).max_prefill_sequences == 0);
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 1);
 }
 
 // Paged prefix checkpoints: a staged prompt stops at its capture cut, the

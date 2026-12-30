@@ -569,6 +569,30 @@ void BatchSlotManager::commit_step(int slot) {
     s.staged_tokens.clear();
 }
 
+bool BatchSlotManager::commit_step_prefix(int slot, int n_keep) {
+    if (!is_active(slot)) return false;
+    BatchSlot & s = slots_[(size_t)slot];
+    const int staged = static_cast<int>(s.staged_tokens.size());
+    if (staged <= 0 || n_keep < 1 || n_keep > staged) return false;
+    const int drop = staged - n_keep;
+    if (drop > 0) {
+        const PagedKvStatus status =
+            kv_.rollback_append(s.handle, static_cast<uint32_t>(drop));
+        if (status != PagedKvStatus::Ok) {
+            std::fprintf(stderr,
+                "[parallel] slot %d staged prefix rollback failed (drop=%d): %s\n",
+                slot, drop, paged_kv_status_string(status));
+            return false;
+        }
+    }
+    s.sample_history.insert(
+        s.sample_history.end(), s.staged_tokens.begin(),
+        s.staged_tokens.begin() + n_keep);
+    s.cur_pos += n_keep;
+    s.staged_tokens.clear();
+    return true;
+}
+
 bool BatchSlotManager::rollback_step(int slot) {
     if (!is_active(slot)) return false;
     BatchSlot & s = slots_[(size_t)slot];

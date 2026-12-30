@@ -114,11 +114,28 @@ has_arg() {  # has_arg <flag> <args...>
 }
 
 # ── draft ──────────────────────────────────────────────────────────────────
-# Drafts are architecture-specific (a Qwen3.6 DFlash draft crashes a Gemma
-# target and vice versa), so a draft directory is searched with the target's
-# family patterns first. DeepSeek V4 only takes its DSpark drafter.
+# Drafts are architecture-specific (a Qwen DFlash draft crashes Gemma 4 and
+# vice versa), so a draft directory is searched with the target's family
+# patterns. Capabilities mirror server/src/common/model_capabilities.h.
 is_deepseek4_family() {  # DeepSeek V4 Flash (deepseek4) and V4.1 Flash (deepseek41)
     [ "$1" = deepseek4 ] || [ "$1" = deepseek41 ]
+}
+
+# Architectures whose backend accepts --ddtree (kArchCapabilities.ddtree != Never).
+# Empty/unknown arch keeps the legacy default so probeless launches still work.
+arch_supports_ddtree() {
+    case "$1" in
+        ""|qwen35|qwen35moe|laguna) return 0 ;;
+        *)                          return 1 ;;
+    esac
+}
+
+# Architectures whose backend accepts --draft (kArchCapabilities.decode_draft != Never).
+arch_supports_draft() {
+    case "$1" in
+        nemochonk|qwen3|bailingmoe3) return 1 ;;
+        *)                           return 0 ;;
+    esac
 }
 
 resolve_draft() {  # sets DRAFT_ARG
@@ -145,24 +162,60 @@ resolve_draft() {  # sets DRAFT_ARG
             warn "Draft path $LUCE_DRAFT not found — running without draft"
         return
     fi
-
-    local target_name family=() generic=()
-    target_name="$(basename "$LUCE_TARGET" .gguf | tr 'A-Z' 'a-z')"
-    if is_deepseek4_family "$arch"; then
-        family=('*dspark*.gguf')
-    else
-        case "$target_name" in
-            *gemma-4-26b*|*gemma4-26b*) family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
-            *gemma-4-31b*|*gemma4-31b*) family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
-            *gemma-4*|*gemma4*)         family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
-            *qwen3.6*|*qwen36*)         family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
-        esac
-        generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors')
+    if ! arch_supports_draft "$arch"; then
+        return
     fi
 
-    # Projectors are never drafts, and DSpark drafters only serve DeepSeek V4.
+    local target_name family=() generic=()
     local exclude=(-not -iname '*mmproj*')
-    is_deepseek4_family "$arch" || exclude+=(-not -iname '*dspark*')
+    target_name="$(basename "$LUCE_TARGET" .gguf | tr 'A-Z' 'a-z')"
+    case "$arch" in
+        deepseek4|deepseek41)
+            family=('*dspark*.gguf') ;;
+        qwen4exp)
+            family=('*mtp*.gguf') ;;
+        inkling2|inkling2_loop)
+            family=('*mtp*.safetensors') ;;
+        muse_glimmer|muse-glimmer)
+            family=('*muse*draft*.gguf' '*muse*dspark*.gguf') ;;
+        gemma4)
+            # Only fall back to the broad Gemma pattern when the target name
+            # does not pin 26B or 31B, so a 26B target never loads a 31B draft.
+            case "$target_name" in
+                *gemma-4-26b*|*gemma4-26b*) family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
+                *gemma-4-31b*|*gemma4-31b*) family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
+                *)                          family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
+            esac
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
+        laguna)
+            family=('*laguna*dflash*.gguf' '*dflash*laguna*.gguf')
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
+        qwen35|qwen35moe)
+            # Keep generic fallback only for unversioned target filenames so a
+            # recognized Qwen3.8/3.6/3.5 target never falls back to another version's draft.
+            case "$target_name" in
+                *qwen3.8*|*qwen-3.8*|*qwen38*) family=('*qwen*3.8*dflash*.gguf' '*dflash*3.8*.gguf') ;;
+                *qwen3.6*|*qwen-3.6*|*qwen36*) family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
+                *qwen3.5*|*qwen-3.5*|*qwen35*) family=('*qwen*3.5*dflash*.gguf' '*dflash*3.5*.gguf') ;;
+                *)                             generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors') ;;
+            esac
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*' -not -iname '*gemma*' -not -iname '*laguna*') ;;
+        "")
+            case "$target_name" in
+                *qwen3.8*|*qwen-3.8*|*qwen38*) family=('*qwen*3.8*dflash*.gguf' '*dflash*3.8*.gguf') ;;
+                *qwen3.6*|*qwen-3.6*|*qwen36*) family=('dflash-draft-3.6-*.gguf' '*qwen*3.6*dflash*.gguf') ;;
+                *qwen3.5*|*qwen-3.5*|*qwen35*) family=('*qwen*3.5*dflash*.gguf' '*dflash*3.5*.gguf') ;;
+                *gemma-4-26b*|*gemma4-26b*)    family=('*gemma*4*26b*dflash*.gguf' '*dflash*gemma*4*26b*.gguf') ;;
+                *gemma-4-31b*|*gemma4-31b*)    family=('*gemma*4*31b*dflash*.gguf' '*dflash*gemma*4*31b*.gguf') ;;
+                *gemma-4*|*gemma4*)            family=('*gemma*4*dflash*.gguf' '*dflash*gemma*4*.gguf') ;;
+                *)                             generic=('dflash-draft-*.gguf' '*dflash*.gguf' '*.gguf' 'model.safetensors' '*.safetensors') ;;
+            esac
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
+        *)
+            generic=('dflash-draft-*.gguf' '*dflash*.gguf')
+            exclude+=(-not -iname '*dspark*' -not -iname '*mtp*') ;;
+    esac
+
     local pattern file
     for pattern in "${family[@]}" "${generic[@]}"; do
         # Sorted so the pick does not depend on filesystem order.
@@ -390,8 +443,8 @@ CMD=("$LUCE_SERVER_BIN" "$LUCE_TARGET"
 
 if [ -n "$DRAFT_ARG" ]; then
     CMD+=(--draft "$DRAFT_ARG")
-    # DeepSeek V4 verifies DSpark proposals itself; DDTree is a DFlash mode.
-    is_deepseek4_family "$MODEL_ARCH" || CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
+    # DDTree is supported only on Qwen3.5/3.6/3.8 and Laguna (model_capabilities.h).
+    arch_supports_ddtree "$MODEL_ARCH" && CMD+=(--ddtree --ddtree-budget "$LUCE_BUDGET")
 fi
 [ -n "${LUCE_DEFAULT_MAX_TOKENS:-}" ] && CMD+=(--default-max-tokens "$LUCE_DEFAULT_MAX_TOKENS")
 [ -n "${LUCE_QUEUE_LIMIT:-}" ]        && CMD+=(--queue-limit "$LUCE_QUEUE_LIMIT")

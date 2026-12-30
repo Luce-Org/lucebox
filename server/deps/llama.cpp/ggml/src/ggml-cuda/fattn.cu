@@ -1230,16 +1230,19 @@ __global__ static void ds4_flash_attn_d512_shared_kv_grouped_kernel(
         float dot[HEADS_PER_BLOCK] = {};
         if (visible) {
             const KV * kr = k + (size_t) r * D;
-#pragma unroll
-            for (int d = 0; d < D; ++d) {
-                const float kv = ds4_fa_load<KV, Mask>(kr + d);
+            for (int d = 0; d < D; d += 4) {
+                float kv0, kv1, kv2, kv3;
+                ds4_fa_load_quad<KV>(kr + d, kv0, kv1, kv2, kv3);
+                const bool use_tail = inverse_rope.forward_q_enabled && d >= D - 64;
 #pragma unroll
                 for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
-                    const float qv =
-                        inverse_rope.forward_q_enabled && d >= D - 64
-                            ? q_rope_tail[(size_t) j * 64 + d - (D - 64)]
-                            : qh[j][d];
-                    dot[j] += qv * kv;
+                    const float4 qv = use_tail
+                        ? *reinterpret_cast<const float4 *>(q_rope_tail + (size_t) j * 64 + d - (D - 64))
+                        : *reinterpret_cast<const float4 *>(qh[j] + d);
+                    dot[j] += qv.x * kv0;
+                    dot[j] += qv.y * kv1;
+                    dot[j] += qv.z * kv2;
+                    dot[j] += qv.w * kv3;
                 }
             }
         }
@@ -1372,25 +1375,33 @@ __global__ static void ds4_flash_attn_d512_shared_kv_grouped_kernel(
     }
 
     float * rope_tail = reduction;
-    for (int d = tid; d < D; d += blockDim.x) {
-        float acc[HEADS_PER_BLOCK] = {};
+    const int d0 = 2 * tid;
+    if (d0 < D) {
+        float acc0[HEADS_PER_BLOCK] = {};
+        float acc1[HEADS_PER_BLOCK] = {};
         for (int r = raw_first; r <= raw_last; ++r) {
-            const float vv = ds4_fa_load<KV, Mask>(v + (size_t) r * D + d);
+            float vv0, vv1;
+            ds4_fa_load_pair<KV>(v + (size_t) r * D + d0, vv0, vv1);
 #pragma unroll
             for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
                 const int * bounds = value_bounds + 4 * j;
                 if (r >= bounds[0] && r <= bounds[1]) {
-                    acc[j] += scores[(size_t) j * n_kv + r] * vv;
+                    const float w = scores[(size_t) j * n_kv + r];
+                    acc0[j] += w * vv0;
+                    acc1[j] += w * vv1;
                 }
             }
         }
         for (int r = comp_first; r <= comp_last; ++r) {
-            const float vv = ds4_fa_load<KV, Mask>(v + (size_t) r * D + d);
+            float vv0, vv1;
+            ds4_fa_load_pair<KV>(v + (size_t) r * D + d0, vv0, vv1);
 #pragma unroll
             for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
                 const int * bounds = value_bounds + 4 * j;
                 if (r >= bounds[2] && r <= bounds[3]) {
-                    acc[j] += scores[(size_t) j * n_kv + r] * vv;
+                    const float w = scores[(size_t) j * n_kv + r];
+                    acc0[j] += w * vv0;
+                    acc1[j] += w * vv1;
                 }
             }
         }
@@ -1398,12 +1409,15 @@ __global__ static void ds4_flash_attn_d512_shared_kv_grouped_kernel(
         for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
             const int h = h_begin + j;
             if (h < n_heads) {
-                const float value = acc[j] * inv_denom[j];
-                if (inverse_rope.enabled && d >= D - 64) {
-                    rope_tail[(size_t) j * 64 + d - (D - 64)] = value;
+                const float val0 = acc0[j] * inv_denom[j];
+                const float val1 = acc1[j] * inv_denom[j];
+                if (inverse_rope.enabled && d0 >= D - 64) {
+                    rope_tail[(size_t) j * 64 + d0 - (D - 64) + 0] = val0;
+                    rope_tail[(size_t) j * 64 + d0 - (D - 64) + 1] = val1;
                 } else {
-                    dst[((size_t) t * (size_t) n_heads + (size_t) h) * D + d] =
-                        value;
+                    float * out = dst + ((size_t) t * (size_t) n_heads + (size_t) h) * D + d0;
+                    out[0] = val0;
+                    out[1] = val1;
                 }
             }
         }
@@ -2633,8 +2647,8 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
         const KV    * lane_kv) {
     constexpr int D = 512;
     constexpr int N_THREADS = 256;
-    constexpr int VALUES_PER_THREAD = 4;
-    constexpr int MAX_LANES = 8;
+    constexpr int VALUES_PER_THREAD = 2;
+    constexpr int MAX_LANES = 16;
 
     const int token = (int) blockIdx.x;
     const int head_begin = (int) blockIdx.y * HEADS_PER_BLOCK;
@@ -2718,16 +2732,19 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
             kr = ds4_fa_lane_row(kr, lane_kv, lane_row_index, token, row, raw_rows);
         }
         float dot[HEADS_PER_BLOCK] = {};
-#pragma unroll
-        for (int d = 0; d < D; ++d) {
-            const float kv = ds4_fa_load<KV, Mask>(kr + d);
+        for (int d = 0; d < D; d += 4) {
+            float kv0, kv1, kv2, kv3;
+            ds4_fa_load_quad<KV>(kr + d, kv0, kv1, kv2, kv3);
+            const bool use_tail = inverse_rope.forward_q_enabled && d >= D - 64;
 #pragma unroll
             for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
-                const float qv =
-                    inverse_rope.forward_q_enabled && d >= D - 64
-                        ? q_rope_tail[(size_t) j * 64 + d - (D - 64)]
-                        : qh[j][d];
-                dot[j] += qv * kv;
+                const float4 qv = use_tail
+                    ? *reinterpret_cast<const float4 *>(q_rope_tail + (size_t) j * 64 + d - (D - 64))
+                    : *reinterpret_cast<const float4 *>(qh[j] + d);
+                dot[j] += qv.x * kv0;
+                dot[j] += qv.y * kv1;
+                dot[j] += qv.z * kv2;
+                dot[j] += qv.w * kv3;
             }
         }
         const int score_index = slot - split_begin;
@@ -2801,13 +2818,11 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
     if (d0 < D) {
         float acc0[HEADS_PER_BLOCK] = {};
         float acc1[HEADS_PER_BLOCK] = {};
-        float acc2[HEADS_PER_BLOCK] = {};
-        float acc3[HEADS_PER_BLOCK] = {};
         for (int slot = split_begin; slot < split_end; ++slot) {
             const int row = slot < raw_count
                 ? raw_first + slot
                 : token_indexed_rows[slot - raw_count];
-            float vv0, vv1, vv2, vv3;
+            float vv0, vv1;
             const KV * vr = compressed_kv
                 ? ds4_fa_segmented_row(
                       v, compressed_kv, preserved_tail_kv, row,
@@ -2816,8 +2831,7 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
             if constexpr (LANE_ROWS) {
                 vr = ds4_fa_lane_row(vr, lane_kv, lane_row_index, token, row, raw_rows);
             }
-            ds4_fa_load_quad<KV>(vr + d0,
-                                 vv0, vv1, vv2, vv3);
+            ds4_fa_load_pair<KV>(vr + d0, vv0, vv1);
             const int score_index = slot - split_begin;
 #pragma unroll
             for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
@@ -2825,8 +2839,6 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
                     scores[(size_t) j * split_stride + score_index];
                 acc0[j] += weight * vv0;
                 acc1[j] += weight * vv1;
-                acc2[j] += weight * vv2;
-                acc3[j] += weight * vv3;
             }
         }
 #pragma unroll
@@ -2836,8 +2848,6 @@ __global__ static void ds4_flash_attn_d512_indexed_split_stage1_kernel(
                  split) * (D + 2);
             out[d0 + 0] = acc0[j];
             out[d0 + 1] = acc1[j];
-            out[d0 + 2] = acc2[j];
-            out[d0 + 3] = acc3[j];
         }
     }
     if (tid < HEADS_PER_BLOCK) {
@@ -3975,8 +3985,23 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
             const int split_count_rt = [] {
                 const char * v = getenv("GGML_CUDA_MLA_SPLIT_KV_COUNT");
                 const int n = v && *v ? atoi(v) : 4;
-                return n >= 16 ? 16 : n >= 8 ? 8 : 4;
+                return n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1;
             }();
+            // Geometry-derived split clamping: each stage-1 block runs 256 threads,
+            // so splitting below ~256 KV rows/split leaves most threads idle while
+            // multiplying Q reads and partial reduction traffic. Depends only on
+            // active_rows = raw_window + indexed_capacity (never n_tokens) so
+            // multi-lane decode stays bit-identical to single-lane decode.
+            const int active_rows = raw_window + indexed_capacity;
+            int eff_splits = split_count_rt;
+            if (active_rows > 0) {
+                const int min_useful = std::max(1, (active_rows + 255) / 256);
+                const int capped = std::min(split_count_rt, min_useful);
+                eff_splits = capped <= 1 ? 1
+                           : capped <= 2 ? 2
+                           : capped <= 4 ? 4
+                           : capped <= 8 ? 8 : 16;
+            }
             const auto run_split = [&](auto split_tag) -> bool {
                 constexpr int split_count = decltype(split_tag)::value;
                 const int split_stride =
@@ -4043,9 +4068,11 @@ static bool ggml_cuda_ds4_flash_attn_d512_f32(
                 CUDA_CHECK(cudaGetLastError());
                 return true;
             };
-            return split_count_rt == 16 ? run_split(std::integral_constant<int, 16>{})
-                 : split_count_rt == 8  ? run_split(std::integral_constant<int, 8>{})
-                                        : run_split(std::integral_constant<int, 4>{});
+            return eff_splits == 16 ? run_split(std::integral_constant<int, 16>{})
+                 : eff_splits == 8  ? run_split(std::integral_constant<int, 8>{})
+                 : eff_splits == 4  ? run_split(std::integral_constant<int, 4>{})
+                 : eff_splits == 2  ? run_split(std::integral_constant<int, 2>{})
+                                    : run_split(std::integral_constant<int, 1>{});
         }
         // No kernel below understands segmented KV or lane_rows substitution.
         if (lane_rows) {
@@ -4904,4 +4931,489 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         return false;
     }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+#if defined(GGML_USE_HIP)
+// Multi-slot batched paged MLA split-KV kernels (GGML_MOE_FUSED_MLA_PAGED_BATCH):
+// Collapses C serial per-slot (topk + stage1 + stage2) launches and O(C^2) concat
+// copies into one launch per stage across all q tokens, achieving 100% CU saturation
+// on R9700 with bit-identical arithmetic to single-slot build_mla_lane_batch_attention.
+__global__ static void ds4_fa_paged_batch_raw_bounds_kernel(
+        const half    * __restrict__ mask_bundle,
+        const int32_t * __restrict__ group_meta,
+        int           * __restrict__ selected_counts,
+        int           * __restrict__ bounds,
+        int             n_tokens,
+        int             n_groups,
+        int             n_swa) {
+    const int t    = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    if (t >= n_tokens) return;
+    int g_start = 0, g_comp_n = 0, g_mask_off = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int st  = group_meta[g * 8 + 1];
+        const int len = group_meta[g * 8 + 2];
+        if (t >= st && t < st + len) {
+            g_start    = st;
+            g_comp_n   = group_meta[g * 8 + 4];
+            g_mask_off = group_meta[g * 8 + 5];
+            break;
+        }
+    }
+    const int ltok = t - g_start;
+    const int n_kv = n_swa + g_comp_n;
+    const half * token_mask = mask_bundle + (size_t) g_mask_off + (size_t) ltok * n_kv;
+    int raw_first = n_swa;
+    int raw_last  = -1;
+    for (int base = 0; base < n_swa; base += warpSize) {
+        const int r = base + lane;
+        const unsigned long long active = __ballot(
+            r < n_swa && __half2float(token_mask[r]) > -1.0e20f);
+        if (lane == 0 && active != 0) {
+            if (raw_first == n_swa) {
+                raw_first = base + __ffsll(active) - 1;
+            }
+            raw_last = base + 63 - __clzll(active);
+        }
+    }
+    if (lane == 0) {
+        bounds[t * 2 + 0]  = raw_first;
+        bounds[t * 2 + 1]  = raw_last;
+        selected_counts[t] = 0;
+    }
+}
+
+template <int SORT_WIDTH>
+__global__ static void ds4_fa_paged_batch_topk_kernel(
+        const half    * __restrict__ mask_bundle,
+        const int32_t * __restrict__ all_selection,
+        const int32_t * __restrict__ group_meta,
+        int           * __restrict__ selected_rows,
+        int           * __restrict__ selected_counts,
+        int           * __restrict__ bounds,
+        int             n_tokens,
+        int             n_groups,
+        int             n_swa,
+        int             max_sel_cap) {
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (t >= n_tokens) return;
+
+    int g_start = 0, g_comp_n = 0, g_mask_off = 0, g_sel_off = -1, g_sel_cap = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int st  = group_meta[g * 8 + 1];
+        const int len = group_meta[g * 8 + 2];
+        if (t >= st && t < st + len) {
+            g_start    = st;
+            g_comp_n   = group_meta[g * 8 + 4];
+            g_mask_off = group_meta[g * 8 + 5];
+            g_sel_off  = group_meta[g * 8 + 6];
+            g_sel_cap  = group_meta[g * 8 + 7];
+            break;
+        }
+    }
+    const int ltok = t - g_start;
+    const int n_kv = n_swa + g_comp_n;
+    const half * token_mask = mask_bundle + (size_t) g_mask_off + (size_t) ltok * n_kv;
+
+    constexpr int INVALID_ROW = 0x7fffffff;
+    __shared__ int sorted_rows[SORT_WIDTH];
+
+    int row = INVALID_ROW;
+    if (tid < g_sel_cap) {
+        const int comp = g_sel_off < 0
+            ? tid
+            : all_selection[(size_t) g_sel_off + (size_t) ltok * g_sel_cap + tid];
+        if (comp >= 0 && comp < g_comp_n &&
+            __half2float(token_mask[n_swa + comp]) > -1.0e20f) {
+            row = n_swa + comp;
+        }
+    }
+    sorted_rows[tid] = row;
+    __syncthreads();
+
+    const bool already_sorted =
+        __syncthreads_and(tid == 0 || sorted_rows[tid - 1] <= sorted_rows[tid]) != 0;
+    if (!already_sorted) {
+        for (int width = 2; width <= SORT_WIDTH; width <<= 1) {
+            for (int stride = width >> 1; stride > 0; stride >>= 1) {
+                const int peer = tid ^ stride;
+                if (peer > tid) {
+                    const int lhs = sorted_rows[tid];
+                    const int rhs = sorted_rows[peer];
+                    const bool ascending = (tid & width) == 0;
+                    if ((lhs > rhs) == ascending) {
+                        sorted_rows[tid]  = rhs;
+                        sorted_rows[peer] = lhs;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    const int valid_total = __syncthreads_count(row != INVALID_ROW);
+    if (tid == 0) {
+        selected_counts[t] = valid_total;
+    }
+    if (tid < valid_total) {
+        selected_rows[(size_t) t * max_sel_cap + tid] = sorted_rows[tid];
+    }
+
+    if (tid < warpSize) {
+        const int lane = tid;
+        int raw_first = n_swa;
+        int raw_last  = -1;
+        for (int base = 0; base < n_swa; base += warpSize) {
+            const int r = base + lane;
+            const unsigned long long active = __ballot(
+                r < n_swa && __half2float(token_mask[r]) > -1.0e20f);
+            if (lane == 0 && active != 0) {
+                if (raw_first == n_swa) {
+                    raw_first = base + __ffsll(active) - 1;
+                }
+                raw_last = base + 63 - __clzll(active);
+            }
+        }
+        if (lane == 0) {
+            bounds[t * 2 + 0] = raw_first;
+            bounds[t * 2 + 1] = raw_last;
+        }
+    }
+}
+
+template <int HEADS_PER_BLOCK, int N_SPLITS>
+__global__ static void ds4_flash_attn_d512_paged_batch_stage1_kernel(
+        float         * __restrict__ partial,
+        const float   * __restrict__ q,
+        size_t          q_stride_token,
+        size_t          q_stride_head,
+        const half    * __restrict__ raw_kv,
+        size_t          raw_kv_slot_stride,
+        const half    * __restrict__ comp_stage,
+        const half    * __restrict__ mask_bundle,
+        const float   * __restrict__ sinks,
+        const int32_t * __restrict__ group_meta,
+        const int32_t * __restrict__ saved_rawrows,
+        const half    * __restrict__ lane_kv,
+        const int     * __restrict__ bounds,
+        const int     * __restrict__ indexed_rows,
+        const int     * __restrict__ indexed_counts,
+        int             n_tokens,
+        int             n_groups,
+        int             n_heads,
+        int             n_swa,
+        int             max_sel_cap,
+        float           scale,
+        int             split_stride) {
+    constexpr int D = 512;
+    constexpr int N_THREADS = 256;
+    constexpr int VALUES_PER_THREAD = 2;
+    constexpr int MAX_LANES = 16;
+
+    const int token      = (int) blockIdx.x;
+    const int head_begin = (int) blockIdx.y * HEADS_PER_BLOCK;
+    const int split      = (int) blockIdx.z;
+    const int tid        = (int) threadIdx.x;
+    if (token >= n_tokens || head_begin >= n_heads) return;
+
+    int g_slot = 0, g_start = 0, g_comp_off = 0, g_comp_n = 0, g_mask_off = 0;
+    for (int g = 0; g < n_groups; ++g) {
+        const int st  = group_meta[g * 8 + 1];
+        const int len = group_meta[g * 8 + 2];
+        if (token >= st && token < st + len) {
+            g_slot     = group_meta[g * 8 + 0];
+            g_start    = st;
+            g_comp_off = group_meta[g * 8 + 3];
+            g_comp_n   = group_meta[g * 8 + 4];
+            g_mask_off = group_meta[g * 8 + 5];
+            break;
+        }
+    }
+    const int ltok = token - g_start;
+    const int n_kv = n_swa + g_comp_n;
+
+    extern __shared__ float scratch[];
+    float * scores    = scratch;
+    float * reduction = scores + (size_t) HEADS_PER_BLOCK * split_stride;
+
+    __shared__ int lane_row_index[MAX_LANES];
+    if (tid <= ltok && tid < MAX_LANES) {
+        lane_row_index[tid] = saved_rawrows[g_start + tid];
+    }
+    __syncthreads();
+
+    const int raw_first     = bounds[token * 2 + 0];
+    const int raw_last      = bounds[token * 2 + 1];
+    const int raw_count     = raw_last >= raw_first ? raw_last - raw_first + 1 : 0;
+    const int indexed_count = indexed_counts[token];
+    const int total_rows    = raw_count + indexed_count;
+    const int rows_per_split = (total_rows + N_SPLITS - 1) / N_SPLITS;
+    const int split_begin   = split * rows_per_split;
+    const int split_end     = min(total_rows, split_begin + rows_per_split);
+    const int * token_indexed_rows = indexed_rows + (size_t) token * max_sel_cap;
+
+    const half * raw_ptr       = raw_kv + (size_t) g_slot * raw_kv_slot_stride;
+    const half * comp_ptr      = comp_stage + (size_t) g_comp_off * D;
+    const half * token_mask    = mask_bundle + (size_t) g_mask_off + (size_t) ltok * n_kv;
+    const half * token_lane_kv = lane_kv + (size_t) g_start * D;
+
+    const float * qh[HEADS_PER_BLOCK];
+#pragma unroll
+    for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+        qh[j] = q + (size_t) token * q_stride_token +
+                (size_t) (head_begin + j) * q_stride_head;
+    }
+
+    float local_max[HEADS_PER_BLOCK];
+#pragma unroll
+    for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+        local_max[j] = split == 0 && sinks
+            ? sinks[head_begin + j] : -3.402823466e38f;
+    }
+
+    auto resolve_row = [&](int row) -> const half * {
+        if (row < n_swa) {
+            return ds4_fa_lane_row(raw_ptr + (size_t) row * D,
+                                   token_lane_kv, lane_row_index, ltok, row, n_swa);
+        }
+        return comp_ptr + (size_t) (row - n_swa) * D;
+    };
+
+    for (int slot = split_begin + tid; slot < split_end; slot += N_THREADS) {
+        const int row = slot < raw_count
+            ? raw_first + slot
+            : token_indexed_rows[slot - raw_count];
+        const float mask_v = __half2float(token_mask[row]);
+        const half * kr = resolve_row(row);
+        float dot[HEADS_PER_BLOCK] = {};
+        for (int d = 0; d < D; d += 4) {
+            float kv0, kv1, kv2, kv3;
+            ds4_fa_load_quad<half>(kr + d, kv0, kv1, kv2, kv3);
+#pragma unroll
+            for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+                const float4 qv = *reinterpret_cast<const float4 *>(qh[j] + d);
+                dot[j] += qv.x * kv0;
+                dot[j] += qv.y * kv1;
+                dot[j] += qv.z * kv2;
+                dot[j] += qv.w * kv3;
+            }
+        }
+        const int score_index = slot - split_begin;
+#pragma unroll
+        for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+            const float score = dot[j] * scale + mask_v;
+            scores[(size_t) j * split_stride + score_index] = score;
+            local_max[j] = fmaxf(local_max[j], score);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+        reduction[(size_t) j * N_THREADS + tid] = local_max[j];
+    }
+    __syncthreads();
+    for (int stride = N_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+#pragma unroll
+            for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+                float * row = reduction + (size_t) j * N_THREADS;
+                row[tid] = fmaxf(row[tid], row[tid + stride]);
+            }
+        }
+        __syncthreads();
+    }
+
+    float split_max[HEADS_PER_BLOCK];
+    float local_sum[HEADS_PER_BLOCK] = {};
+#pragma unroll
+    for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+        split_max[j] = reduction[(size_t) j * N_THREADS];
+    }
+    __syncthreads();
+    for (int slot = split_begin + tid; slot < split_end; slot += N_THREADS) {
+        const int score_index = slot - split_begin;
+#pragma unroll
+        for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+            float * score = scores + (size_t) j * split_stride + score_index;
+            const float weight = expf(*score - split_max[j]);
+            *score = weight;
+            local_sum[j] += weight;
+        }
+    }
+    if (tid == 0 && split == 0 && sinks) {
+#pragma unroll
+        for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+            local_sum[j] += expf(sinks[head_begin + j] - split_max[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+        reduction[(size_t) j * N_THREADS + tid] = local_sum[j];
+    }
+    __syncthreads();
+    for (int stride = N_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+#pragma unroll
+            for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+                float * row = reduction + (size_t) j * N_THREADS;
+                row[tid] += row[tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+
+    const int d0 = VALUES_PER_THREAD * tid;
+    if (d0 < D) {
+        float acc0[HEADS_PER_BLOCK] = {};
+        float acc1[HEADS_PER_BLOCK] = {};
+        for (int slot = split_begin; slot < split_end; ++slot) {
+            const int row = slot < raw_count
+                ? raw_first + slot
+                : token_indexed_rows[slot - raw_count];
+            float vv0, vv1;
+            const half * vr = resolve_row(row);
+            ds4_fa_load_pair<half>(vr + d0, vv0, vv1);
+            const int score_index = slot - split_begin;
+#pragma unroll
+            for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+                const float weight = scores[(size_t) j * split_stride + score_index];
+                acc0[j] += weight * vv0;
+                acc1[j] += weight * vv1;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < HEADS_PER_BLOCK; ++j) {
+            float * out = partial +
+                (((size_t) token * n_heads + head_begin + j) * N_SPLITS + split) * (D + 2);
+            out[d0 + 0] = acc0[j];
+            out[d0 + 1] = acc1[j];
+        }
+    }
+    if (tid < HEADS_PER_BLOCK) {
+        float * out = partial +
+            (((size_t) token * n_heads + head_begin + tid) * N_SPLITS + split) * (D + 2);
+        out[D + 0] = split_max[tid];
+        out[D + 1] = reduction[(size_t) tid * N_THREADS];
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
+void ggml_cuda_op_ds4_mla_paged_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * Q               = dst->src[0];
+    const ggml_tensor * raw_kv          = dst->src[1];
+    const ggml_tensor * comp_stage_f16  = dst->src[2];
+    const ggml_tensor * mask_bundle_f16 = dst->src[3];
+    const ggml_tensor * group_meta      = dst->src[4];
+    const ggml_tensor * all_selection   = dst->src[5];
+    const ggml_tensor * saved_rawrows   = dst->src[6];
+    const ggml_tensor * lane_kv_f16     = dst->src[7];
+    const ggml_tensor * sinks           = dst->src[8];
+
+    const int n_groups    = ggml_get_op_params_i32(dst, 1);
+    const int max_sel_cap = ggml_get_op_params_i32(dst, 2);
+    const float scale     = ggml_get_op_params_f32(dst, 3);
+    const int n_heads     = ggml_get_op_params_i32(dst, 4);
+    const int n_swa       = ggml_get_op_params_i32(dst, 5);
+    const int n_tokens    = (int) Q->ne[2];
+
+    GGML_ASSERT(Q->ne[0] == 512 && Q->ne[1] == n_heads && n_heads % 4 == 0);
+    GGML_ASSERT(max_sel_cap <= 1024);
+
+    const size_t q_stride_head      = Q->nb[1] / sizeof(float);
+    const size_t q_stride_token     = Q->nb[2] / sizeof(float);
+    const size_t raw_kv_slot_stride = raw_kv->nb[2] / sizeof(half);
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<int> bounds_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<int> sel_rows_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<int> sel_cnts_alloc(ctx.pool());
+    int * bounds_d          = bounds_alloc.alloc((size_t) n_tokens * 2);
+    int * selected_rows_d   = max_sel_cap > 0 ? sel_rows_alloc.alloc((size_t) n_tokens * max_sel_cap) : nullptr;
+    int * selected_counts_d = sel_cnts_alloc.alloc((size_t) n_tokens);
+
+    if (max_sel_cap == 0) {
+        const int ws = ggml_cuda_info().devices[ctx.device].warp_size;
+        ds4_fa_paged_batch_raw_bounds_kernel<<<n_tokens, ws, 0, stream>>>(
+            (const half *) mask_bundle_f16->data, (const int32_t *) group_meta->data,
+            selected_counts_d, bounds_d, n_tokens, n_groups, n_swa);
+    } else if (max_sel_cap <= 512) {
+        ds4_fa_paged_batch_topk_kernel<512><<<n_tokens, 512, 0, stream>>>(
+            (const half *) mask_bundle_f16->data, (const int32_t *) all_selection->data,
+            (const int32_t *) group_meta->data, selected_rows_d, selected_counts_d,
+            bounds_d, n_tokens, n_groups, n_swa, max_sel_cap);
+    } else {
+        ds4_fa_paged_batch_topk_kernel<1024><<<n_tokens, 1024, 0, stream>>>(
+            (const half *) mask_bundle_f16->data, (const int32_t *) all_selection->data,
+            (const int32_t *) group_meta->data, selected_rows_d, selected_counts_d,
+            bounds_d, n_tokens, n_groups, n_swa, max_sel_cap);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    const int split_count_rt = [] {
+        const char * v = getenv("GGML_CUDA_MLA_SPLIT_KV_COUNT");
+        const int n = v && *v ? atoi(v) : 4;
+        return n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1;
+    }();
+    const int active_rows = n_swa + max_sel_cap;
+    int eff_splits = split_count_rt;
+    if (active_rows > 0) {
+        const int min_useful = std::max(1, (active_rows + 255) / 256);
+        const int capped = std::min(split_count_rt, min_useful);
+        eff_splits = capped <= 1 ? 1
+                   : capped <= 2 ? 2
+                   : capped <= 4 ? 4
+                   : capped <= 8 ? 8 : 16;
+        const size_t max_shmem = ggml_cuda_info().devices[ctx.device].smpb;
+        while (eff_splits < 16) {
+            const int split_stride = (active_rows + eff_splits - 1) / eff_splits;
+            const size_t req = ((size_t) 4 * split_stride + (size_t) 4 * 256) * sizeof(float);
+            if (req <= max_shmem) break;
+            eff_splits *= 2;
+        }
+    }
+
+    auto run_split = [&](auto split_tag) {
+        constexpr int N_SPLITS = decltype(split_tag)::value;
+        constexpr int HEADS_PER_BLOCK = 4;
+        const int split_stride = (n_swa + max_sel_cap + N_SPLITS - 1) / N_SPLITS;
+        ggml_cuda_pool_alloc<float> partial_alloc(ctx.pool());
+        float * partial_d = partial_alloc.alloc(
+            (size_t) n_tokens * n_heads * N_SPLITS * (512 + 2));
+        const size_t shmem =
+            ((size_t) HEADS_PER_BLOCK * split_stride +
+             (size_t) HEADS_PER_BLOCK * 256) * sizeof(float);
+        const dim3 s1_grid((unsigned) n_tokens, (unsigned) (n_heads / HEADS_PER_BLOCK), (unsigned) N_SPLITS);
+        ds4_flash_attn_d512_paged_batch_stage1_kernel<HEADS_PER_BLOCK, N_SPLITS>
+            <<<s1_grid, 256, shmem, stream>>>(
+                partial_d, (const float *) Q->data, q_stride_token, q_stride_head,
+                (const half *) raw_kv->data, raw_kv_slot_stride,
+                (const half *) comp_stage_f16->data, (const half *) mask_bundle_f16->data,
+                sinks ? (const float *) sinks->data : nullptr,
+                (const int32_t *) group_meta->data,
+                (const int32_t *) saved_rawrows->data,
+                (const half *) lane_kv_f16->data,
+                bounds_d, selected_rows_d, selected_counts_d,
+                n_tokens, n_groups, n_heads, n_swa, max_sel_cap, scale, split_stride);
+        CUDA_CHECK(cudaGetLastError());
+
+        ds4_inverse_rope_params no_rope = {};
+        const dim3 s2_grid((unsigned) n_tokens, (unsigned) n_heads, 1);
+        ds4_flash_attn_d512_indexed_split_stage2_kernel<N_SPLITS>
+            <<<s2_grid, 256, 0, stream>>>(
+                (float *) dst->data, partial_d, n_tokens, n_heads, no_rope, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    switch (eff_splits) {
+        case 1:  run_split(std::integral_constant<int, 1>{});  break;
+        case 2:  run_split(std::integral_constant<int, 2>{});  break;
+        case 8:  run_split(std::integral_constant<int, 8>{});  break;
+        case 16: run_split(std::integral_constant<int, 16>{}); break;
+        default: run_split(std::integral_constant<int, 4>{});  break;
+    }
+#else
+    GGML_UNUSED_VARS(ctx, dst);
+    GGML_ABORT("GGML_MOE_FUSED_MLA_PAGED_BATCH requires HIP");
+#endif
 }

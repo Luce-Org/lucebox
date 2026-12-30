@@ -255,6 +255,17 @@ public:
     // template) before the heuristic one. Null: the heuristic parser only.
     void set_chat_codec(const ChatCodec * codec);
 
+    // Gemma 4, which has no chat codec, writes its calls behind the thinking as
+    // <|tool_call>call:NAME{key:<|"|>text<|"|>}<tool_call|> and ends the reply
+    // with <|tool_response>. `forced`: the request requires a call.
+    void set_gemma_tool_calls(bool on, bool forced);
+    // The tokens of such calls. Returns 0 if the token is none of them, 1 to
+    // skip it, 2 to emit `out_text` as text.
+    int consume_gemma_call_token(
+        const std::string & raw_token,
+        const std::string & piece_text,
+        std::string & out_text);
+
     // Forget an open suppressed block before the same tokens are classified
     // again from the start (the non-streaming replay).
     void restart_tool_protocol_suppression() {
@@ -266,6 +277,8 @@ public:
         muse_envelope_recipient_.clear();
         muse_envelope_header_.clear();
         muse_envelope_stage_ = 0;
+        gemma_opener_ = gemma_call_ = gemma_string_ = gemma_handed_over_ = false;
+        if (gemma_tool_calls_) codec_extra_tool_openers_.clear();
     }
 
 private:
@@ -487,6 +500,12 @@ private:
     // Codec-scoped tool-call openers (e.g. NemoChonk's "[TOOL_CALLS]") that
     // are not part of the generic XML opener table.
     std::vector<std::string> codec_extra_tool_openers_;
+    bool gemma_tool_calls_ = false;
+    bool gemma_call_forced_ = false;
+    bool gemma_opener_ = false;       // held back until it is known what it opens
+    bool gemma_call_ = false;         // a call was opened
+    bool gemma_string_ = false;       // inside one of its strings
+    bool gemma_handed_over_ = false;  // the reply waits for the results of its calls
     bool find_tool_start(const std::string & text, size_t & pos) const;
     size_t tool_holdback() const;
 

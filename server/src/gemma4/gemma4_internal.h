@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,6 +20,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 
 #include "internal.h"  // CpuEmbedder
 #include "common/layer_split_utils.h"
@@ -128,11 +130,19 @@ struct Gemma4Weights {
 
     // Tokenizer
     int32_t bos_id      = 2;
-    int32_t eos_id      = 1;
-    int32_t eos_chat_id = -1;
+    std::vector<int32_t> end_tokens;     // gemma4_end_tokens
 
     float   norm_eps    = 1e-6f;
+
+    bool ends_reply(int32_t token) const {
+        return std::find(end_tokens.begin(), end_tokens.end(), token) != end_tokens.end();
+    }
 };
+
+// The tokens a reply ends at. Google's generation config lists three: <eos>,
+// <turn|>, and the <|tool_response> that hands over to the tools after a call.
+// A GGUF names one or two of them, so the rest are found by their text.
+std::vector<int32_t> gemma4_end_tokens(gguf_context * gguf);
 
 inline bool gemma4_is_swa_layer(const Gemma4Weights & w, int il) {
     return il < (int)w.swa_layers.size() && w.swa_layers[il];

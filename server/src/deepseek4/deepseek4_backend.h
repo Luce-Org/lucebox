@@ -460,6 +460,10 @@ private:
     bool staged_text_uses_chunks() const {
         return text_staging_available() && !staged_pass_supported();
     }
+    bool shared_text_staging() const {
+        return text_staging_ && !vision_ && !staged_pass_supported() &&
+               image_staging_caches_.empty();
+    }
     // Image prompts stage the same way: whole image blocks per chunk, each
     // chunk once the encoder has published the rows of the images it holds.
     bool staged_images_use_chunks() const {

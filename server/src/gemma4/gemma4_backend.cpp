@@ -419,8 +419,7 @@ bool Gemma4Backend::do_decode(int committed, int32_t next_tok,
         cache_.last_tok = tok;
         out_tokens.push_back(tok);
         io.emit(tok);
-        if (io.is_cancelled() || tok == w_.eos_id || tok == w_.eos_chat_id ||
-            budget.remaining() == 0) break;
+        if (io.is_cancelled() || w_.ends_reply(tok) || budget.remaining() == 0) break;
         // Embed single token
         w_.embedder.embed(&tok, 1, embed_buf.data());
         float scale = std::sqrt((float)hidden);
@@ -672,7 +671,7 @@ bool Gemma4Backend::do_spec_decode(int committed,
             io.emit(tok);
             emitted++;
             if (io.is_cancelled()) break;
-            if (tok == w_.eos_id || tok == w_.eos_chat_id) {
+            if (w_.ends_reply(tok)) {
                 hit_eos = true; break;
             }
         }

@@ -219,8 +219,13 @@ public:
     // cur_pos wait for commit_step().
     StepAppend append_token(int slot, int32_t fed_token);
 
-    // The batched step's compute succeeded: cur_pos++.
+    // The batched step's compute succeeded: cur_pos += staged_tokens.size().
     void commit_step(int slot);
+
+    // Commit only the leading `n_keep` staged decode tokens (1 <= n_keep <=
+    // staged_tokens.size()), rolling back the rejected trailing tokens from
+    // the paged KV pool.
+    bool commit_step_prefix(int slot, int n_keep);
 
     bool rollback_step(int slot);
 

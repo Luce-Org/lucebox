@@ -1,6 +1,6 @@
 // Tool call parser — extracts structured tool calls from generated text.
 //
-// Supports 11 detection patterns:
+// Supports 12 detection patterns:
 //   1. <tool_call><function=name>...</function></tool_call>  (Qwen XML)
 //   2. <function=name>...</function>                          (bare function XML)
 //   3. <function=name(k="v")></function>                      (function signature)
@@ -12,6 +12,7 @@
 //   9. call:<ns>?<verb>{relaxed-JSON-args}                    (gemma plain-text)
 //  10. Bare JSON objects  {"name":..., "arguments":...}       (raw JSON)
 //  11. Whole-response JSON args for one declared tool          {"arg":...}
+//  12. <|tool_call>call:name{k:<|"|>v<|"|>}<tool_call|>       (Gemma 4, its own format)
 
 #pragma once
 
@@ -25,6 +26,10 @@ namespace luce::common {
 
 using json = nlohmann::json;
 
+// What a Gemma 4 call opens with. Not in tool_call_openers: a reply of another
+// model that starts with it quotes the format.
+inline constexpr char GEMMA_CALL_OPEN[] = "<|tool_call>call:";
+
 struct ToolCall {
     std::string id;
     std::string name;
@@ -36,6 +41,8 @@ struct ToolParseResult {
     std::vector<ToolCall> tool_calls;
     // Valid tool names rejected because they were not declared in `tools`.
     std::vector<std::string> undeclared_tools;
+    // The text only quotes calls: it is an answer, and cleaned_text is all of it.
+    bool quoted = false;
 };
 
 // Find the first supported tool-call opener in streamed text. In addition to
@@ -172,7 +179,10 @@ private:
 
 // Parse tool calls from generated text. `tools` is the tool definitions
 // (used for type coercion and allow-list filtering). May be null/empty.
+// `handed_over`: the reply ends where Gemma 4 waits for the results of its
+// calls, so it makes them, whatever text goes with them.
 ToolParseResult parse_tool_calls(const std::string & text,
-                                 const json & tools = json());
+                                 const json & tools = json(),
+                                 bool handed_over = false);
 
 }  // namespace luce::common

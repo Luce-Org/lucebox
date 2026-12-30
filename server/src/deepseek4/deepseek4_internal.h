@@ -841,6 +841,18 @@ struct DeepSeek4PrimaryKvPlan {
     uint64_t optional_staging_bytes = 0;
 };
 
+// Sequential chunked text staging (!staged_pass_supported()) runs at most one
+// text prompt's staging chunk at a time, so all slots share a single staging
+// cache instead of allocating max_concurrency full-context caches.
+inline bool deepseek4_shared_text_staging(const DeepSeek4Weights & w,
+                                          bool with_vision,
+                                          PrefillAttentionMode prefill_mode,
+                                          bool assume_moe_hybrid = false) {
+    if (with_vision || prefill_mode != PrefillAttentionMode::Sparse) return false;
+    return assume_moe_hybrid || w.moe_hybrid || w.hc_staggered_pre ||
+           w.engram_runtime != nullptr;
+}
+
 inline bool deepseek4_plan_primary_kv_bytes(const DeepSeek4Weights & w,
                                             int max_ctx,
                                             bool paged_attention,
@@ -848,7 +860,8 @@ inline bool deepseek4_plan_primary_kv_bytes(const DeepSeek4Weights & w,
                                             uint64_t kv_pool_tokens,
                                             bool with_vision,
                                             PrefillAttentionMode prefill_mode,
-                                            DeepSeek4PrimaryKvPlan & out) {
+                                            DeepSeek4PrimaryKvPlan & out,
+                                            bool assume_moe_hybrid = false) {
     out = {};
     if (max_ctx <= 0) return false;
     const uint64_t single_cache = deepseek4_estimate_cache_bytes(w, max_ctx);
@@ -872,7 +885,10 @@ inline bool deepseek4_plan_primary_kv_bytes(const DeepSeek4Weights & w,
 
     const bool stage_text = prefill_mode == PrefillAttentionMode::Sparse;
     if (with_vision || stage_text) {
-        const uint64_t slots = (uint64_t) max_concurrency;
+        const uint64_t slots = deepseek4_shared_text_staging(
+                                   w, with_vision, prefill_mode, assume_moe_hybrid)
+            ? 1ULL
+            : (uint64_t) max_concurrency;
         if (single_cache > 0 && slots > UINT64_MAX / single_cache) return false;
         const uint64_t staging_bytes = single_cache * slots;
         if (with_vision) {
@@ -920,11 +936,22 @@ bool restore_deepseek4_paged_slot(const DeepSeek4Snapshot & snap,
                                   std::string & error);
 void reset_deepseek4_paged_slot(DeepSeek4PagedCache & c, uint32_t slot);
 void free_deepseek4_paged_cache(DeepSeek4PagedCache & c);
+struct Ds4VerifyWindowRows;
+
+// Optional hooks for batched DSpark speculative verification on paged slots.
+// All fields are optional; leaving `spec_hooks` null preserves plain AR decode.
+struct Ds4PagedSpecHooks {
+    const std::vector<int> * capture_layer_ids = nullptr;  // e.g. {37, 38, 39}
+    std::vector<float> *     capture_out = nullptr;         // [n_cap * n_embd * lanes]
+    Ds4VerifyWindowRows *    window_rows = nullptr;         // ratio-2 device rows [layer][lane]
+};
+
 // Exact gathered-reference decode for up to DEEPSEEK4_MAX_PAGED_SEQUENCES
-// independent lanes. Inputs are lane-major; negative slots are inactive padding
-// lanes. `logit_lanes` marks the lanes that need full host logits. `out_logits`
-// is empty when none do; otherwise it is [n_vocab, lanes], with unrequested
-// rows zeroed.
+// independent lanes (or up to DEEPSEEK4_MAX_GATHERED_ROWS chronological rows
+// across slots for batched DSpark verification). Inputs are lane-major;
+// negative slots are inactive padding lanes. `logit_lanes` marks the lanes
+// that need full host logits. `out_logits` is empty when none do; otherwise it
+// is [n_vocab, lanes], with unrequested rows zeroed.
 bool deepseek4_paged_gathered_step(
     ggml_backend_t backend, int device, const DeepSeek4Weights & w,
     DeepSeek4PagedCache & cache, const float * embeddings,
@@ -935,7 +962,8 @@ bool deepseek4_paged_gathered_step(
     std::vector<float> & out_logits, std::vector<int32_t> & out_argmax,
     MoeHybridStorage * moe_hybrid = nullptr,
     MoeHybridRoutingStats * routing_stats = nullptr,
-    DeepSeek4StepTelemetry * telemetry = nullptr);
+    DeepSeek4StepTelemetry * telemetry = nullptr,
+    Ds4PagedSpecHooks * spec_hooks = nullptr);
 void log_deepseek4_step_telemetry(
     const char * phase, int tokens, int steps, double wall_s,
     const DeepSeek4StepTelemetry & telemetry);

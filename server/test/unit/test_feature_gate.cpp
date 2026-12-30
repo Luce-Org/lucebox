@@ -472,6 +472,38 @@ void test_feature_gate_paged_attention_allows_fixed_local_chains() {
     CHECK(!gate_result(
         remote_chain, "qwen35", PlacementBackend::Cuda).empty());
 
+    // Local HIP DeepSeek V4.1 accepts --paged-attention + --draft (batched DSpark),
+    // while rejecting CUDA, DDTree, layer-split, tensor-parallel, remote draft, and fa_window.
+    {
+        BackendArgs ds41_dspark = gate_args_hip_deepseek4();
+        ds41_dspark.paged_attention = true;
+        ds41_dspark.max_concurrency = 4;
+        ds41_dspark.draft_path = "/nonexistent/dspark.gguf";
+        CHECK(gate_result(ds41_dspark, "deepseek41", PlacementBackend::Hip).empty());
+        CHECK(!gate_result(ds41_dspark, "deepseek41", PlacementBackend::Cuda).empty());
+        CHECK(!gate_result(ds41_dspark, "deepseek4", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_ddtree = ds41_dspark;
+        ds41_ddtree.ddtree_mode = true;
+        CHECK(!gate_result(ds41_ddtree, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_remote = ds41_dspark;
+        ds41_remote.remote_draft.ipc_bin = "/usr/bin/draft-ipc";
+        CHECK(!gate_result(ds41_remote, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_split = ds41_dspark;
+        CHECK(parse_placement_device_list("hip:0,hip:1", ds41_split.device));
+        CHECK(!gate_result(ds41_split, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_tp = ds41_split;
+        ds41_tp.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(ds41_tp, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_win = ds41_dspark;
+        ds41_win.fa_window = 4096;
+        CHECK(!gate_result(ds41_win, "deepseek41", PlacementBackend::Hip).empty());
+    }
+
     BackendArgs ddtree = base;
     ddtree.ddtree_mode = true;
     CHECK(!gate_result(ddtree, "qwen35", PlacementBackend::Cuda).empty());
@@ -851,11 +883,16 @@ void test_qwen4exp_mtp_options() {
 
 void test_deepseek41_paged_unqualified_switches() {
     // The backend refuses these under paged V4.1 serving, and the server
-    // leaves a profile's defaults for them out; ordinary switches stay.
+    // leaves a profile's defaults for them out; qualified and ordinary switches stay.
     CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_GROUPED_MMVQ"));
     CHECK(deepseek41_paged_unqualified_env("LUCE_CUDA_MMVQ_MOE_ROWS_PER_BLOCK"));
-    CHECK(deepseek41_paged_unqualified_env("GGML_CUDA_BATCH_PEER_COPIES"));
+    CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_COARSE_OWNER"));
+    CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_FUSED_HC_JOIN"));
     CHECK(deepseek41_paged_unqualified_env("LUCE_MOE_Q8_HANDOFF"));
+    // Qualified on resident dual-GPU paged V4.1 serving:
+    CHECK(!deepseek41_paged_unqualified_env("GGML_CUDA_BATCH_PEER_COPIES"));
+    CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_DEVICE_JOIN"));
+    CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_ROUTE_PREFORK"));
     CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_FUSE_ROUTER"));
     // Paged steps always run what this one selects, so it changes nothing.
     CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_NATIVE_ROUTE_WIDTH"));
