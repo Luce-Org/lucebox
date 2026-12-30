@@ -295,7 +295,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     // many of its rollback rows.
     size_t draft_kv = 0, rollback = 0;
     for (const ggml_tensor * t : {cache.mtp_k, cache.mtp_v, cache.mtp_prev_hidden, cache.mtp_chain_hidden,
-                                  cache.mtp_chain_ids}) {
+                                  cache.mtp_chain_ids, cache.mtp_confidence}) {
         if (t) draft_kv += ggml_nbytes(t);
     }
     if (cache.spec_ple) rollback += ggml_nbytes(cache.spec_ple);
@@ -1012,13 +1012,26 @@ void Qwen4ExpBackend::release_target() {
 // Slot 0 of the concurrency engine; with concurrent slots its recurrent state is
 // the first slab of the slot states the multi-slot decode graph batches over.
 bool Qwen4ExpBackend::create_main_cache() {
+    // Recall may pin an adaptive request to a fixed width internally.
+    const int requested_width = recall_pinned_width_from_ >= 0 ? recall_pinned_width_from_ : cfg_.verify_width;
+    const auto skip = Qwen4ExpMtpSkip::resolve(cfg_.mtp_skip_threshold, cfg_.mtp_skip_max,
+                                               requested_width, cfg_.max_concurrency);
+    if (cfg_.mtp_skip_threshold > 0) {
+        if (skip.limit) {
+            std::fprintf(stderr, "[qwen4exp-mtp] approximate greedy decoding enabled: threshold=%g max=%d\n",
+                         skip.threshold, skip.limit);
+        } else {
+            std::fprintf(stderr, "[qwen4exp-mtp] skipping disabled: requires threshold in (0,1], positive cap, "
+                         "--verify-width 2..7 and --max-concurrency 1\n");
+        }
+    }
     // The slot states do not depend on the context, so a context fit's rebuilt cache keeps them.
     if (cfg_.max_concurrency > 1 && !slot_states_.buf &&
         !create_qwen4exp_slot_states(backend_, weights_, cfg_.max_concurrency, slot_states_)) return false;
     if (!create_qwen4exp_cache(backend_, weights_, cfg_.device.max_ctx, cache_, /*mtp=*/true,
             cfg_.verify_width == 0 ? QWEN4EXP_MTP_MAX_DRAFT : std::max(1, cfg_.verify_width - 1),
             slot_states_.ctx ? &slot_states_ : nullptr, 0, remote_layers_, kvflash_pool_for(cfg_.device.max_ctx),
-            take_kept_remote(0), recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0, kv_type_))
+            take_kept_remote(0), recall_mode_ > 0 && remote_layers_ == 0 ? recall_queries_ : 0, kv_type_, skip))
         return false;
     cache_.pool_qsa = pool_qsa_ && qwen4exp_pool_qsa_supported(backend_, weights_, cache_);
     disk_layout_ = qwen4exp_disk_layout(cache_);
@@ -1738,6 +1751,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     };
 
     long long drafts = 0, accepted = 0, steps = 0;
+    long long eligible = 0, skipped = 0, extended = 0;
+    const char * stats = std::getenv("LUCE_QWEN4EXP_MTP_STATS");
+    const bool profile_sync = stats && std::strcmp(stats, "2") == 0;
+    double sync_s = 0, extended_forward_s = 0;
     std::array<long long, QWEN4EXP_MTP_MAX_VERIFY> width_steps{};
     const int decode_ctx = pos;
     const bool adaptive = spec && cfg_.verify_width == 0;
@@ -1791,8 +1808,9 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         }
         return commit(tok);
     };
-    auto on_drafts = [&](std::vector<int32_t> & draft_tokens) {
-        if (decode_check_) decode_check_(true, draft_tokens, mtp_pending.h);
+    std::function<void(std::vector<int32_t> &)> on_drafts;
+    if (decode_check_) on_drafts = [&](std::vector<int32_t> & draft_tokens) {
+        decode_check_(true, draft_tokens, mtp_pending.h);
     };
     const bool mid_recall_on = recall_mode_ == 2 && cache_.kvflash && cache_.pool_qsa && cache_.recall_queries > 0;
     const int prompt_chunks = cache_.kvflash
@@ -1823,7 +1841,9 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         if (!qwen4exp_mtp_step(backend_, weights_, cache_, pos, next, max_k, adaptive ? &mtp_width_ : nullptr,
                                mtp ? &mtp_pending : nullptr, sample_row, logits, step, on_drafts,
                                pick.lookup ? look.data() : nullptr, pick.lookup ? pick.width - 1 : 0,
-                               rows, top_n, decode_check_ ? nullptr : &stoch)) {
+                               rows, top_n, decode_check_ ? nullptr : &stoch,
+                               cache_.mtp_skip.limit && !req.images && budget.settled(),
+                               profile_sync ? &sync_s : nullptr)) {
             result.fail(GenerateErrorCode::DecodeFailed, step.error);
             return result;
         }
@@ -1841,6 +1861,12 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         ++width_steps[step.k];
         drafts += step.k;
         accepted += step.decision.n_accepted;
+        eligible += step.skip_eligible;
+        if (step.skipped) {
+            skipped += step.skipped;
+            ++extended;
+            extended_forward_s += step.verify_s;
+        }
         draft_s += step.draft_s;
         const int retained = step.decision.n_emitted;
         next = step.decision.emitted[retained - 1];
@@ -1882,6 +1908,7 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     // and snapshots: if it fails, the text stands, and the MTP state is marked
     // incomplete so no snapshot of this sequence is published.
     if (mtp) {
+        const auto sync_start = profile_sync ? std::chrono::steady_clock::now() : t_dec0;
         const int pairs = (int) mtp_pending.tok.size() - 1;
         if (qwen4exp_mtp_catch_up(backend_, weights_, cache_, mtp_pending, 1, chunk)) {
             ggml_backend_tensor_set(cache_.mtp_prev_hidden, mtp_pending.h.data(), 0, hd * sizeof(float));
@@ -1891,11 +1918,30 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
                                  "its text but publishes no snapshot\n", pairs);
             cache_.mtp_prev_pos = -1;
         }
+        if (profile_sync) {
+            ggml_backend_synchronize(backend_);
+            sync_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - sync_start).count();
+        }
     }
     tokens_ = std::move(history);
     const auto t_dec1 = std::chrono::steady_clock::now();
     result.decode_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
     result.spec_decode_ran = drafts > 0;
+    if (stats && *stats && *stats != '0') {
+        // One trunk forward per successful decode step, including an AR tail.
+        // Prefill supplies the first token. A fused forward is timed as a whole.
+        std::fprintf(stderr, "[qwen4exp-mtp-stats] tokens=%zu decode_ms=%.6f forwards=%lld drafts=%lld "
+                     "skipped=%lld extended=%lld extended_ms=%.6f draft_ms=%.6f sync_ms=%.6f "
+                     "width=%d eligible=%lld threshold=%.9g limit=%d greedy=%d checkpoint=%d\n",
+                     result.tokens.size() - 1, 1e3 * result.decode_s, steps, drafts, skipped, extended,
+                     1e3 * extended_forward_s, 1e3 * draft_s, profile_sync ? 1e3 * sync_s : -1.0,
+                     cfg_.verify_width, eligible, cache_.mtp_skip.threshold, cache_.mtp_skip.limit,
+                     (int) (rows == Qwen4ExpRows::greedy),
+                     (int) (mtp && cache_.mtp_prev_pos == pos - 1));
+    }
+    // Keep unchecked predictions out of the verified acceptance rate.
+    drafts -= skipped;
+    accepted -= skipped;
     result.accept_rate = drafts > 0 ? (float) accepted / (float) drafts : 0.0f;
     if (drafts > 0) {
         const double decoded = (double) result.tokens.size() - 1.0;   // the first token came from the prefill

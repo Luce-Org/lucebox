@@ -145,6 +145,8 @@ struct BackendArgs {
     float           ddtree_tau       = std::numeric_limits<float>::infinity();
     bool            ddtree_tau_explicit = false;
     int             verify_width     = 0;  // chain spec verify width; 0 = adaptive
+    std::optional<float> mtp_skip_threshold;
+    std::optional<int>   mtp_skip_max;
     bool            use_feature_mirror = false;
 
     // MoE backend requests. The server currently realizes these through

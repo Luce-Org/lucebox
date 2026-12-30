@@ -3115,9 +3115,10 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
                                        std::vector<float> & out_logits, std::vector<float> * out_hidden,
                                        bool verify, bool mtp_prefill,
                                        const Qwen4ExpInputs * inputs, Qwen4ExpGraphMemory * measure,
-                                       Qwen4ExpRowOutputs * out_rows = nullptr) {
+                                       Qwen4ExpRowOutputs * out_rows = nullptr, int skip_logits = 0) {
     Qwen4ExpForwardResult res;
     if (n_tokens <= 0 || pos0 < 0 || (!tokens && !measure)) return res;
+    if (skip_logits && (!verify || skip_logits < 0 || skip_logits >= n_tokens)) return res;
     const Qwen4ExpCudaScope profile(w.graph_fusions());
     constexpr int kReplicaSplitMinT = 5;
     const bool experts_offloaded = w.experts_offloaded();
@@ -3238,6 +3239,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     if (use_stable_graph && stable_ws.gf && (stable_ws.qsa_blocks >= 0) == stable_qsa &&
         (stable_ws.hidden != nullptr) == (out_hidden != nullptr) &&
         (stable_ws.greedy != nullptr) == (out_rows != nullptr) &&
+        (!verify || stable_ws.logits->ne[1] == T - skip_logits) &&
         stable_ws.top_n == (out_rows ? out_rows->top_n : 0) &&
         (!split || stable_ws.sched || stable_ws.split_gen == split_owner(cache).split_short_gen) &&
         (verify ? stable_ws.row_spans == row_spans
@@ -3409,6 +3411,11 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     ggml_tensor * last = final->ne[1] > 1 && !verify
         ? ggml_view_2d(ctx, final, w.n_embd, 1, final->nb[1], (size_t) (final->ne[1] - 1) * final->nb[1])
         : final;
+    // Every input updates attention, recurrent state, PLE and MTP hidden rows.
+    // The target never projects or samples the already chosen prefix.
+    if (skip_logits) {
+        last = ggml_view_2d(ctx, final, w.n_embd, T - skip_logits, final->nb[1], skip_logits * final->nb[1]);
+    }
     ggml_tensor * logits = build_lm_head(ctx, gf, w, last, moe_split ? &expert_nodes : nullptr);
     ggml_set_output(logits);
     ggml_set_name(logits, "logits");
@@ -3852,6 +3859,12 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
             ggml_tensor * best = ggml_argmax(ctx, logits);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, best,
                 ggml_view_1d(ctx, cache.mtp_chain_ids, 1, draft_rank * sizeof(int32_t))));
+            if (draft_rank < cache.mtp_skip.limit) {
+                ggml_tensor * probs = ggml_soft_max(ctx, logits);
+                ggml_tensor * score = ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, logits->ne[0]), best);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, score,
+                    ggml_view_1d(ctx, cache.mtp_confidence, 1, draft_rank * sizeof(float))));
+            }
             // All readers of the preceding rank's residual precede this copy.
             ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_reshape_2d(ctx, last, H * hc, 1), cache.mtp_chain_hidden));
         } else {
@@ -3863,7 +3876,8 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     if (measure) {
         graph_memory(backend, ctx, gf, w.gfx1151, *measure);
         measure->host = (size_t) T * (H * (hc + 1) * sizeof(float) + 4 * sizeof(int32_t)) +
-                        (device_draft ? sizeof(int32_t) * cache.mtp_draft : (size_t) w.n_vocab * sizeof(float));
+                        (device_draft ? sizeof(int32_t) * cache.mtp_draft + sizeof(float) * cache.mtp_skip.limit
+                                      : (size_t) w.n_vocab * sizeof(float));
         ggml_free(ctx);
         return true;
     }
@@ -3933,13 +3947,13 @@ bool mtp_draft_args_ok(const Qwen4ExpWeights & w, const Qwen4ExpCache & cache, c
            cache.mtp_chain_hidden && cache.mtp_chain_ids;
 }
 
-// Ranks [0, ranks) of one cache's draft, queued on the stream. The first rank replaces every retained authoritative
+// Ranks [first, ranks) of one cache's draft, queued on the stream. The first rank replaces every retained authoritative
 // K/V pair; later ranks read the preceding GPU argmax and HC residual directly. MTP has no PLE.
 bool mtp_draft_launch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
-                      const int32_t * tokens, const float * hidden, int n, int pos0, int ranks) {
+                      const int32_t * tokens, const float * hidden, int n, int pos0, int ranks, int first = 0) {
     if (pos0 + n + ranks > cache.kv_dirty_rows) cache.kv_dirty_rows = pos0 + n + ranks;
     std::vector<float> unused;
-    for (int rank = 0; rank < ranks; ++rank) {
+    for (int rank = first; rank < ranks; ++rank) {
         if (!mtp_forward_batch(backend, w, cache, tokens, hidden, rank ? 1 : n,
                                 rank ? pos0 + n + rank - 1 : pos0, unused, nullptr,
                                 false, true, rank)) return false;
@@ -3949,7 +3963,10 @@ bool mtp_draft_launch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4Ex
 
 // Every cache's first k draft ids, read behind the queued ranks with one wait, mapped to vocabulary ids.
 bool mtp_draft_read(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache * const * caches, int n_caches,
-                    int k, std::vector<int32_t> * drafts) {
+                    int k, std::vector<int32_t> * drafts, float * scores = nullptr) {
+    // Only the single-sequence path requests scores. Stage them alongside
+    // the ids so the gate costs no additional stream synchronization.
+    const size_t score_bytes = scores ? caches[0]->mtp_skip.limit * sizeof(float) : 0;
     std::vector<int32_t *> ids((size_t) n_caches, nullptr);
     for (int s = 0; s < n_caches; ++s) {
         Qwen4ExpCache & cache = *caches[s];
@@ -3957,10 +3974,16 @@ bool mtp_draft_read(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpC
         const ggml_backend_buffer_t chain_buf = chain->view_src ? chain->view_src->buffer : chain->buffer;
         ids[(size_t) s] = chain_buf &&
             ggml_backend_buffer_get_type(chain_buf) == ggml_backend_get_default_buffer_type(backend)
-            ? (int32_t *) qwen4exp_pinned(backend, cache.mtp_ids_host, sizeof(int32_t) * cache.mtp_draft) : nullptr;
+            ? (int32_t *) qwen4exp_pinned(backend, cache.mtp_ids_host,
+                                         sizeof(int32_t) * cache.mtp_draft + score_bytes) : nullptr;
         if (ids[(size_t) s]) ggml_backend_tensor_get_async(backend, chain, ids[(size_t) s], 0, k * sizeof(int32_t));
     }
+    if (scores && ids[0]) ggml_backend_tensor_get_async(backend, caches[0]->mtp_confidence, ids[0] + k, 0, score_bytes);
     ggml_backend_synchronize(backend);
+    if (scores) {
+        if (ids[0]) std::memcpy(scores, ids[0] + k, score_bytes);
+        else ggml_backend_tensor_get(caches[0]->mtp_confidence, scores, 0, score_bytes);
+    }
     for (int s = 0; s < n_caches; ++s) {
         std::vector<int32_t> & d = drafts[s];
         d.resize((size_t) k);
@@ -4151,7 +4174,7 @@ bool mtp_rank_slots(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpC
 
 bool qwen4exp_mtp_draft(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache & cache,
                         const int32_t * tokens, const float * hidden, int n, int pos0, int k,
-                        std::vector<int32_t> & drafts) {
+                        std::vector<int32_t> & drafts, int extra_room) {
     drafts.clear();
     if (!mtp_draft_args_ok(w, cache, tokens, hidden, n, pos0, k)) return false;
     {
@@ -4159,7 +4182,21 @@ bool qwen4exp_mtp_draft(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4
         if (!mtp_draft_launch(backend, w, cache, tokens, hidden, n, pos0, k)) return false;
     }
     Qwen4ExpCache * one = &cache;
-    return mtp_draft_read(backend, w, &one, 1, k, &drafts);
+    const int room = std::min(extra_room, cache.mtp_draft - k);
+    std::array<float, QWEN4EXP_MTP_MAX_DRAFT> scores;
+    if (!mtp_draft_read(backend, w, &one, 1, k, &drafts, room > 0 && cache.mtp_confidence ? scores.data() : nullptr))
+        return false;
+    if (room <= 0 || !cache.mtp_confidence) return true;
+    const int skip = cache.mtp_skip.prefix(drafts, scores.data(), w.mtp_controls, room);
+    if (!skip) return true;
+    // Continue the existing device chain. Re-running rank zero would replace
+    // the speculative residual with an out-of-date trunk pair.
+    if (!mtp_draft_args_ok(w, cache, tokens, hidden, n, pos0, k + skip)) return false;
+    {
+        const MtpSideOverlap overlap(backend);
+        if (!mtp_draft_launch(backend, w, cache, tokens, hidden, n, pos0, k + skip, k)) return false;
+    }
+    return mtp_draft_read(backend, w, &one, 1, k + skip, &drafts);
 }
 
 bool qwen4exp_mtp_draft_slots(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4ExpCache * const * caches,
@@ -4331,7 +4368,7 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                        std::vector<float> & logits, Qwen4ExpMtpStep & step,
                        const std::function<void(std::vector<int32_t> &)> & on_drafts,
                        const int32_t * lookup_drafts, int n_lookup, Qwen4ExpRows rows, int top_n,
-                       const Qwen4ExpStochasticSpec * stochastic) {
+                       const Qwen4ExpStochasticSpec * stochastic, bool allow_skip, double * sync_s) {
     step = {};
     const bool lookup = pending != nullptr && lookup_drafts != nullptr && n_lookup > 0;
     const size_t hd = (size_t) w.n_embd * w.n_hc;
@@ -4354,10 +4391,10 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     // the drafts read back together, verified narrower batches for no gain (R9700 + Strix Halo: explain 8K
     // 63.3 -> 61.7 tok/s).
     const int n_width = lookup ? std::min(n_lookup, cache.mtp_draft) + 1
-                      : width ? width->next_width_cost_aware({}, cache.mtp_draft + 1) : cache.mtp_draft + 1;
-    const int k = pending ? std::max(0, std::min(n_width - 1, max_k)) : 0;
+                      : width ? width->next_width_cost_aware({}, cache.mtp_draft + 1)
+                              : cache.mtp_draft + 1 - cache.mtp_skip.limit;
+    int k = pending ? std::max(0, std::min(n_width - 1, max_k)) : 0;
     const bool verify = k > 0;
-    step.k = k;
     bool use_stochastic = verify && !lookup && stochastic != nullptr &&
         stochastic->sampler != nullptr && stochastic->history != nullptr &&
         stochastic->rng != nullptr && stochastic->on_token &&
@@ -4386,13 +4423,20 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
                     return false;
                 }
             }
-        } else if (!qwen4exp_mtp_draft(backend, w, cache, pending->tok.data(), pending->h.data(),
-                                       (int) pending->tok.size(), pending->pos, k, drafts)) {
-            step.error = "qwen4exp MTP draft failed";
-            return false;
+        } else {
+            const int room = allow_skip && !width && !on_drafts && rows == Qwen4ExpRows::greedy ? max_k - k : 0;
+            step.skip_eligible = room > 0 && cache.mtp_confidence && k < cache.mtp_draft;
+            if (!qwen4exp_mtp_draft(backend, w, cache, pending->tok.data(), pending->h.data(),
+                                    (int) pending->tok.size(), pending->pos, k, drafts, room)) {
+                step.error = "qwen4exp MTP draft failed";
+                return false;
+            }
+            step.skipped = (int) drafts.size() - k;
+            k += step.skipped;
         }
         if (on_drafts) on_drafts(drafts);
     }
+    step.k = k;
     const auto t_draft = std::chrono::steady_clock::now();
     std::array<int32_t, QWEN4EXP_MTP_MAX_VERIFY> in{}, samples{};
     in[0] = token;
@@ -4407,8 +4451,9 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
             out.top_n = 64;
         }
     }
-    const Qwen4ExpForwardResult forward = qwen4exp_forward(backend, w, cache, in.data(), k + 1, pos, logits,
-        pending ? &hidden : nullptr, verify, false, nullptr, rows != Qwen4ExpRows::all ? &out : nullptr);
+    const Qwen4ExpForwardResult forward = forward_impl(backend, w, cache, in.data(), k + 1, pos, logits,
+        pending ? &hidden : nullptr, verify, false, nullptr, nullptr,
+        rows != Qwen4ExpRows::all ? &out : nullptr, step.skipped);
     if (!forward.ok) {
         step.error = "qwen4exp decode forward failed";
         return false;
@@ -4474,13 +4519,22 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
             }
         }
     } else {
+        const bool picked = out.on_device && rows == Qwen4ExpRows::greedy;
+        if (picked && !qwen4exp_mtp_greedy_samples(drafts, step.skipped, out.greedy, samples)) {
+            step.error = "qwen4exp unexpected greedy row count";
+            return false;
+        }
         for (int i = 0; i <= k; ++i) {
             Qwen4ExpRow row;
-            if (!out.on_device) {
-                row.read = [&logits, &w, i] { return (const float *) logits.data() + (size_t) i * w.n_vocab; };
-            } else if (rows == Qwen4ExpRows::greedy) {
+            const int projected = i - step.skipped;
+            if (picked) {
                 row.picked = true;
-                samples[(size_t) i] = out.greedy[(size_t) i];
+            } else if (projected < 0) {
+                // Still run the caller's ordinary history, emission and stop hooks.
+                row.picked = true;
+                samples[(size_t) i] = drafts[(size_t) i];
+            } else if (!out.on_device) {
+                row.read = [&logits, &w, projected] { return (const float *) logits.data() + (size_t) projected * w.n_vocab; };
             } else {
                 row.read = [&read_row, i] { return read_row(i); };
                 if (out.top_n > 0) {
@@ -4495,14 +4549,20 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         }
     }
     const int retained = decision.n_emitted;
-    if (out.on_device && !step.more) {
-        read_row(retained - 1);   // generation ends: the caller keeps the last emitted row
+    // A stop inside the skipped prefix can only be cancellation. No logits
+    // exist for that row and the caller discards the cancelled sequence.
+    const int last_row = retained - 1 - step.skipped;
+    if (last_row < 0) {
+        logits.clear();
+    } else if (out.on_device && !step.more) {
+        read_row(last_row);
     } else if (!out.on_device && rows != Qwen4ExpRows::all) {
         // A graph that read every row: keep the last emitted one, as the device paths leave it.
-        logits.erase(logits.begin(), logits.begin() + (size_t) (retained - 1) * w.n_vocab);
+        logits.erase(logits.begin(), logits.begin() + (size_t) last_row * w.n_vocab);
         logits.resize((size_t) w.n_vocab);
     }
     if (verify) {
+        const auto sync_start = sync_s ? std::chrono::steady_clock::now() : t0;
         if (lookup) {
             // The draft layer did not run: its pending pairs are still owed, then the retained ones (as plain
             // decode adds its one pair). The next MTP round catches them all up.
@@ -4518,6 +4578,10 @@ bool qwen4exp_mtp_step(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
         if (!qwen4exp_verify_rollback(backend, w, cache, pos, retained)) {
             step.error = "qwen4exp verify rollback failed";
             return false;
+        }
+        if (sync_s) {
+            ggml_backend_synchronize(backend);
+            *sync_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - sync_start).count();
         }
     } else if (pending) {
         pending->h.insert(pending->h.end(), hidden.begin(), hidden.end());

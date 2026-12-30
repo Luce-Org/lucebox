@@ -1,4 +1,5 @@
-// CPU-only: c++ -std=c++17 -Iserver/src server/test/unit/test_qwen4exp_mtp.cpp -o /tmp/test_qwen4exp_mtp
+// CPU-only: c++ -std=c++17 -Iserver/src -Iserver/include -Iserver/deps/llama.cpp/ggml/include
+//           server/test/unit/test_qwen4exp_mtp.cpp -o /tmp/test_qwen4exp_mtp
 #include "qwen4exp/qwen4exp_mtp.h"
 #include "qwen4exp/qwen4exp_internal.h"
 
@@ -28,6 +29,7 @@ static void test_reset_qwen4exp_mtp_fields() {
     w->mtp_head_up = &sentinel;
     w->mtp_output = w->mtp_embd = &sentinel;
     w->mtp_vocab_ids = {1, 2};
+    w->mtp_controls = {true};
     w->tok_embd = &sentinel;   // unrelated field: must survive the reset untouched
 
     reset_qwen4exp_mtp_fields(*w);
@@ -42,6 +44,58 @@ static void test_reset_qwen4exp_mtp_fields() {
     CHECK(w->mtp_head_up == nullptr);
     CHECK(w->tok_embd == &sentinel);
     CHECK(!w->mtp_output && !w->mtp_embd && w->mtp_vocab_ids.empty());
+    CHECK(w->mtp_controls.empty());
+}
+
+static void test_mtp_skip() {
+    using Skip = Qwen4ExpMtpSkip;
+    for (float bad : {0.0f, -0.2f, NAN, INFINITY, 1.01f, 99.0f}) {
+        CHECK(!Skip::resolve(bad, 1, 4, 1).limit);
+    }
+    for (int cap : {-1, 0}) CHECK(!Skip::resolve(0.99f, cap, 4, 1).limit);
+    for (int w : {0, 1, 8, 9}) CHECK(!Skip::resolve(1, 2, w, 1).limit);
+    CHECK(!Skip::resolve(1, 2, 4, 2).limit);
+    CHECK(Skip::resolve(1, 2, 4, 1).limit == 2);
+    CHECK(Skip::resolve(0.99f, 7, 7, 1).limit == 1);
+    CHECK(Skip::resolve(0.99f, 7, 2, 1).limit == 1);
+    const auto policy = Skip::resolve(0.95f, 3, 4, 1);
+    std::vector<bool> controls(20);
+    controls[9] = true;
+    const std::vector<int32_t> drafts{1, 2, 3};
+    float p[] = {0.95f, 1, 0.99f};
+    CHECK(policy.prefix(drafts, p, controls, 4) == 3);
+    CHECK(policy.prefix(drafts, p, controls, 1) == 1);
+    CHECK(policy.prefix(drafts, p, controls, 0) == 0);
+    CHECK(policy.prefix(drafts, nullptr, controls, 3) == 0);
+    CHECK(policy.prefix({1, 9, 3}, p, controls, 3) == 1);
+    CHECK(policy.prefix({-1}, p, controls, 3) == 0);
+    CHECK(policy.prefix({20}, p, controls, 3) == 0);
+    for (float bad : {0.9499f, NAN, INFINITY, -1.0f, 1.01f}) {
+        p[1] = bad;
+        CHECK(policy.prefix(drafts, p, controls, 3) == 1);
+    }
+
+    // Only the suffix is projected. Check every possible first rejection,
+    // full acceptance, and early stops including inside the skipped prefix.
+    std::array<int32_t, QWEN4EXP_MTP_MAX_VERIFY> samples{};
+    CHECK(!qwen4exp_mtp_greedy_samples(drafts, 1, {2, 3}, samples));
+    CHECK(!qwen4exp_mtp_greedy_samples(drafts, 4, {}, samples));
+    for (int k = 0; k <= QWEN4EXP_MTP_MAX_DRAFT; ++k) {
+        std::vector<int32_t> chain(k);
+        for (int i = 0; i < k; ++i) chain[i] = i + 1;
+        for (int skip = 0; skip <= k; ++skip) for (int match = skip; match <= k; ++match) {
+            std::vector<int32_t> target(chain.begin() + skip, chain.end());
+            target.push_back(99);
+            target[match - skip] = 99;
+            CHECK(qwen4exp_mtp_greedy_samples(chain, skip, target, samples));
+            for (int stop = 1; stop <= k + 1; ++stop) {
+                const auto a = qwen4exp_mtp_accept(chain.data(), k, samples.data(), stop);
+                CHECK(a.n_emitted == std::min(stop, match + 1));
+                CHECK(a.n_accepted == std::min(stop, match));
+                for (int i = 0; i < a.n_emitted; ++i) CHECK(a.emitted[i] == (i == match ? 99 : i + 1));
+            }
+        }
+    }
 }
 
 // P2: the loader checked eh_proj.ne[0] but not its output dimension, nor any of the other five MTP tensor
@@ -75,6 +129,7 @@ static void test_qwen4exp_mtp_shapes_valid() {
 }
 
 int main() {
+    test_mtp_skip();
     test_reset_qwen4exp_mtp_fields();
     test_qwen4exp_mtp_shapes_valid();
     CHECK(qwen4exp_mtp_vocab_ids(10, 4, {8, 9, 9, -1, 10}) == std::vector<int32_t>({0, 1, 8, 9}));

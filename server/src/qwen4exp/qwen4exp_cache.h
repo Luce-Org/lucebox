@@ -234,6 +234,8 @@ struct Qwen4ExpCache {
     int mtp_prev_pos = -1;
     ggml_tensor * mtp_chain_hidden = nullptr; // draft HC residual, never read back between ranks
     ggml_tensor * mtp_chain_ids = nullptr;    // local subset indices; one readback after the chain
+    ggml_tensor * mtp_confidence = nullptr;   // optional top-1 score per skippable rank
+    Qwen4ExpMtpSkip mtp_skip;
     ggml_backend_buffer_t mtp_ids_host = nullptr;   // pinned destination of that readback
     ggml_backend_event_t  mtp_draft_ev = nullptr;   // stream-only sync for stochastic draft ranks (keeps MtpSideOverlap)
     int mtp_window = 0;                      // smoke/session-only draft attention window; 0=full
@@ -324,7 +326,7 @@ bool create_qwen4exp_cache(ggml_backend_t backend, const Qwen4ExpWeights & w,
                            ggml_backend_buffer_t reuse_remote_buf = nullptr,
                            // LUCE_Q4_INDEXER_RECALL: query capacity (0 = off; see Qwen4ExpCache::recall_q).
                            int recall_queries = 0,
-                           ggml_type kv_type = GGML_TYPE_F16);
+                           ggml_type kv_type = GGML_TYPE_F16, Qwen4ExpMtpSkip skip = {});
 
 void free_qwen4exp_cache(Qwen4ExpCache & c);
 

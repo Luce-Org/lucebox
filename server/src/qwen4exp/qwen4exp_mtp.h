@@ -14,6 +14,32 @@ namespace luce::common {
 constexpr int QWEN4EXP_MTP_MAX_DRAFT = 7;
 constexpr int QWEN4EXP_MTP_MAX_VERIFY = QWEN4EXP_MTP_MAX_DRAFT + 1;
 
+// Opt-in, fixed-width greedy MTP. Reserve one extra rank per skippable
+// prediction so the target can catch up AND verify a normal suffix at once.
+struct Qwen4ExpMtpSkip {
+    float threshold = 0;
+    int limit = 0;
+
+    static Qwen4ExpMtpSkip resolve(float p, int cap, int width, int slots) {
+        if (!(p > 0 && p <= 1) || cap <= 0 || slots != 1 || width < 2 || width >= QWEN4EXP_MTP_MAX_VERIFY) return {};
+        return {p, std::min({cap, width - 1, QWEN4EXP_MTP_MAX_VERIFY - width})};
+    }
+
+    // Scores are top-1 probabilities over the MTP subset, not estimates of
+    // target agreement. Never jump over a low score or an unverified control.
+    int prefix(const std::vector<int32_t> & drafts, const float * scores,
+               const std::vector<bool> & controls, int room) const {
+        int n = 0;
+        while (scores && n < limit && n < room && n < (int) drafts.size()) {
+            const int32_t id = drafts[n];
+            if (id < 0 || (size_t) id >= controls.size() || controls[id] ||
+                !(scores[n] >= threshold && scores[n] <= 1)) break;
+            ++n;
+        }
+        return n;
+    }
+};
+
 // The verify-width controller of qwen4exp's MTP: the shared one over widths
 // 2..8 (seed included). Its cost seed is only a shape, a fixed step overhead
 // plus a per-row cost, scaled to this device as widths get timed; acceptance
@@ -71,6 +97,18 @@ struct Qwen4ExpMtpAcceptance {
     int n_emitted = 0;
     std::array<int32_t, QWEN4EXP_MTP_MAX_VERIFY> emitted{};
 };
+
+// Target row zero predicts the first token AFTER the skipped prefix. Keep
+// the bonus row even on full acceptance, so every round ends with a target
+// decision and the consecutive-skip limit cannot carry across rounds.
+inline bool qwen4exp_mtp_greedy_samples(const std::vector<int32_t> & drafts, int skipped,
+        const std::vector<int32_t> & target, std::array<int32_t, QWEN4EXP_MTP_MAX_VERIFY> & samples) {
+    if (drafts.size() > QWEN4EXP_MTP_MAX_DRAFT || skipped < 0 || (size_t) skipped > drafts.size() ||
+        target.size() != drafts.size() + 1 - skipped) return false;
+    std::copy_n(drafts.begin(), skipped, samples.begin());
+    std::copy(target.begin(), target.end(), samples.begin() + skipped);
+    return true;
+}
 
 // Samples are the trunk's own draws, in order, after any budget substitution.
 // A partial sample prefix allows callers to stop at EOS without drawing future

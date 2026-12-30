@@ -290,6 +290,7 @@ struct Qwen4ExpWeights {
     ggml_backend_buffer_t mtp_vocab_buf = nullptr;
     ggml_tensor * mtp_output = nullptr, * mtp_embd = nullptr, * mtp_vocab_ids_dev = nullptr;
     std::vector<int32_t> mtp_vocab_ids;
+    std::vector<bool> mtp_controls;   // target vocabulary ids requiring verification
 
     // Config (GGUF `qwen4exp.*`).
     int n_layer               = 48;
@@ -357,6 +358,7 @@ inline void reset_qwen4exp_mtp_fields(Qwen4ExpWeights & w) {
     w.mtp_head_norm = w.mtp_head_down = w.mtp_head_up = nullptr;
     w.mtp_output = w.mtp_embd = w.mtp_vocab_ids_dev = nullptr;
     w.mtp_vocab_ids.clear();
+    w.mtp_controls.clear();
 }
 
 enum class Qwen4ExpExpertLayout {

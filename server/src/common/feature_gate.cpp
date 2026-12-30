@@ -44,6 +44,13 @@ std::string check_feature_compatibility(
         return arch + " --verify-width expects 0 (auto), 1 (off), or 2..8 (fixed k=1..7)";
     }
 
+    if (args.mtp_skip_threshold || args.mtp_skip_max) {
+        if (arch != "qwen4exp") return "--mtp-skip-threshold and --mtp-skip-max require qwen4exp";
+        const float p = args.mtp_skip_threshold.value_or(0.0f);
+        if (!(p > 0 && p <= 1)) return "MTP skipping requires --mtp-skip-threshold in (0, 1]";
+        if (args.mtp_skip_max && *args.mtp_skip_max <= 0) return "--mtp-skip-max must be positive";
+    }
+
     // ── target placement × compiled backend
     if (target_backend != compiled_backend) {
         return "--target-device=" + placement_device_name(args.device) +

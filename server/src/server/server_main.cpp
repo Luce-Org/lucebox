@@ -328,6 +328,9 @@ static void print_usage(const char * prog) {
         "                       trimmed per step by drafter confidence; N = fixed base)\n"
         "                       Qwen4Exp: 0=adaptive k=1..7 (default), 1=off,\n"
         "                       2..8=fixed k=1..7; width includes the seed token.\n"
+        "  --mtp-skip-threshold <P>  Approximate greedy Qwen4Exp MTP, P in (0,1] (default off)\n"
+        "                            Requires --verify-width 2..7 and --max-concurrency 1\n"
+        "  --mtp-skip-max <N>        Max consecutive unchecked drafts (default 2, width limited)\n"
         "  --adaptive-experts [tau]  MoE expert-count gating on verify batches\n"
         "                       (near-lossless; default tau 0.80 when passed)\n"
         "  --no-cors            Disable CORS headers\n"
@@ -1157,6 +1160,25 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
                 std::fprintf(stderr, "--verify-width expects a nonnegative integer, got '%s'\n", value);
                 return 2;
             }
+        } else if (std::strcmp(argv[i], "--mtp-skip-threshold") == 0 && i + 1 < argc) {
+            const char * value = argv[++i];
+            char * end = nullptr;
+            const float p = std::strtof(value, &end);
+            if (end == value || *end != '\0') {
+                std::fprintf(stderr, "--mtp-skip-threshold expects a number, got '%s'\n", value);
+                return 2;
+            }
+            bargs.mtp_skip_threshold = p;
+        } else if (std::strcmp(argv[i], "--mtp-skip-max") == 0 && i + 1 < argc) {
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            int cap = 0;
+            const auto parsed = std::from_chars(value, end, cap);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr, "--mtp-skip-max expects an integer, got '%s'\n", value);
+                return 2;
+            }
+            bargs.mtp_skip_max = cap;
         } else if (std::strcmp(argv[i], "--no-fast-rollback") == 0) {
             fast_rollback_forced_off = true;
             bargs.fast_rollback = false;
