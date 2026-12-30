@@ -298,6 +298,50 @@ void Inkling2SeqEngine::invalidate_live_slots() {
     }
 }
 
+bool Inkling2SeqEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= n_slots_ || slots_.slot(slot).active()) return false;
+    SlotState & st = *slot_state_[(size_t) slot];
+    const int cp_idx = st.deferred_checkpoint;
+    if (cp_idx >= 0) {
+        if (cp_idx >= kPrefixCheckpoints) return false;
+        Inkling2Snapshot & snap = owner_.snapshots_[cp_idx];
+        if (snap.deferred && snap.live_slot == slot) {
+            const int tokens = snap.cur_pos;
+            Inkling2Snapshot tmp;
+            if (!save_checkpoint(slot, cp_idx, tmp, tokens, snap.tokens,
+                                 /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
+                free_inkling2_snapshot(tmp);
+                return false;
+            }
+            std::vector<int32_t> saved_tokens = std::move(snap.tokens);
+            st.deferred_checkpoint = -1;
+            free_inkling2_snapshot(snap);
+            std::swap(snap, tmp);
+            snap.used = true;
+            snap.tokens = std::move(saved_tokens);
+            snap.has_tokens = true;
+            snap.deferred = false;
+            snap.state_only = false;
+            snap.live_slot = -1;
+            snap.stored_bytes = snap.buf ? ggml_backend_buffer_get_size(snap.buf) : 0;
+            std::fprintf(stderr,
+                "[inkling2-pc] flushed deferred checkpoint=%d slot=%d tokens=%d bytes=%zu\n",
+                cp_idx + 1, slot, tokens, snap.stored_bytes);
+        } else if (!flush_deferred_slot(slot)) {
+            return false;
+        }
+    }
+    Inkling2Cache & sc = slot_caches_[(size_t) slot];
+    st.last_committed_tokens.clear();
+    st.live_dirty = false;
+    st.swa_valid_start = 0;
+    sc.tree.prefix_len = 0;
+    sc.tree.draft_pref_start = 0;
+    sc.cur_pos = 0;
+    sc.dspark_ctx_pos = 0;
+    return true;
+}
+
 uint64_t Inkling2SeqEngine::host_state_bytes() const {
     uint64_t total = transfer_.allocated_bytes();
     for (int i = 0; i < n_slots_; ++i) {

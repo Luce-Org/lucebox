@@ -125,6 +125,7 @@ public:
     bool reserve_decode(const StepPlan & plan) override;
     StepResult step(const StepPlan & plan) override;
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     // A step of the MTP slot alone emits its accepted drafts and the verified token, at most the slot cache's draft
     // cap plus one (a fixed --verify-width, or QWEN4EXP_MTP_MAX_VERIFY when adaptive), so the scheduler keeps

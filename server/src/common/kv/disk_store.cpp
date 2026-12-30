@@ -17,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <system_error>
 #include <thread>
 
@@ -396,6 +397,14 @@ static bool has_suffix(const std::string & s, const char * suffix) {
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
+static bool is_hex32(const std::string & s) {
+    if (s.size() != 32) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 // The size of an open file.
 static bool open_file_size(FILE * f, uint64_t & size) {
 #if defined(_WIN32)
@@ -564,14 +573,13 @@ std::shared_ptr<DiskStore> DiskStore::open(const DiskCacheConfig & config,
         return {};
     }
     {
-        const bool index_locked = store->lock_index();
+        IndexLock index_lock(*store);
         std::lock_guard<std::mutex> lock(store->mu_);
         store->scan_all();
-        if (index_locked) {
+        if (index_lock.locked()) {
             // Budget and TTL hold from the first moment, before any request.
             store->expire_locked();
             (void)store->make_room_locked(0);  // over it with pins alone: they stay
-            store->unlock_index();
         } else {
             std::fprintf(stderr, "[disk-cache] %s/.index.lock is held by another server: "
                          "the TTL and the budget apply at this server's first write\n",
@@ -610,19 +618,22 @@ bool DiskStore::lock_dir() {
     return locked;
 }
 
-bool DiskStore::lock_index() {
+bool DiskStore::lock_index(bool respect_abort) {
 #if !defined(_WIN32)
     if (index_fd_ < 0) return true;
     // A peer holds it for a scan and a rename; a stopped or stuck peer would
     // hold it for good, so give up after a while, or when drain() aborts.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kIndexLockSeconds);
     while (::flock(index_fd_, LOCK_EX | LOCK_NB) != 0) {
-        if ((errno != EWOULDBLOCK && errno != EINTR) || abort_write_.load() ||
+        if ((errno != EWOULDBLOCK && errno != EINTR) ||
+            (respect_abort && abort_write_.load()) ||
             std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+#else
+    (void)respect_abort;
 #endif
     return true;
 }
@@ -631,6 +642,33 @@ void DiskStore::unlock_index() {
 #if !defined(_WIN32)
     if (index_fd_ >= 0) (void)::flock(index_fd_, LOCK_UN);
 #endif
+}
+
+DiskStore::IndexLock::IndexLock(DiskStore & store, bool acquire)
+    : store_(store), mu_lock_(store.index_mu_, std::defer_lock) {
+    if (acquire) (void)try_lock();
+}
+
+DiskStore::IndexLock::~IndexLock() {
+    unlock();
+}
+
+bool DiskStore::IndexLock::try_lock(bool respect_abort) {
+    if (locked_) return true;
+    mu_lock_.lock();
+    if (store_.lock_index(respect_abort)) {
+        locked_ = true;
+        return true;
+    }
+    mu_lock_.unlock();
+    return false;
+}
+
+void DiskStore::IndexLock::unlock() {
+    if (!locked_) return;
+    store_.unlock_index();
+    locked_ = false;
+    mu_lock_.unlock();
 }
 
 bool DiskStore::hold_identity(const std::array<uint8_t, 16> & salt) {
@@ -670,6 +708,36 @@ bool DiskStore::local_locked(const DiskEntry & e) const {
 
 // ─── Directory scanning ─────────────────────────────────────────────────
 
+// Remove a layout directory when only its metadata files remain.
+static void cleanup_empty_layout_dir(const std::string & layout_dir) {
+    if (layout_dir.empty()) return;
+    const fs::path p(layout_dir);
+    if (!is_hex32(p.filename().string())) return;
+    std::error_code ec;
+    if (fs::is_symlink(p, ec) || ec || !fs::is_directory(p, ec) || ec) return;
+    bool has_content = false;
+    std::vector<std::string> meta_files;
+    for (const auto & se : fs::directory_iterator(p, ec)) {
+        if (ec) return;
+        const std::string name = se.path().filename().string();
+        if (name == "meta.json" ||
+            name == "meta.json.tmp" ||
+            name.rfind("meta.json.tmp.", 0) == 0) {
+            meta_files.push_back(se.path().string());
+        } else {
+            has_content = true;
+            break;
+        }
+    }
+    if (ec || has_content) return;
+    for (const auto & mf : meta_files) {
+        std::error_code rec;
+        fs::remove(mf, rec);
+    }
+    std::error_code rec;
+    fs::remove(p, rec);  // only removes if empty
+}
+
 void DiskStore::scan_all() {
     entries_.clear();
     total_bytes_ = 0;
@@ -677,8 +745,9 @@ void DiskStore::scan_all() {
     std::error_code ec;
     for (const auto & de : fs::directory_iterator(config_.cache_dir, ec)) {
         const std::string base = de.path().filename().string();
+        if (!is_hex32(base)) continue;
         std::error_code dec;
-        if (base.empty() || base[0] == '.' || !de.is_directory(dec)) continue;
+        if (de.is_symlink(dec) || dec || !de.is_directory(dec) || dec) continue;
         bool kept_any = false;
         std::error_code sec;
         for (const auto & se : fs::directory_iterator(de.path(), sec)) {
@@ -720,13 +789,13 @@ void DiskStore::scan_all() {
             entry.pinned      = (hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
             entry.payload_bytes = hdr.payload_bytes;
             entry.file_size   = size;
+            entry.created_at  = hdr.created_at;
             std::memcpy(entry.salt.data(), hdr.identity_salt, 16);
             total_bytes_ += entry.file_size;
             entries_.push_back(std::move(entry));
             kept_any = true;
         }
-        std::error_code rec;
-        if (!kept_any) fs::remove(de.path(), rec);  // only removes if empty
+        if (!sec && !kept_any) cleanup_empty_layout_dir(de.path().string());
     }
     std::fprintf(stderr, "[disk-cache] scanned %zu files, %.1f MB (%zu removed)\n",
                  entries_.size(), mib(total_bytes_), removed);
@@ -734,15 +803,45 @@ void DiskStore::scan_all() {
 
 // ─── Other servers' files ───────────────────────────────────────────────
 
-std::vector<DiskStore::ScannedFile> DiskStore::scan_files() const {
+std::vector<DiskStore::ScannedFile> DiskStore::scan_files(bool * scan_ok) const {
+    if (scan_ok) *scan_ok = true;
     std::vector<ScannedFile> out;
     std::error_code ec;
-    for (const auto & de : fs::directory_iterator(config_.cache_dir, ec)) {
+    fs::directory_iterator it(config_.cache_dir, ec);
+    if (ec) {
+        if (scan_ok) *scan_ok = false;
+        std::fprintf(stderr, "[disk-cache] scan_files failed on %s: %s\n",
+                     config_.cache_dir.c_str(), ec.message().c_str());
+        return out;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        const auto & de = *it;
         const std::string base = de.path().filename().string();
+        if (!is_hex32(base)) continue;
         std::error_code dec;
-        if (base.empty() || base[0] == '.' || !de.is_directory(dec)) continue;
+        if (de.is_symlink(dec)) continue;
+        if (dec) {
+            if (scan_ok) *scan_ok = false;
+            continue;
+        }
+        if (!de.is_directory(dec)) continue;
+        if (dec) {
+            if (scan_ok) *scan_ok = false;
+            continue;
+        }
         std::error_code sec;
-        for (const auto & se : fs::directory_iterator(de.path(), sec)) {
+        fs::directory_iterator sit(de.path(), sec);
+        if (sec) {
+            if (scan_ok) *scan_ok = false;
+            std::fprintf(stderr, "[disk-cache] scan_files failed on %s: %s\n",
+                         de.path().string().c_str(), sec.message().c_str());
+            continue;
+        }
+        for (; sit != end; sit.increment(sec)) {
+            if (sec) break;
+            const auto & se = *sit;
             const std::string name = se.path().filename().string();
             if (!has_suffix(name, ".dkv")) continue;
             ScannedFile file;
@@ -755,6 +854,16 @@ std::vector<DiskStore::ScannedFile> DiskStore::scan_files() const {
             std::fclose(f);
             if (ok) out.push_back(std::move(file));
         }
+        if (sec) {
+            if (scan_ok) *scan_ok = false;
+            std::fprintf(stderr, "[disk-cache] scan_files error iterating %s: %s\n",
+                         de.path().string().c_str(), sec.message().c_str());
+        }
+    }
+    if (ec) {
+        if (scan_ok) *scan_ok = false;
+        std::fprintf(stderr, "[disk-cache] scan_files error iterating %s: %s\n",
+                     config_.cache_dir.c_str(), ec.message().c_str());
     }
     return out;
 }
@@ -774,6 +883,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
             if (e.pending || local_locked(e)) continue;
             e.last_used = file.hdr.last_used & ~DISK_CACHE_PINNED_BIT;
             e.pinned = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
+            e.created_at = file.hdr.created_at;
             e.payload_bytes = file.hdr.payload_bytes;
             if (e.file_size != file.size) {
                 total_bytes_ = total_bytes_ - std::min<size_t>(total_bytes_, e.file_size) + file.size;
@@ -796,6 +906,7 @@ void DiskStore::merge_locked(const std::vector<ScannedFile> & files) {
         entry.pinned      = (file.hdr.last_used & DISK_CACHE_PINNED_BIT) != 0;
         entry.payload_bytes = file.hdr.payload_bytes;
         entry.file_size   = file.size;
+        entry.created_at  = file.hdr.created_at;
         total_bytes_ += entry.file_size;
         entries_.push_back(std::move(entry));
         ++added;
@@ -852,9 +963,48 @@ void DiskStore::set_pinned_locked(DiskEntry & e, bool on) {
     if (!e.pending) (void)rewrite_last_used(e);
 }
 
-void DiskStore::remove_entry(size_t idx, const char * why) {
+bool DiskStore::set_pinned(const std::array<uint8_t, 16> & layout_id,
+                           const PrefixHash & hash, bool on) {
+    IndexLock index_lock(*this);
+    if (!index_lock.locked()) {
+        std::fprintf(stderr, "[disk-cache] set_pinned aborted: cannot acquire .index.lock\n");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto & e : entries_) {
+        if (e.token_hash == hash && e.layout_id == layout_id) {
+            set_pinned_locked(e, on);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DiskStore::unpin_file(const std::string & rel_path) {
+    if (rel_path.empty()) return true;
+    const fs::path rel(rel_path);
+    const std::string layout = rel.parent_path().filename().string();
+    const std::string name = rel.filename().string();
+    IndexLock index_lock(*this);
+    if (!index_lock.locked()) {
+        std::fprintf(stderr, "[disk-cache] unpin_file aborted: cannot acquire .index.lock\n");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto & e : entries_) {
+        const fs::path p(e.path);
+        if (p.filename() == name && p.parent_path().filename() == layout) {
+            set_pinned_locked(e, false);
+        }
+    }
+    return true;
+}
+
+bool DiskStore::remove_entry(size_t idx, const char * why) {
     DiskEntry & e = entries_[idx];
     const bool queued = e.pending != nullptr;
+    const std::array<uint8_t, 16> layout_id = e.layout_id;
+    const std::string layout_dir = fs::path(e.path).parent_path().string();
     std::fprintf(stderr, "[disk-cache] %s: removing %s%s (%u tokens, %.1f MB)\n",
                  why, e.path.c_str(), queued ? " (not yet written)" : "",
                  e.token_count, mib(e.file_size));
@@ -867,10 +1017,26 @@ void DiskStore::remove_entry(size_t idx, const char * why) {
     } else {
         std::error_code ec;
         fs::remove(e.path, ec);
+        if (ec) {
+            std::fprintf(stderr, "[disk-cache] %s: failed to remove %s: %s\n",
+                         why, e.path.c_str(), ec.message().c_str());
+            return false;
+        }
     }
     total_bytes_ -= std::min<size_t>(total_bytes_, e.file_size);
     entries_.erase(entries_.begin() + (long)idx);
+    if (!queued) {
+        bool layout_in_use = false;
+        for (const auto & other : entries_) {
+            if (other.layout_id == layout_id) {
+                layout_in_use = true;
+                break;
+            }
+        }
+        if (!layout_in_use) cleanup_empty_layout_dir(layout_dir);
+    }
     done_cv_.notify_all();
+    return true;
 }
 
 void DiskStore::forget_entry_locked(size_t idx) {
@@ -957,19 +1123,129 @@ DiskCacheStats DiskStore::stats() const {
     return out;
 }
 
+static std::string entry_rel_path(const DiskStore::DiskEntry & e) {
+    return hex_string(e.layout_id.data(), 16) + "/" +
+           hex_string(e.token_hash.data(), 16) + ".dkv";
+}
+
+std::vector<DiskEntryInfo> DiskStore::list_entries(
+        const std::array<uint8_t, 16> * active_layout) {
+    std::vector<DiskEntryInfo> out;
+    {
+        // Preserve open()/writer_loop() lock ordering: IndexLock (index_mu_ + flock) before mu_.
+        IndexLock index_lock(*this);
+        bool scan_ok = false;
+        std::vector<ScannedFile> files;
+        if (index_lock.locked()) {
+            files = scan_files(&scan_ok);
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (scan_ok) merge_locked(files);
+        out.reserve(entries_.size());
+        for (const auto & e : entries_) {
+            DiskEntryInfo info;
+            info.layout_id = hex_string(e.layout_id.data(), 16);
+            info.rel_path = info.layout_id + "/" + hex_string(e.token_hash.data(), 16) + ".dkv";
+            info.token_count = e.token_count;
+            info.cur_pos = e.cur_pos;
+            info.bytes = e.file_size > 0 ? e.file_size : e.payload_bytes;
+            info.created_at = e.created_at > 0 ? e.created_at : e.last_used;
+            info.last_used = e.last_used;
+            info.pinned = e.pinned;
+            info.active_layout = active_layout && e.layout_id == *active_layout;
+            out.push_back(std::move(info));
+        }
+    }
+    std::stable_sort(out.begin(), out.end(),
+        [](const DiskEntryInfo & a, const DiskEntryInfo & b) {
+            if (a.last_used != b.last_used) return a.last_used > b.last_used;
+            return a.rel_path < b.rel_path;
+        });
+    return out;
+}
+
+DiskDeleteResult DiskStore::delete_matching(
+        const std::function<bool(const DiskEntry &)> & match,
+        bool include_pinned) {
+    DiskDeleteResult res;
+    // Preserve open()/writer_loop() lock ordering: IndexLock (index_mu_ + flock) before mu_.
+    IndexLock index_lock(*this);
+    if (!index_lock.locked()) {
+        std::fprintf(stderr, "[disk-cache] delete aborted: cannot acquire .index.lock\n");
+        res.ok = false;
+        return res;
+    }
+    // Refresh peer files and on-disk pin headers under .index.lock so we never
+    // delete a file another server just pinned or published.
+    bool scan_ok = true;
+    const std::vector<ScannedFile> files = scan_files(&scan_ok);
+    if (!scan_ok) {
+        std::fprintf(stderr, "[disk-cache] delete aborted: incomplete directory scan\n");
+        res.ok = false;
+        return res;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    merge_locked(files);
+    for (size_t i = entries_.size(); i-- > 0;) {
+        DiskEntry & e = entries_[i];
+        if (!match(e)) continue;
+        if (e.pinned && !include_pinned) {
+            ++res.skipped;
+            continue;
+        }
+        if (e.id == writing_id_) {
+            ++res.skipped;
+            continue;
+        }
+        const bool was_pending = e.pending != nullptr;
+        const uint64_t bytes = e.file_size > 0 ? e.file_size : e.payload_bytes;
+        const std::string rel = entry_rel_path(e);
+        if (!remove_entry(i, "user-clear")) {
+            ++res.skipped;
+            continue;
+        }
+        ++res.deleted;
+        if (!was_pending) res.freed_bytes += bytes;
+        res.deleted_paths.push_back(rel);
+    }
+    return res;
+}
+
+DiskDeleteResult DiskStore::delete_paths(const std::vector<std::string> & rel_paths,
+                                         bool include_pinned) {
+    if (rel_paths.empty()) return {};
+    const std::set<std::string> wanted(rel_paths.begin(), rel_paths.end());
+    return delete_matching(
+        [&wanted](const DiskEntry & e) { return wanted.count(entry_rel_path(e)) != 0; },
+        include_pinned);
+}
+
+DiskDeleteResult DiskStore::clear_all(const std::string & only_layout_hex,
+                                      bool include_pinned) {
+    return delete_matching(
+        [&only_layout_hex](const DiskEntry & e) {
+            return only_layout_hex.empty() ||
+                   hex_string(e.layout_id.data(), 16) == only_layout_hex;
+        },
+        include_pinned);
+}
+
 bool DiskStore::make_room_locked(uint64_t incoming, bool local_only, uint64_t keep) {
     const uint64_t budget = budget_locked();
+    std::set<uint64_t> failed_ids;
     while ((uint64_t)total_bytes_ + incoming > budget) {
         size_t lru = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (pinned_locked(entries_[i]) || (keep && entries_[i].id == keep)) continue;
             if (local_only && !local_locked(entries_[i])) continue;
+            if (!failed_ids.empty() && failed_ids.count(entries_[i].id) != 0) continue;
             if (lru == entries_.size() || entries_[i].last_used < entries_[lru].last_used) {
                 lru = i;
             }
         }
-        if (lru == entries_.size()) return false;  // the pinned files fill it
-        remove_entry(lru, "budget (lru)");
+        if (lru == entries_.size()) return false;  // the pinned/unremovable files fill it
+        const uint64_t id = entries_[lru].id;
+        if (!remove_entry(lru, "budget (lru)")) failed_ids.insert(id);
     }
     return true;
 }
@@ -1008,12 +1284,18 @@ void DiskStore::writer_loop() {
         // servers merged in, then the TTL and the budget over the whole
         // directory (never this file), then the rename.
         bool publish = ok && !abort_write_.load();
+        bool scan_ok = true;
         std::vector<ScannedFile> files;
-        if (publish && !lock_index()) {
+        IndexLock index_lock(*this, /*acquire=*/false);
+        if (publish && !index_lock.try_lock(/*respect_abort=*/true)) {
             publish = ok = false;
             err = EWOULDBLOCK;   // another server holds the directory
         }
-        if (publish) files = scan_files();
+        if (publish) files = scan_files(&scan_ok);
+        if (publish && !scan_ok) {
+            publish = ok = false;
+            err = EIO;
+        }
         lock.lock();
         bool fits = true;
         if (publish) {
@@ -1067,7 +1349,7 @@ void DiskStore::writer_loop() {
         }
         // After the header holds a pin set while writing: another server
         // evicts only what it sees unpinned.
-        unlock_index();
+        index_lock.unlock();
         job.reset();  // frees the payload unless a lookup still copies it
         writing_id_ = 0;
         done_cv_.notify_all();

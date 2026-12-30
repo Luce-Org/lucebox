@@ -85,6 +85,42 @@ void NemochonkBatchEngine::invalidate_live_slots() {
     }
 }
 
+bool NemochonkBatchEngine::clear_idle_slot(int slot) {
+    const int active_slots = cache1_ready_ ? slot_count_ : 1;
+    if (slot < 0 || slot >= active_slots || slots_[slot].occupied) return false;
+    const int cp_idx = slots_[slot].deferred_checkpoint;
+    if (cp_idx >= 0) {
+        if (cp_idx >= kPrefixCheckpoints) return false;
+        NemochonkSnapshot & snap = owner_.snapshots_[cp_idx];
+        if (snap.deferred && snap.live_slot == slot) {
+            const int tokens = snap.cur_pos;
+            NemochonkSnapshot tmp;
+            if (!save_checkpoint(slot, cp_idx, tmp, tokens, snap.tokens,
+                                 /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
+                free_nemochonk_snapshot(tmp);
+                return false;
+            }
+            std::vector<int32_t> saved_tokens = std::move(snap.tokens);
+            slots_[slot].deferred_checkpoint = -1;
+            free_nemochonk_snapshot(snap);
+            std::swap(snap, tmp);
+            snap.tokens = std::move(saved_tokens);
+            snap.has_tokens = true;
+            snap.deferred = false;
+            snap.state_only = false;
+            snap.live_slot = -1;
+            snap.stored_bytes = nemochonk_snapshot_actual_bytes(snap);
+            std::fprintf(stderr,
+                "[nemochonk-pc] flushed deferred checkpoint=%d slot=%d tokens=%d bytes=%zu\n",
+                cp_idx + 1, slot, tokens, snap.stored_bytes);
+        } else if (!flush_deferred_slot(slot)) {
+            return false;
+        }
+    }
+    reset_recurrent_only(slot);
+    return true;
+}
+
 uint64_t NemochonkBatchEngine::host_state_bytes() const {
     uint64_t total = transfer_.allocated_bytes();
     for (int i = 0; i < slot_count_; ++i) {

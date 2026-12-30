@@ -265,6 +265,17 @@ void Qwen4ExpBatchEngine::release_device_state() {
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
 }
 
+bool Qwen4ExpBatchEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= slot_count() || slots_.is_active(slot)) return false;
+    slot_live_tokens_[(size_t)slot].clear();
+    slot_live_has_images_[(size_t)slot] = false;
+    slot_live_mtp_valid_[(size_t)slot] = false;
+    if (slot < (int)caches_.size() && caches_[(size_t)slot]) {
+        reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
+    }
+    return true;
+}
+
 void Qwen4ExpBatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int n = slot_count();

@@ -30692,7 +30692,8 @@ TEST_CASE(ServerUnitFixture, test_props_memory_disk_summary) {
         const json mem = SchedulerTestHarness::memory_json(server);
         TEST_ASSERT(mem.contains("disk") && mem["disk"].is_object());
         const json & dj = mem["disk"];
-        TEST_ASSERT(dj.size() == 4);
+        TEST_ASSERT(dj.size() == 5);
+        TEST_ASSERT(dj["layout"].get<std::string>() == disk.layout_name());
         TEST_ASSERT(dj["bytes"].get<uint64_t>() == model_a_bytes);
         TEST_ASSERT(dj["budget_bytes"].get<uint64_t>() == disk.budget_bytes());
         TEST_ASSERT(dj["count"].get<size_t>() == kModelAEntries);
@@ -32497,5 +32498,163 @@ TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
     verify_drop_layout(/*paged_layout=*/false);
     verify_drop_layout(/*paged_layout=*/true);
 
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_kv_cache_granular_control_api) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // 1. DiskPrefixCache layout meta.json + list_entries + granular delete_entries.
+    const std::string ddir = test_tmp_path("luce_kv_ctrl_disk").string();
+    rm_rf(ddir);
+    {
+        auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/32);
+        NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+        TEST_ASSERT(eng != nullptr);
+
+        // Populate slot 0 and capture two checkpoints (slots 0 and 1).
+        SamplerCfg sampler;
+        PrefixStorePlan cold;
+        const std::vector<int32_t> p1 = {1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<int32_t> p2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        auto adm = eng->admit_with_prefix(1, p2, sampler, cold);
+        TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted && adm.slot == 0);
+        // Busy GPU slot refuses clear_idle_slot.
+        TEST_ASSERT(!eng->clear_idle_slot(0));
+
+        NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+        auto ev0 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 8}});
+        TEST_ASSERT(ev0.status == PrefixStoreEvent::Status::saved);
+        NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+        auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {2, {2, 12}});
+        TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved);
+        eng->retire(0);
+
+        // Idle GPU slot clears cleanly.
+        TEST_ASSERT(NemochonkL1TestAccess::cache(*eng, 0).cur_pos == 12);
+        TEST_ASSERT(eng->clear_idle_slot(0));
+        TEST_ASSERT(NemochonkL1TestAccess::cache(*eng, 0).cur_pos == 0);
+
+        // Save both checkpoints to DiskPrefixCache with layout meta.json.
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = ddir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk(dcfg, *be);
+        disk.set_layout_meta("mistral5-nano", "nemochonk", "q8_0", "q8_0");
+        TEST_ASSERT(disk.init());
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(0), p1));
+        TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(1), p2));
+        disk.drain(5.0);
+
+        // Verify meta.json written inside layout directory.
+        const std::string layout = disk.layout_name();
+        TEST_ASSERT(!layout.empty());
+        const std::string meta_path = ddir + "/" + layout + "/meta.json";
+        std::ifstream mf(meta_path);
+        TEST_ASSERT(mf.good());
+        const json meta_json = json::parse(mf);
+        TEST_ASSERT(meta_json.value("model", "") == "mistral5-nano");
+        TEST_ASSERT(meta_json.value("arch", "") == "nemochonk");
+
+        // list_entries returns both entries; pin p1 so we can test include_pinned.
+        auto entries = disk.list_entries();
+        TEST_ASSERT(entries.size() == 2);
+        const std::string pinned_rel = disk.pin(p1, true);
+        TEST_ASSERT(!pinned_rel.empty());
+        const std::string unpinned_rel = disk.file_path(p2);
+        TEST_ASSERT(!unpinned_rel.empty());
+
+        // Path traversal is ignored safely.
+        auto trav = disk.delete_entries({"../escape.dkv", "/etc/passwd"}, true);
+        TEST_ASSERT(trav.deleted == 0 && trav.freed_bytes == 0);
+
+        // Granular delete of unpinned p2 keeps pinned p1 intact.
+        auto del_one = disk.delete_entries({unpinned_rel}, false);
+        TEST_ASSERT(del_one.deleted == 1 && del_one.freed_bytes > 0);
+        TEST_ASSERT(disk.list_entries().size() == 1);
+
+        // Deleting pinned p1 with include_pinned=false skips it; include_pinned=true deletes it.
+        auto del_skip = disk.delete_entries({pinned_rel}, false);
+        TEST_ASSERT(del_skip.ok && del_skip.deleted == 0 && del_skip.skipped == 1);
+        auto del_pin = disk.delete_entries({pinned_rel}, true);
+        TEST_ASSERT(del_pin.ok && del_pin.deleted == 1 && del_pin.freed_bytes > 0);
+        TEST_ASSERT(del_pin.deleted_paths.size() == 1 && del_pin.deleted_paths[0] == pinned_rel);
+        TEST_ASSERT(disk.list_entries().empty());
+        // Removing the final .dkv file cleans up meta.json and the empty layout directory.
+        TEST_ASSERT(!std::filesystem::exists(ddir + "/" + layout));
+
+        // 2. KvCache::free_ram_slot frees only the selected RAM slot without disk write-back.
+        const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(tok_path.c_str()));
+        PrefixCache pcache(/*capacity=*/4, tok);
+        BackendCheckpoints ckpts(*be);
+        auto pins = PrefixPins::open(ddir + "/pins.json", PrefixPins::Limits{});
+        SharedPrefixPin pin_entry;
+        pin_entry.id = "pin-reconcile";
+        pin_entry.tokens = p1;
+        pin_entry.source = "learned";
+        SharedPrefixPin::File f1;
+        f1.layout = layout;
+        f1.disk_tokens = static_cast<int>(p1.size());
+        f1.path = pinned_rel;
+        SharedPrefixPin::File f2;
+        f2.layout = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        f2.disk_tokens = static_cast<int>(p1.size());
+        f2.path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.dkv";
+        pin_entry.files = {f1, f2};
+        pins->add(pin_entry);
+        SharedPrefixes shared_cfg(SharedPrefixMode::learn, {});
+        KvCache kv(pcache, disk, ckpts, /*disk_keep_max=*/10240, /*disk_min=*/1);
+        kv.attach_shared_prefixes(shared_cfg, *pins);
+        kv.reconcile_deleted_disk_paths(del_pin.deleted_paths);
+        // Unrelated layout path preserved while deleted path is stripped.
+        auto remaining_pins = pins->list();
+        TEST_ASSERT(remaining_pins.size() == 1 && remaining_pins[0].files.size() == 1);
+        TEST_ASSERT(remaining_pins[0].files[0].path == f2.path);
+        kv.reconcile_deleted_disk_paths({f2.path});
+        TEST_ASSERT(pins->list().empty());
+
+        pcache.confirm_inline_snap(0, 8, p1, /*protect=*/false, /*resident_bytes=*/1024);
+        pcache.set_disk_key(0, 8);
+        pcache.confirm_inline_snap(1, 12, p2, /*protect=*/false, /*resident_bytes=*/2048);
+        pcache.set_pinned(1, true);
+
+        // Staging slot refused.
+        TEST_ASSERT(!kv.free_ram_slot(ModelBackend::kMaxSlots - 1, true));
+        // Freeing unpinned slot 0 succeeds without writing to disk, leaving slot 1 intact.
+        uint64_t freed = 0;
+        TEST_ASSERT(kv.free_ram_slot(0, false, &freed));
+        TEST_ASSERT(freed > 0);
+        TEST_ASSERT(pcache.tokens(0) == 0 && !be->snapshot_used(0));
+        TEST_ASSERT(pcache.tokens(1) == 12 && be->snapshot_used(1));
+        TEST_ASSERT(disk.list_entries().empty());  // user-freed RAM slot was NOT written to disk
+        // Pinned slot 1 refused when include_pinned=false, freed when include_pinned=true.
+        TEST_ASSERT(!kv.free_ram_slot(1, false));
+        freed = 0;
+        TEST_ASSERT(kv.free_ram_slot(1, true, &freed));
+        TEST_ASSERT(freed > 0);
+        TEST_ASSERT(pcache.tokens(1) == 0 && !be->snapshot_used(1));
+
+        // Exact-cache hole reuse: clearing exact slot B lets the next capture fill B without evicting A.
+        PrefixCache exact_pc(/*capacity=*/4, tok);
+        exact_pc.init_full_cache(2);
+        const int sA = exact_pc.prepare_full_snap(p1);
+        exact_pc.confirm_full_snap(sA, p1, 64);
+        const int sB = exact_pc.prepare_full_snap(p2);
+        exact_pc.confirm_full_snap(sB, p2, 64);
+        TEST_ASSERT(sA != sB && exact_pc.invalidate_exact_slot(sB));
+        const std::vector<int32_t> p3 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const int sC = exact_pc.prepare_full_snap(p3);
+        TEST_ASSERT(sC == sB);
+        exact_pc.confirm_full_snap(sC, p3, 64);
+        TEST_ASSERT(exact_pc.lookup_full(p1).first == sA);
+
+        NemochonkL1TestAccess::teardown_backend(be);
+    }
+    rm_rf(ddir);
     ggml_backend_free(cpu);
 }

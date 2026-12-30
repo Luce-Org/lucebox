@@ -228,6 +228,14 @@ public:
 
     // Remove committed metadata for an engine-invalidated checkpoint.
     void invalidate_inline_snap(int slot);
+    // Remove committed metadata for an exact-prompt slot. Returns true if removed.
+    bool invalidate_exact_slot(int slot);
+    // True if any active reservation or current planning scope targets `slot`.
+    bool slot_reserved(int slot) const;
+    // All committed inline and exact-prompt slots.
+    std::vector<int> all_slots() const;
+    // Resident bytes tracked for `slot` (inline or exact); 0 if not present.
+    size_t slot_bytes(int slot) const;
 
     // Drop the entries that the entry committed in `slot` supersedes: its
     // strict-prefix ancestors, except the shallowest one, protected pins and,
@@ -508,6 +516,7 @@ private:
         FullCacheEntry entry;
     };
     std::vector<FullLruEntry> full_entries_;
+    int full_reserved_slot_ = -1;
     PrefixHash full_pending_evict_key_{};
     bool full_has_pending_evict_ = false;
     // Atomic so /props can read them from a client thread without
@@ -563,8 +572,7 @@ private:
     bool inline_reservation_active(uint64_t id) const;
     void release_inline_reservation(uint64_t id);
     // A capture in flight writes this slot or evicts its entry
-    // (capture_holds), or the reservation being planned restores with its rows.
-    bool slot_reserved(int slot) const;
+    // (capture_holds).
     bool capture_holds(int slot) const;
     // A capture in flight counts this slot's entry as freed.
     bool slot_credited(int slot) const;

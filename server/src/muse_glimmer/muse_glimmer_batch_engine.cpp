@@ -439,6 +439,14 @@ void MuseGlimmerBatchEngine::on_snapshot_changed(int index) {
     invalidate_restored_kv_checkpoint(index);
 }
 
+bool MuseGlimmerBatchEngine::clear_idle_slot(int slot) {
+    (void)slot;
+    // Idle paged slots hold no per-slot GPU state to clear; warm GPU prefix
+    // blocks are pinned per RAM checkpoint and released via RAM clear /
+    // discard_prefix_store().
+    return false;
+}
+
 void MuseGlimmerBatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
     const int cap = max_context();
