@@ -168,6 +168,24 @@ void invalidate_ctx_graphs(ggml_context * ctx, ggml_backend_t target_backend,
     if (expert_backend) ggml_backend_cuda_graph_invalidate_range(expert_backend, base, size);
 }
 
+ggml_tensor * concat_dim1(ggml_context * c, std::vector<ggml_tensor *> & parts) {
+    if (parts.empty()) return nullptr;
+    if (parts.size() == 1) return parts[0];
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        next.reserve((parts.size() + 1) / 2);
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            if (i + 1 < parts.size()) {
+                next.push_back(ggml_concat(c, parts[i], parts[i + 1], 1));
+            } else {
+                next.push_back(parts[i]);
+            }
+        }
+        parts.swap(next);
+    }
+    return parts[0];
+}
+
 struct Builder {
     ggml_context * c = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -179,10 +197,13 @@ struct Builder {
     int kv_pad = 0;
     ggml_tensor * kq_mask_base = nullptr;
     ggml_tensor * pos_idx = nullptr;  // I64 [T] row indices for cache writes (stable graphs)
-    NemochonkCache * cache2 = nullptr;  // optional 2nd slot for batched 2-slot verify (T = 2*R)
-    int kv_pad2 = 0;
-    ggml_tensor * kq_mask_base2 = nullptr;
-    ggml_tensor * pos_idx2 = nullptr;
+    NemochonkCache * const * batch_caches = nullptr;  // N-slot batch mode (batch_slots >= 1)
+    const int * batch_kv_pads = nullptr;
+    const size_t * batch_mask_offsets = nullptr;
+    const NemochonkSlotStates * batch_slot_states = nullptr;
+    ggml_tensor * batch_pos_all = nullptr;   // I64 [B * R]
+    ggml_tensor * batch_slot_ids = nullptr;  // I32 [B]
+    int batch_slots = 0;
     std::vector<ggml_tensor *> expert_nodes;
     bool verify = false;
 
@@ -258,9 +279,13 @@ struct Builder {
         ggml_tensor * down_t_w = nullptr;
     };
 
+    bool is_prefill() const {
+        return !verify && batch_slots == 0 && T > NEMOCHONK_MTP_MAX_VERIFY;
+    }
+
     bool layer_uses_expert_device(const NemoChonkLayer & L, int il) const {
         if (!w.expert_backend) return false;
-        if (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
+        if (is_prefill() &&
             L.ffn_up_exps_prefill_expert != nullptr && L.ffn_down_exps_prefill_expert != nullptr) return true;
         if (L.ffn_up_exps_expert != nullptr && L.ffn_down_exps_expert != nullptr) return true;
         if (il >= 0 && il < w.n_layer && w.hot && w.hot->lut[(size_t) il]) return true;
@@ -270,7 +295,7 @@ struct Builder {
     MoeLaunch launch_moe_routed(ggml_tensor * routed, const NemoChonkLayer & L, int il) {
         const int n_used = w.n_expert_used;
         const int dim = w.moe_latent_size;
-        const bool use_prefill_tp = (!verify && T > NEMOCHONK_MTP_MAX_VERIFY &&
+        const bool use_prefill_tp = (is_prefill() &&
                                      L.ffn_up_exps_prefill_target != nullptr &&
                                      L.ffn_down_exps_prefill_target != nullptr &&
                                      L.ffn_up_exps_prefill_expert != nullptr &&
@@ -663,12 +688,13 @@ struct Builder {
     }
 
     ggml_tensor * build_mqa(ggml_tensor * x, const NemoChonkLayer & L, int il) {
-        if (!cache2) {
+        if (!batch_caches || batch_slots < 1) {
             return build_mqa_buf(x, L, cache.k[il], cache.v[il], cache.indexer_k[il]);
         }
         const int D = w.n_embd_head_k;
         const int H = w.n_head;
-        const int R = T / 2;
+        const int B = batch_slots;
+        const int R = T / B;
 
         ggml_tensor * q3 = nullptr;
         ggml_tensor * k = nullptr;
@@ -681,15 +707,20 @@ struct Builder {
             const int64_t i_rows = L.mqa_rows[3];
             ggml_tensor * proj = mm(L.fused_mqa, x);
             q3 = ggml_view_3d(c, proj, D, H, T, (size_t) D * sizeof(float), proj->nb[1], 0);
-            k = ggml_cont(c, ggml_view_2d(c, proj, k_rows, T, proj->nb[1], (size_t) q_rows * sizeof(float)));
+            k = ggml_view_2d(c, proj, k_rows, T, proj->nb[1], (size_t) q_rows * sizeof(float));
             size_t idx_off = (size_t) (q_rows + k_rows) * sizeof(float);
             if (L.fused_mqa_has_v) {
-                v = ggml_cont(c, ggml_view_2d(c, proj, v_rows, T, proj->nb[1], idx_off));
+                v = ggml_view_2d(c, proj, v_rows, T, proj->nb[1], idx_off);
                 idx_off += (size_t) v_rows * sizeof(float);
             } else {
                 v = mm(L.wv, x);
             }
-            k_idx = ggml_cont(c, ggml_view_2d(c, proj, i_rows, T, proj->nb[1], idx_off));
+            k_idx = ggml_view_2d(c, proj, i_rows, T, proj->nb[1], idx_off);
+            if (T > 1) {
+                k = ggml_cont(c, k);
+                if (L.fused_mqa_has_v) v = ggml_cont(c, v);
+                k_idx = ggml_cont(c, k_idx);
+            }
         } else {
             ggml_tensor * q = mm(L.wq, x);
             q3 = ggml_reshape_3d(c, q, D, H, T);
@@ -701,34 +732,63 @@ struct Builder {
         k_idx = ggml_mul(c, k_idx, L.indexer_k_norm);
         k_idx = ggml_add(c, k_idx, L.indexer_k_norm_b);
 
-        auto attend_slot = [&](NemochonkCache & ca, int col_off, int kvp,
-                               ggml_tensor * mask_b, ggml_tensor * pidx) -> ggml_tensor * {
+        bool any_sparse = false;
+        for (int s = 0; s < B; ++s) {
+            if (batch_kv_pads[s] > w.indexer_top_k) {
+                any_sparse = true;
+                break;
+            }
+        }
+        ggml_tensor * q_idx_all = nullptr;
+        ggml_tensor * hw_all = nullptr;
+        if (any_sparse) {
+            ggml_tensor * qn = ggml_norm(c, x, w.norm_eps);
+            qn = ggml_mul(c, qn, L.indexer_q_norm);
+            qn = ggml_add(c, qn, L.indexer_q_norm_b);
+            ggml_tensor * qp = mm(L.indexer_attn_q_b, qn);
+            q_idx_all = ggml_reshape_4d(c, qp, 128, w.indexer_n_head, T, 1);
+            ggml_tensor * hw = mm(L.indexer_proj, x);
+            hw = ggml_scale(c, hw, 1.0f / std::sqrt((float) (128 * w.indexer_n_head)));
+            hw_all = ggml_reshape_4d(c, hw, w.indexer_n_head, T, 1, 1);
+        }
+
+        std::vector<ggml_tensor *> attn_parts;
+        attn_parts.reserve((size_t) B);
+        for (int s = 0; s < B; ++s) {
+            NemochonkCache & ca = *batch_caches[s];
+            const int col_off = s * R;
+            const int kvp = batch_kv_pads[s];
             ggml_tensor * q3_s = ggml_view_3d(c, q3, D, H, R, q3->nb[1], q3->nb[2], (size_t) col_off * q3->nb[2]);
             ggml_tensor * k_s = ggml_view_2d(c, k, D, R, k->nb[1], (size_t) col_off * k->nb[1]);
             ggml_tensor * v_s = ggml_view_2d(c, v, D, R, v->nb[1], (size_t) col_off * v->nb[1]);
             ggml_tensor * ki_s = ggml_view_2d(c, k_idx, 128, R, k_idx->nb[1], (size_t) col_off * k_idx->nb[1]);
-            ggml_tensor * x_s = ggml_view_2d(c, x, x->ne[0], R, x->nb[1], (size_t) col_off * x->nb[1]);
+            ggml_tensor * pos_s = ggml_view_1d(c, batch_pos_all, R, (size_t) col_off * sizeof(int64_t));
+            ggml_tensor * mask_s = ggml_view_4d(c, kq_mask_base, kvp, R, 1, 1,
+                (size_t) kvp * sizeof(float),
+                (size_t) kvp * (size_t) R * sizeof(float),
+                (size_t) kvp * (size_t) R * sizeof(float),
+                batch_mask_offsets[s] * sizeof(float));
 
-            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.k[il], k_s, pidx));
-            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.v[il], v_s, pidx));
-            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.indexer_k[il], ki_s, pidx));
+            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.k[il], k_s, pos_s));
+            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.v[il], v_s, pos_s));
+            ggml_build_forward_expand(gf, ggml_set_rows(c, ca.indexer_k[il], ki_s, pos_s));
 
             ggml_tensor * mask_f16 = nullptr;
             if (kvp <= w.indexer_top_k) {
-                mask_f16 = ggml_cast(c, mask_b, GGML_TYPE_F16);
+                mask_f16 = ggml_cast(c, mask_s, GGML_TYPE_F16);
             } else {
-                ggml_tensor * qn = ggml_norm(c, x_s, w.norm_eps);
-                qn = ggml_mul(c, qn, L.indexer_q_norm);
-                qn = ggml_add(c, qn, L.indexer_q_norm_b);
-                ggml_tensor * qp = mm(L.indexer_attn_q_b, qn);
-                ggml_tensor * q_idx = ggml_reshape_4d(c, qp, 128, w.indexer_n_head, R, 1);
-                ggml_tensor * hw = mm(L.indexer_proj, x_s);
-                hw = ggml_scale(c, hw, 1.0f / std::sqrt((float) (128 * w.indexer_n_head)));
-                hw = ggml_reshape_4d(c, hw, w.indexer_n_head, R, 1, 1);
+                ggml_tensor * q_idx_s = ggml_view_4d(c, q_idx_all, 128, w.indexer_n_head, R, 1,
+                    q_idx_all->nb[1], q_idx_all->nb[2], q_idx_all->nb[3],
+                    (size_t) col_off * q_idx_all->nb[2]);
+                ggml_tensor * hw_s = ggml_view_4d(c, hw_all, w.indexer_n_head, R, 1, 1,
+                    hw_all->nb[1], hw_all->nb[2], hw_all->nb[3],
+                    (size_t) col_off * hw_all->nb[1]);
                 ggml_tensor * keys = ggml_view_2d(c, ca.indexer_k[il], 128, kvp, ca.indexer_k[il]->nb[1], 0);
-                ggml_tensor * scores = ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, mask_b, 1);
+                ggml_tensor * scores = verify
+                    ? ggml_ds4_indexer_score_tokenwise(c, q_idx_s, hw_s, keys, mask_s, 1)
+                    : ggml_ds4_indexer_score_masked(c, q_idx_s, hw_s, keys, mask_s, 0, 1);
                 ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
-                ggml_tensor * masked = ggml_ds4_indexer_mask(c, mask_b, topk, 0);
+                ggml_tensor * masked = ggml_ds4_indexer_mask(c, mask_s, topk, 0);
                 mask_f16 = ggml_cast(c, masked, GGML_TYPE_F16);
             }
             ggml_tensor * k_view = ggml_view_3d(c, ca.k[il], D, kvp, 1, ca.k[il]->nb[1], ca.k[il]->nb[2], 0);
@@ -737,12 +797,10 @@ struct Builder {
             ggml_tensor * attn = ggml_flash_attn_ext(c, qfa, k_view, v_view, mask_f16,
                 1.0f / std::sqrt((float) D), 0.0f, 0.0f);
             ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
-            return ggml_reshape_2d(c, attn, (int64_t) D * H, R);
-        };
+            attn_parts.push_back(ggml_reshape_2d(c, attn, (int64_t) D * H, R));
+        }
 
-        ggml_tensor * a0 = attend_slot(cache, 0, kv_pad, kq_mask_base, pos_idx);
-        ggml_tensor * a1 = attend_slot(*cache2, R, kv_pad2, kq_mask_base2, pos_idx2);
-        ggml_tensor * attn2d = ggml_concat(c, a0, a1, 1);
+        ggml_tensor * attn2d = concat_dim1(c, attn_parts);
         return mm(L.wo, attn2d);
     }
 
@@ -753,68 +811,83 @@ struct Builder {
         const int r = w.ssm_householder;
         const int channels = h * (d + r * (d + v));
 
-        if (cache2 && L.fused_gdn) {
-            const int R = T / 2;
+        if (batch_caches && batch_slots >= 1) {
+            if (!L.fused_gdn || !batch_slot_states || !batch_slot_ids ||
+                il >= (int) batch_slot_states->state.size() || !batch_slot_states->state[il]) {
+                return nullptr;
+            }
+            const int B = batch_slots;
+            const int R = T / B;
             const int64_t q_rows = L.gdn_rows[0], k_rows = L.gdn_rows[1], v_rows = L.gdn_rows[2];
             const int64_t wg_rows = L.gdn_rows[3], alpha_rows = L.gdn_rows[4], beta_rows = L.gdn_rows[5];
             ggml_tensor * proj = mm(L.fused_gdn, x);
             ggml_tensor * vp = L.fused_gdn_has_v ? nullptr : mm(L.wv, x);
-            auto gdp_slot = [&](NemochonkCache & ca, int col_off) -> ggml_tensor * {
+            const int64_t chans = L.fused_gdn_has_v ? (q_rows + k_rows + v_rows) : (q_rows + k_rows);
+            ggml_tensor * wg_proj = ggml_view_2d(c, proj, wg_rows, T, proj->nb[1], (size_t) chans * 4);
+            ggml_tensor * alpha_raw = ggml_view_2d(c, proj, alpha_rows, T, proj->nb[1],
+                (size_t) (chans + wg_rows) * 4);
+            ggml_tensor * beta_raw = ggml_view_2d(c, proj, beta_rows, T, proj->nb[1],
+                (size_t) (chans + wg_rows + alpha_rows) * 4);
+
+            std::vector<ggml_tensor *> mixed_parts;
+            mixed_parts.reserve((size_t) B);
+            for (int s = 0; s < B; ++s) {
+                NemochonkCache & ca = *batch_caches[s];
+                const int col_off = s * R;
                 ggml_tensor * proj_s = ggml_view_2d(c, proj, proj->ne[0], R, proj->nb[1],
                     (size_t) col_off * proj->nb[1]);
                 ggml_tensor * spec_conv = (verify && il < (int) ca.spec_conv.size() && ca.spec_conv[il])
                     ? ca.spec_conv[il] : nullptr;
-                ggml_tensor * mixed = nullptr;
-                ggml_tensor * wg_proj = nullptr;
-                ggml_tensor * alpha_raw = nullptr;
-                ggml_tensor * beta_raw = nullptr;
+                ggml_tensor * mixed_s = nullptr;
                 if (L.fused_gdn_has_v) {
-                    const int64_t chans = q_rows + k_rows + v_rows;
-                    mixed = ggml_nemo_gdn_conv(c, proj_s, L.ssm_conv1d, ca.conv[il],
+                    mixed_s = ggml_nemo_gdn_conv(c, proj_s, L.ssm_conv1d, ca.conv[il],
                         (int) q_rows, (int) k_rows, (int) v_rows, spec_conv);
-                    wg_proj = ggml_view_2d(c, proj_s, wg_rows, R, proj_s->nb[1], (size_t) chans * 4);
-                    alpha_raw = ggml_view_2d(c, proj_s, alpha_rows, R, proj_s->nb[1], (size_t) (chans + wg_rows) * 4);
-                    beta_raw = ggml_view_2d(c, proj_s, beta_rows, R, proj_s->nb[1],
-                        (size_t) (chans + wg_rows + alpha_rows) * 4);
                 } else {
-                    const int64_t qk_rows = q_rows + k_rows;
                     ggml_tensor * vp_s = ggml_view_2d(c, vp, vp->ne[0], R, vp->nb[1],
                         (size_t) col_off * vp->nb[1]);
-                    mixed = ggml_nemo_gdn_conv_split(c, proj_s, vp_s, L.ssm_conv1d, ca.conv[il],
+                    mixed_s = ggml_nemo_gdn_conv_split(c, proj_s, vp_s, L.ssm_conv1d, ca.conv[il],
                         (int) q_rows, (int) k_rows, (int) v_rows, spec_conv);
-                    wg_proj = ggml_view_2d(c, proj_s, wg_rows, R, proj_s->nb[1], (size_t) qk_rows * 4);
-                    alpha_raw = ggml_view_2d(c, proj_s, alpha_rows, R, proj_s->nb[1], (size_t) (qk_rows + wg_rows) * 4);
-                    beta_raw = ggml_view_2d(c, proj_s, beta_rows, R, proj_s->nb[1],
-                        (size_t) (qk_rows + wg_rows + alpha_rows) * 4);
                 }
-                ggml_tensor * packed = ggml_nemo_gdn_prep(c, mixed, beta_raw, alpha_raw,
-                    L.ssm_dt, L.ssm_a, (int) h, (int) d, (int) v, (int) r, w.ssm_decay_min);
-                const int64_t rr = (int64_t) R * r;
-                const int64_t gsize = (int64_t) h * rr;
-                const int64_t qsz = (int64_t) d * gsize;
-                ggml_tensor * q4 = ggml_view_4d(c, packed, d, h, rr, 1,
-                    (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, 0);
-                ggml_tensor * k4 = ggml_view_4d(c, packed, d, h, rr, 1,
-                    (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, (size_t) qsz * 4);
-                ggml_tensor * v4 = ggml_view_4d(c, packed, d, h, rr, 1,
-                    (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz * 4, (size_t) 2 * qsz * 4);
-                ggml_tensor * g4 = ggml_view_4d(c, packed, 1, h, rr, 1,
-                    (size_t) 4, (size_t) h * 4, (size_t) gsize * 4, (size_t) 3 * qsz * 4);
-                ggml_tensor * b4 = ggml_view_4d(c, packed, 1, h, rr, 1,
-                    (size_t) 4, (size_t) h * 4, (size_t) gsize * 4, (size_t) (3 * qsz + gsize) * 4);
-                ggml_tensor * state4 = ggml_reshape_4d(c, ca.state[il], d, d, h, 1);
-                ggml_tensor * gdn = ggml_gated_delta_net_mapped_verify(c, q4, k4, v4, g4, b4, state4, ca.spec_slot0);
+                mixed_parts.push_back(mixed_s);
+            }
+            ggml_tensor * mixed = concat_dim1(c, mixed_parts);
+            ggml_tensor * packed = ggml_nemo_gdn_prep(c, mixed, beta_raw, alpha_raw,
+                L.ssm_dt, L.ssm_a, (int) h, (int) d, (int) v, (int) r, w.ssm_decay_min);
+            const int64_t rr = (int64_t) R * r;
+            const int64_t gsize_slot = (int64_t) h * rr;
+            const int64_t qsz_slot = (int64_t) d * gsize_slot;
+            const int64_t gsize_all = gsize_slot * B;
+            const int64_t qsz_all = qsz_slot * B;
+            ggml_tensor * q4 = ggml_view_4d(c, packed, d, h, rr, B,
+                (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz_slot * 4, 0);
+            ggml_tensor * k4 = ggml_view_4d(c, packed, d, h, rr, B,
+                (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz_slot * 4, (size_t) qsz_all * 4);
+            ggml_tensor * v4 = ggml_view_4d(c, packed, d, h, rr, B,
+                (size_t) d * 4, (size_t) d * h * 4, (size_t) qsz_slot * 4, (size_t) 2 * qsz_all * 4);
+            ggml_tensor * g4 = ggml_view_4d(c, packed, 1, h, rr, B,
+                (size_t) 4, (size_t) h * 4, (size_t) gsize_slot * 4, (size_t) 3 * qsz_all * 4);
+            ggml_tensor * b4 = ggml_view_4d(c, packed, 1, h, rr, B,
+                (size_t) 4, (size_t) h * 4, (size_t) gsize_slot * 4, (size_t) (3 * qsz_all + gsize_all) * 4);
+
+            ggml_tensor * state4 = batch_slot_states->state[il];
+            ggml_tensor * gdn = nullptr;
+            if (verify) {
+                gdn = ggml_gated_delta_net_mapped_verify(c, q4, k4, v4, g4, b4, state4, batch_slot_ids);
                 if (!gdn) return nullptr;
                 ggml_tensor * log = ggml_gated_delta_net_capture_replay_log(c, gdn)->src[0];
                 if (!log) return nullptr;
-                ggml_tensor * dst_log = ggml_view_1d(c, ca.spec_log[il], ggml_nelements(log), 0);
-                ggml_build_forward_expand(gf, ggml_cpy(c, log, dst_log));
-                return ggml_nemo_gdn_post(c, gdn, wg_proj, L.ssm_norm, h, v, r, w.rms_eps);
-            };
-            ggml_tensor * o0 = gdp_slot(cache, 0);
-            ggml_tensor * o1 = gdp_slot(*cache2, R);
-            if (!o0 || !o1) return nullptr;
-            return mm(L.wo, ggml_concat(c, o0, o1, 1));
+                const int64_t log_per_slot = (int64_t) (2 * d + 1) * h * rr;
+                for (int s = 0; s < B; ++s) {
+                    ggml_tensor * log_s = ggml_view_1d(c, log, log_per_slot, (size_t) s * log->nb[3]);
+                    ggml_tensor * dst_log = ggml_view_1d(c, batch_caches[s]->spec_log[il], log_per_slot, 0);
+                    ggml_build_forward_expand(gf, ggml_cpy(c, log_s, dst_log));
+                }
+            } else {
+                gdn = ggml_gated_delta_net_active_inplace(c, q4, k4, v4, g4, b4, state4, batch_slot_ids);
+                ggml_gated_delta_net_set_skip_intermediate(gdn, true);
+            }
+            ggml_tensor * out = ggml_nemo_gdn_post(c, gdn, wg_proj, L.ssm_norm, h, v, r, w.rms_eps);
+            return mm(L.wo, out);
         }
 
         ggml_tensor * mixed = nullptr;
@@ -1013,19 +1086,17 @@ constexpr int kStableKindMtpDraft = 16;
 constexpr int kStableKindMtpKv = 17;
 constexpr int kStableKindMtpChain = 18;
 constexpr int kStableKindMtpDraftTop = 19;
-constexpr int kStableKindVerify2 = 20;
 constexpr int kStableKindMtpDraftShort = 21;
 constexpr int kStableKindMtpDraftTopShort = 22;
 constexpr int kStableKindMtpChainShort = 23;
 
 NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kind, int a, int b,
                                                  ggml_backend_t target_backend,
-                                                 ggml_backend_t expert_backend,
-                                                 int c = 0) {
+                                                 ggml_backend_t expert_backend) {
     static std::atomic<uint64_t> use_clock{1};
     const uint64_t now = use_clock.fetch_add(1, std::memory_order_relaxed);
     for (NemochonkCache::StableCtx & e : cache.stable_ctxs) {
-        if (e.kind == kind && e.a == a && e.b == b && e.c == c && e.ctx) {
+        if (e.kind == kind && e.a == a && e.b == b && e.ctx) {
             e.last_use = now;
             return &e;
         }
@@ -1057,7 +1128,7 @@ NemochonkCache::StableCtx * acquire_stable_entry(NemochonkCache & cache, int kin
     if (!ctx) return nullptr;
     cache.stable_ctxs.push_back(NemochonkCache::StableCtx{});
     NemochonkCache::StableCtx & e = cache.stable_ctxs.back();
-    e.kind = kind; e.a = a; e.b = b; e.c = c; e.last_use = now; e.ctx = ctx;
+    e.kind = kind; e.a = a; e.b = b; e.last_use = now; e.ctx = ctx;
     return &e;
 }
 
@@ -1731,331 +1802,554 @@ bool nemochonk_graph_forward(ggml_backend_t target_backend,
                                       out_logits, unused_hidden);
 }
 
-bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
-                                   ggml_backend_t expert_backend,
-                                   ggml_backend_sched_t sched,
-                                   const NemoChonkWeights & w,
-                                   NemochonkCache & cache0,
-                                   NemochonkCache & cache1,
-                                   int pos0, int pos1, int n_per_slot,
-                                   const float * embed,
-                                   std::vector<float> & out_logits,
-                                   std::vector<float> & out_hidden,
-                                   int32_t * out_greedy_tok) {
-    if (n_per_slot <= 0 || n_per_slot > 4 || n_per_slot > NEMOCHONK_MTP_MAX_VERIFY) return false;
-    if (!cache0.verify_rollback_ok || !cache1.verify_rollback_ok ||
-        !cache0.spec_slot0 || !cache1.spec_slot0) return false;
-    for (const NemoChonkLayer & L : w.layers) {
-        if (L.attn_kind == NemoChonkAttnKind::Recr && !L.fused_gdn) return false;
+namespace {
+
+int nemochonk_batched_kv_bucket(int kv_len, int dense_cap, int max_ctx_pad) {
+    if (kv_len <= dense_cap) {
+        int p = ((kv_len + 511) / 512) * 512;
+        const int hi = std::min(dense_cap, max_ctx_pad);
+        if (p > hi) p = hi;
+        if (p < kv_len) p = std::min(max_ctx_pad, ((kv_len + 255) / 256) * 256);
+        return p;
     }
-    const int kv_len0 = pos0 + n_per_slot;
-    const int kv_len1 = pos1 + n_per_slot;
-    if (kv_len0 > cache0.max_ctx || kv_len1 > cache1.max_ctx) return false;
-    const int kv_pad0 = ((kv_len0 + 255) / 256) * 256;
-    const int kv_pad1 = ((kv_len1 + 255) / 256) * 256;
-    if (kv_pad0 > cache0.max_ctx_pad || kv_pad1 > cache1.max_ctx_pad) return false;
+    int p = ((kv_len + 1023) / 1024) * 1024;
+    if (p > max_ctx_pad) p = max_ctx_pad;
+    return p;
+}
 
-    const auto t_p0 = std::chrono::steady_clock::now();
-    const int T = 2 * n_per_slot;
-    const bool greedy_only = (out_greedy_tok != nullptr);
-    const int sa = (n_per_slot << 1) | (greedy_only ? 1 : 0);
-
-    NemochonkCache::StableCtx * se = acquire_stable_entry(
-        cache0, kStableKindVerify2, sa, kv_pad0, target_backend, expert_backend, kv_pad1);
-    if (!se) {
-        set_last_error("nemochonk: batch2 graph context allocation failed");
+bool nemochonk_graph_batch_run(ggml_backend_t target_backend,
+                               ggml_backend_t expert_backend,
+                               ggml_backend_sched_t fallback_sched,
+                               const NemoChonkWeights & w,
+                               const NemochonkSlotStates & slot_states,
+                               NemochonkCache * const * caches,
+                               const int * slot_ids,
+                               const int * positions,
+                               int n_slots,
+                               int n_per_slot,
+                               const float * embed,
+                               bool want_hidden,
+                               uint32_t logits_row_mask,
+                               bool verify,
+                               NemochonkBatchedWorkspace & ws,
+                               std::vector<float> & out_logits,
+                               std::vector<float> & out_hidden,
+                               int32_t * out_greedy_tok,
+                               bool * out_alloc_failed) {
+    if (out_alloc_failed) *out_alloc_failed = false;
+    if (!target_backend || !caches || !slot_ids || !positions || !embed) {
+        set_last_error("nemochonk: invalid batched graph arguments");
         return false;
     }
-    bool reuse = false;
-    bool direct = false;
-    bool split_cached = false;
-    ggml_context * ctx = se->ctx;
-    ggml_cgraph * gf = nullptr;
-    if (se->gf && (se->direct || se->split_cached)) {
-        reuse = true;
-        direct = se->direct;
-        split_cached = se->split_cached;
-        gf = se->gf;
-    } else {
-        invalidate_ctx_graphs(ctx, target_backend, expert_backend);
-        if (se->sched) ggml_backend_sched_reset(se->sched);
-        ggml_reset(ctx);
-        se->gf = nullptr;
-        se->direct = false;
-        se->split_cached = false;
-        cache0.sched_current.erase((const void *) sched);
+    if (n_slots < 1 || n_slots > slot_states.n_slots || n_per_slot < 1) {
+        set_last_error("nemochonk: batched slot count or width out of range");
+        return false;
+    }
+    if (verify && n_per_slot > NEMOCHONK_MTP_MAX_VERIFY) {
+        set_last_error("nemochonk: batched verify width exceeds NEMOCHONK_MTP_MAX_VERIFY");
+        return false;
+    }
+    if (n_slots * n_per_slot > 16) {
+        set_last_error("nemochonk: batched token count exceeds MMVQ invariant limit (16)");
+        return false;
+    }
+    if ((int) slot_states.state.size() < w.n_layer) {
+        set_last_error("nemochonk: slot_states missing layers");
+        return false;
+    }
+    for (int il = 0; il < w.n_layer; ++il) {
+        const NemoChonkLayer & L = w.layers[il];
+        if (L.attn_kind != NemoChonkAttnKind::Recr) continue;
+        if (!L.fused_gdn) {
+            set_last_error("nemochonk: batched mode requires fused_gdn on all recurrent layers");
+            return false;
+        }
+        if (!slot_states.state[il] || slot_states.state[il]->ne[3] < slot_states.n_slots) {
+            set_last_error("nemochonk: slot_states missing or undersized recurrent state tensor");
+            return false;
+        }
     }
 
-    ggml_tensor * inp_embed = nullptr;
-    ggml_tensor * kq_mask0 = nullptr;
-    ggml_tensor * kq_mask1 = nullptr;
-    ggml_tensor * pos_idx0 = nullptr;
-    ggml_tensor * pos_idx1 = nullptr;
-    ggml_tensor * x = nullptr;
-    ggml_tensor * logits = nullptr;
-    ggml_tensor * logits_expert = nullptr;
-    ggml_tensor * best_target = nullptr;
-    ggml_tensor * best_val_target = nullptr;
-    ggml_tensor * best_expert = nullptr;
-    ggml_tensor * best_val_expert = nullptr;
-    std::vector<ggml_tensor *> expert_nodes;
+    const int B = n_slots;
+    const int R = n_per_slot;
+    const int T = B * R;
+    const int dense_cap = w.indexer_top_k > 0 ? w.indexer_top_k : 2048;
+
+    std::vector<int> kv_lens((size_t) B);
+    std::vector<int> req_kv_pads((size_t) B);
+    for (int s = 0; s < B; ++s) {
+        if (!caches[s]) {
+            set_last_error("nemochonk: null slot cache in batched call");
+            return false;
+        }
+        const int sid = slot_ids[s];
+        if (sid < 0 || sid >= slot_states.n_slots) {
+            set_last_error("nemochonk: slot_id out of range");
+            return false;
+        }
+        for (int p = 0; p < s; ++p) {
+            if (slot_ids[p] == sid) {
+                set_last_error("nemochonk: duplicate slot_id in batched call");
+                return false;
+            }
+            if (caches[p] == caches[s]) {
+                set_last_error("nemochonk: duplicate cache pointer in batched call");
+                return false;
+            }
+        }
+        if (positions[s] < 0) {
+            set_last_error("nemochonk: negative position in batched call");
+            return false;
+        }
+        const int kv_len = positions[s] + R;
+        if (kv_len > caches[s]->max_ctx) {
+            set_last_error("nemochonk: context overflow in batched call");
+            return false;
+        }
+        const int req_pad = nemochonk_batched_kv_bucket(kv_len, dense_cap, caches[s]->max_ctx_pad);
+        if (req_pad < kv_len || req_pad > caches[s]->max_ctx_pad) {
+            set_last_error("nemochonk: padded context overflow in batched call");
+            return false;
+        }
+        if (verify) {
+            if (!caches[s]->verify_rollback_ok) {
+                set_last_error("nemochonk: verify rollback workspace unavailable for batched slot");
+                return false;
+            }
+            for (int il = 0; il < w.n_layer; ++il) {
+                if (w.layers[il].attn_kind != NemoChonkAttnKind::Recr) continue;
+                if (il >= (int) caches[s]->spec_log.size() || !caches[s]->spec_log[il] ||
+                    il >= (int) caches[s]->spec_conv.size() || !caches[s]->spec_conv[il]) {
+                    set_last_error("nemochonk: missing verify rollback tensors for batched slot");
+                    return false;
+                }
+            }
+        }
+        kv_lens[(size_t) s] = kv_len;
+        req_kv_pads[(size_t) s] = req_pad;
+    }
+
+    const uint32_t full_mask = (T < 32) ? (logits_row_mask & ((1u << T) - 1u)) : logits_row_mask;
+    const bool want_greedy = (out_greedy_tok != nullptr);
+    const bool want_full = (full_mask != 0);
+    if (!want_greedy && !want_full) {
+        set_last_error("nemochonk: batched call requested neither greedy tokens nor full logits");
+        return false;
+    }
+    const bool dual_graphs = nemochonk_dual_graphs_enabled();
+
+    bool reuse = ws.gf != nullptr && (ws.direct || (ws.split_cached && dual_graphs)) &&
+                 ws.batch_slots == B && ws.rows_per_slot == R &&
+                 ws.verify == verify && ws.want_hidden == want_hidden &&
+                 ws.full_logits == want_full && ws.need_greedy == want_greedy &&
+                 (int) ws.caches.size() == B && (int) ws.kv_pads.size() == B &&
+                 (int) ws.mask_offsets.size() == B;
+    if (reuse) {
+        for (int s = 0; s < B; ++s) {
+            if (ws.caches[(size_t) s] != caches[s] ||
+                ws.kv_pads[(size_t) s] < kv_lens[(size_t) s] ||
+                ws.kv_pads[(size_t) s] > req_kv_pads[(size_t) s] + 1024 ||
+                ws.kv_pads[(size_t) s] > caches[s]->max_ctx_pad ||
+                ((ws.kv_pads[(size_t) s] > dense_cap) != (kv_lens[(size_t) s] > dense_cap))) {
+                reuse = false;
+                break;
+            }
+        }
+    }
+
+    const auto t_p0 = std::chrono::steady_clock::now();
+    bool direct = false;
+    bool split_cached = false;
 
     if (!reuse) {
-        gf = ggml_new_graph_custom(ctx, kNemochonkGraphNodes, false);
-        inp_embed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.n_embd, T);
-        kq_mask0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv_pad0, n_per_slot, 1, 1);
-        kq_mask1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv_pad1, n_per_slot, 1, 1);
-        pos_idx0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_per_slot);
-        pos_idx1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_per_slot);
-        ggml_set_input(inp_embed);
-        ggml_set_input(kq_mask0);
-        ggml_set_input(kq_mask1);
-        ggml_set_input(pos_idx0);
-        ggml_set_input(pos_idx1);
+        if (!ws.ctx) {
+            ggml_init_params ip{};
+            ip.mem_size = ggml_tensor_overhead() * (size_t) kNemochonkGraphNodes +
+                          ggml_graph_overhead_custom(kNemochonkGraphNodes, false) + (4u << 20);
+            ip.no_alloc = true;
+            ws.ctx = ggml_init(ip);
+            if (!ws.ctx) {
+                set_last_error("nemochonk: batched graph context allocation failed");
+                return false;
+            }
+        } else {
+            invalidate_ctx_graphs(ws.ctx, target_backend, expert_backend);
+            if (ws.sched) ggml_backend_sched_reset(ws.sched);
+            ggml_reset(ws.ctx);
+        }
+        ws.gf = nullptr;
+        ws.direct = false;
+        ws.split_cached = false;
+        ws.expert_nodes.clear();
+        ws.batch_slots = B;
+        ws.rows_per_slot = R;
+        ws.verify = verify;
+        ws.want_hidden = want_hidden;
+        ws.full_logits = want_full;
+        ws.need_greedy = want_greedy;
+        ws.caches.assign(caches, caches + B);
+        ws.kv_pads = req_kv_pads;
+        ws.mask_offsets.resize((size_t) B);
+        size_t mask_cursor = 0;
+        for (int s = 0; s < B; ++s) {
+            ws.mask_offsets[(size_t) s] = mask_cursor;
+            const size_t elems = (size_t) ws.kv_pads[(size_t) s] * (size_t) R;
+            mask_cursor += ((elems + 63u) / 64u) * 64u;
+        }
 
-        Builder b(ctx, gf, w, cache0, pos0, T, kv_pad0);
-        b.kq_mask_base = kq_mask0;
-        b.pos_idx = pos_idx0;
-        b.cache2 = &cache1;
-        b.kv_pad2 = kv_pad1;
-        b.kq_mask_base2 = kq_mask1;
-        b.pos_idx2 = pos_idx1;
-        b.verify = true;
+        ggml_context * ctx = ws.ctx;
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, kNemochonkGraphNodes, false);
 
-        x = b.build_trunk(inp_embed);
-        if (!x) return false;
-        expert_nodes = b.expert_nodes;
-        ggml_set_name(x, "hidden_b2");
-        ggml_set_output(x);
+        // Strictly O(1) = 4 graph inputs regardless of concurrency B.
+        ggml_tensor * in_embed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w.n_embd, T);
+        ggml_set_name(in_embed, "b_in_embed");
+        ggml_set_input(in_embed);
+        ggml_tensor * in_mask_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) std::max<size_t>(1, mask_cursor));
+        ggml_set_name(in_mask_all, "b_in_mask_all");
+        ggml_set_input(in_mask_all);
+        ggml_tensor * in_pos_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, (int64_t) T);
+        ggml_set_name(in_pos_all, "b_in_pos_all");
+        ggml_set_input(in_pos_all);
+        ggml_tensor * in_slot_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) B);
+        ggml_set_name(in_slot_ids, "b_in_slot_ids");
+        ggml_set_input(in_slot_ids);
+
+        Builder b(ctx, gf, w, *caches[0], positions[0], T, ws.kv_pads[0]);
+        b.kq_mask_base = in_mask_all;
+        b.batch_caches = caches;
+        b.batch_kv_pads = ws.kv_pads.data();
+        b.batch_mask_offsets = ws.mask_offsets.data();
+        b.batch_slot_states = &slot_states;
+        b.batch_pos_all = in_pos_all;
+        b.batch_slot_ids = in_slot_ids;
+        b.batch_slots = B;
+        b.verify = verify;
+
+        ggml_tensor * x = b.build_trunk(in_embed);
+        if (!x) {
+            free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+            set_last_error("nemochonk: batched trunk graph build failed");
+            return false;
+        }
+        std::vector<ggml_tensor *> expert_nodes = b.expert_nodes;
+        if (want_hidden) {
+            ggml_set_name(x, "b_hidden");
+            ggml_set_output(x);
+        }
+
+        ggml_tensor * logits = nullptr;
+        ggml_tensor * logits_expert = nullptr;
+        ggml_tensor * best_target = nullptr;
+        ggml_tensor * best_val_target = nullptr;
+        ggml_tensor * best_expert = nullptr;
+        ggml_tensor * best_val_expert = nullptr;
 
         const bool lmhead_tp = (w.output_target != nullptr && w.output_expert != nullptr && expert_backend != nullptr);
         if (lmhead_tp) {
             ggml_build_forward_expand(gf, x);
             logits_expert = ggml_mul_mat(ctx, w.output_expert, x);
             expert_nodes.push_back(logits_expert);
-            if (greedy_only) {
+            if (want_full) {
+                ggml_set_output(logits_expert);
+                ggml_build_forward_expand(gf, logits_expert);
+            }
+            if (want_greedy) {
                 ggml_set_output(logits_expert);
                 best_expert = ggml_argmax(ctx, logits_expert);
                 ggml_set_output(best_expert);
                 expert_nodes.push_back(best_expert);
-                best_val_expert = ggml_get_rows(
-                    ctx, ggml_reshape_3d(ctx, logits_expert, 1, w.vocab_expert, T),
-                    ggml_reshape_2d(ctx, best_expert, 1, T));
+                ggml_tensor * le_col = (T > 1)
+                    ? ggml_reshape_3d(ctx, logits_expert, 1, w.vocab_expert, T)
+                    : ggml_reshape_2d(ctx, logits_expert, 1, w.vocab_expert);
+                ggml_tensor * be_idx = (T > 1)
+                    ? ggml_reshape_2d(ctx, best_expert, 1, T)
+                    : best_expert;
+                best_val_expert = ggml_get_rows(ctx, le_col, be_idx);
                 ggml_set_output(best_val_expert);
                 expert_nodes.push_back(best_val_expert);
                 ggml_build_forward_expand(gf, best_expert);
                 ggml_build_forward_expand(gf, best_val_expert);
-            } else {
-                ggml_set_output(logits_expert);
-                ggml_build_forward_expand(gf, logits_expert);
             }
+
             logits = ggml_mul_mat(ctx, w.output_target, x);
-            if (greedy_only) {
+            if (want_full) {
+                ggml_set_output(logits);
+                ggml_build_forward_expand(gf, logits);
+            }
+            if (want_greedy) {
                 best_target = ggml_argmax(ctx, logits);
                 ggml_set_output(best_target);
-                best_val_target = ggml_get_rows(
-                    ctx, ggml_reshape_3d(ctx, logits, 1, w.vocab_target, T),
-                    ggml_reshape_2d(ctx, best_target, 1, T));
+                ggml_tensor * lt_col = (T > 1)
+                    ? ggml_reshape_3d(ctx, logits, 1, w.vocab_target, T)
+                    : ggml_reshape_2d(ctx, logits, 1, w.vocab_target);
+                ggml_tensor * bt_idx = (T > 1)
+                    ? ggml_reshape_2d(ctx, best_target, 1, T)
+                    : best_target;
+                best_val_target = ggml_get_rows(ctx, lt_col, bt_idx);
                 ggml_set_output(best_val_target);
                 ggml_build_forward_expand(gf, best_target);
                 ggml_build_forward_expand(gf, best_val_target);
-            } else {
-                ggml_set_output(logits);
-                ggml_build_forward_expand(gf, logits);
             }
         } else {
             logits = ggml_mul_mat(ctx, w.output, x);
-            if (greedy_only) {
-                best_target = ggml_argmax(ctx, logits);
-                ggml_set_output(best_target);
-                ggml_build_forward_expand(gf, best_target);
-            } else {
+            if (want_full) {
                 ggml_set_output(logits);
                 ggml_build_forward_expand(gf, logits);
             }
+            if (want_greedy) {
+                best_target = ggml_argmax(ctx, logits);
+                ggml_set_output(best_target);
+                ggml_build_forward_expand(gf, best_target);
+            }
         }
 
-        se->gf = gf;
-        se->in_embed = inp_embed;
-        se->in_mask = kq_mask0;
-        se->in_pos = pos_idx0;
-        se->in_mask2 = kq_mask1;
-        se->in_pos2 = pos_idx1;
-        se->out_hidden = x;
-        se->out_logits = logits;
-        se->out_logits_expert = logits_expert;
-        se->out_best = best_target;
-        se->out_best_val = best_val_target;
-        se->out_best_expert = best_expert;
-        se->out_best_val_expert = best_val_expert;
-        se->expert_nodes = expert_nodes;
-        if (expert_nodes.empty()) {
-            direct = true;
-            se->direct = true;
-            se->split_cached = false;
-        } else if (expert_backend && nemochonk_dual_graphs_enabled()) {
-            split_cached = true;
-            se->direct = false;
-            se->split_cached = true;
-        }
-    } else {
-        inp_embed = se->in_embed;
-        kq_mask0 = se->in_mask;
-        pos_idx0 = se->in_pos;
-        kq_mask1 = se->in_mask2;
-        pos_idx1 = se->in_pos2;
-        x = se->out_hidden;
-        logits = se->out_logits;
-        logits_expert = se->out_logits_expert;
-        best_target = se->out_best;
-        best_val_target = se->out_best_val;
-        best_expert = se->out_best_expert;
-        best_val_expert = se->out_best_val_expert;
-        expert_nodes = se->expert_nodes;
-    }
+        ws.gf = gf;
+        ws.in_embed = in_embed;
+        ws.in_mask_all = in_mask_all;
+        ws.in_pos_all = in_pos_all;
+        ws.in_slot_ids = in_slot_ids;
+        ws.out_hidden = x;
+        ws.out_logits = logits;
+        ws.out_logits_expert = logits_expert;
+        ws.out_best = best_target;
+        ws.out_best_val = best_val_target;
+        ws.out_best_expert = best_expert;
+        ws.out_best_val_expert = best_val_expert;
+        ws.expert_nodes = std::move(expert_nodes);
 
-    if (direct) {
-        if (!se->gallocr) se->gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend));
-        if (!reuse) {
-            if (!se->gallocr || !ggml_gallocr_alloc_graph((ggml_gallocr_t) se->gallocr, gf)) {
-                se->gf = nullptr; se->direct = false;
-                set_last_error("nemochonk: batch2 direct graph allocation failed");
+        if (ws.expert_nodes.empty() || !expert_backend) {
+            if (!ws.gallocr) {
+                ws.gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(target_backend));
+            }
+            if (!ws.gallocr || !ggml_gallocr_alloc_graph((ggml_gallocr_t) ws.gallocr, gf)) {
+                free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+                if (out_alloc_failed) *out_alloc_failed = true;
+                set_last_error("nemochonk: batched direct graph allocation failed");
                 return false;
             }
             gf->uid = ggml_graph_next_uid();
-        }
-    } else if (split_cached) {
-        if (!reuse) {
-            if (!cache0.split_cpu) cache0.split_cpu = ggml_backend_cpu_init();
-            if (!se->sched && cache0.split_cpu) {
-                ggml_backend_t backends[3] = { target_backend, expert_backend, cache0.split_cpu };
-                se->sched = ggml_backend_sched_new(backends, nullptr, 3, kNemochonkGraphNodes,
-                                                   /*parallel=*/true, /*op_offload=*/false);
-                if (se->sched) {
-                    ggml_backend_sched_set_n_copies(se->sched, 1);
+            direct = true;
+            ws.direct = true;
+            ws.split_cached = false;
+        } else if (dual_graphs) {
+            if (!ws.split_cpu) ws.split_cpu = ggml_backend_cpu_init();
+            if (!ws.sched && ws.split_cpu) {
+                ggml_backend_t backends[3] = { target_backend, expert_backend, ws.split_cpu };
+                ws.sched = ggml_backend_sched_new(backends, nullptr, 3, kNemochonkGraphNodes,
+                                                  /*parallel=*/true, /*op_offload=*/false);
+                if (ws.sched) {
+                    ggml_backend_sched_set_n_copies(ws.sched, 1);
                     if (env_flag_default_on("NEMOCHONK_DEDICATED_COPIES")) {
-                        ggml_backend_sched_set_dedicated_copies(se->sched, true);
+                        ggml_backend_sched_set_dedicated_copies(ws.sched, true);
                     }
-                    ggml_backend_sched_set_late_cross_input_split(se->sched, true);
+                    ggml_backend_sched_set_late_cross_input_split(ws.sched, true);
                 }
             }
-            if (!se->sched) {
-                se->gf = nullptr; se->split_cached = false;
-                set_last_error("nemochonk: batch2 split scheduler init failed");
+            if (!ws.sched) {
+                free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+                if (out_alloc_failed) *out_alloc_failed = true;
+                set_last_error("nemochonk: batched split scheduler init failed");
                 return false;
             }
-            ggml_backend_sched_reset(se->sched);
-            pin_split(se->sched, gf, target_backend, expert_backend, expert_nodes);
-            if (!ggml_backend_sched_alloc_graph(se->sched, gf)) {
-                se->gf = nullptr; se->split_cached = false;
-                set_last_error("nemochonk: batch2 split graph allocation failed");
+            ggml_backend_sched_reset(ws.sched);
+            pin_split(ws.sched, gf, target_backend, expert_backend, ws.expert_nodes);
+            if (!ggml_backend_sched_alloc_graph(ws.sched, gf)) {
+                free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+                if (out_alloc_failed) *out_alloc_failed = true;
+                set_last_error("nemochonk: batched split graph allocation failed");
                 return false;
             }
+            split_cached = true;
+            ws.direct = false;
+            ws.split_cached = true;
             if (nemochonk_profile_enabled()) {
                 std::fprintf(stderr,
-                    "[nemochonk-profile] cached batch2 split graph T=%d kv=(%d,%d) nodes=%d splits=%d\n",
-                    T, kv_pad0, kv_pad1, ggml_graph_n_nodes(gf), ggml_backend_sched_get_n_splits(se->sched));
+                    "[nemochonk-profile] cached batched split graph B=%d R=%d T=%d verify=%d nodes=%d splits=%d\n",
+                    B, R, T, (int) verify, ggml_graph_n_nodes(gf), ggml_backend_sched_get_n_splits(ws.sched));
+            }
+        } else {
+            ws.direct = false;
+            ws.split_cached = false;
+            if (!fallback_sched) {
+                free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+                set_last_error("nemochonk: fallback scheduler required when NEMOCHONK_DUAL_GRAPHS=0");
+                return false;
+            }
+            ggml_backend_sched_reset(fallback_sched);
+            pin_split(fallback_sched, gf, target_backend, expert_backend, ws.expert_nodes);
+            if (!ggml_backend_sched_alloc_graph(fallback_sched, gf)) {
+                ggml_backend_sched_replan(fallback_sched);
+                ggml_backend_sched_reset(fallback_sched);
+                free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+                if (out_alloc_failed) *out_alloc_failed = true;
+                set_last_error("nemochonk: batched fallback split graph allocation failed");
+                return false;
             }
         }
     } else {
-        ggml_backend_sched_reset(sched);
-        pin_split(sched, gf, target_backend, expert_backend, expert_nodes);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-            set_last_error("nemochonk: batch2 graph allocation failed");
-            return false;
+        direct = ws.direct;
+        split_cached = ws.split_cached;
+    }
+
+    size_t total_mask_floats = 0;
+    if (B > 0) {
+        const size_t last_elems = (size_t) ws.kv_pads[(size_t) (B - 1)] * (size_t) R;
+        total_mask_floats = ws.mask_offsets[(size_t) (B - 1)] + ((last_elems + 63u) / 64u) * 64u;
+    }
+    if (total_mask_floats == 0) total_mask_floats = 1;
+    ws.scratch_mask.assign(total_mask_floats, -INFINITY);
+    ws.scratch_pos.resize((size_t) T);
+    ws.scratch_slots.resize((size_t) B);
+    for (int s = 0; s < B; ++s) {
+        ws.scratch_slots[(size_t) s] = (int32_t) slot_ids[s];
+        const int kp = ws.kv_pads[(size_t) s];
+        float * base = ws.scratch_mask.data() + ws.mask_offsets[(size_t) s];
+        for (int r = 0; r < R; ++r) {
+            ws.scratch_pos[(size_t) (s * R + r)] = (int64_t) (positions[s] + r);
+            const int visible = positions[s] + r + 1;
+            float * row = base + (size_t) r * (size_t) kp;
+            for (int col = 0; col < visible; ++col) row[col] = 0.0f;
+        }
+    }
+
+    int n_logit_rows = 0;
+    if (want_full) {
+        for (int r = 0; r < T; ++r) {
+            if ((full_mask & (1u << r)) != 0) ++n_logit_rows;
         }
     }
 
     const size_t embed_b = sizeof(float) * (size_t) w.n_embd * (size_t) T;
-    const size_t mask0_b = sizeof(float) * (size_t) kv_pad0 * (size_t) n_per_slot;
-    const size_t mask1_b = sizeof(float) * (size_t) kv_pad1 * (size_t) n_per_slot;
-    const size_t pos_b = sizeof(int64_t) * (size_t) n_per_slot;
-    const size_t hidden_b = embed_b;
-    const size_t logits_t_b = greedy_only ? 0 : sizeof(float) * (size_t) (logits_expert ? w.vocab_target : w.n_vocab) * (size_t) T;
-    const size_t logits_e_b = (!greedy_only && logits_expert) ? sizeof(float) * (size_t) w.vocab_expert * (size_t) T : 0;
-
-    std::vector<float> m0((size_t) kv_pad0 * (size_t) n_per_slot, -INFINITY);
-    std::vector<float> m1((size_t) kv_pad1 * (size_t) n_per_slot, -INFINITY);
-    int64_t p0_arr[NEMOCHONK_MTP_MAX_VERIFY], p1_arr[NEMOCHONK_MTP_MAX_VERIFY];
-    for (int t = 0; t < n_per_slot; ++t) {
-        p0_arr[t] = (int64_t) (pos0 + t);
-        p1_arr[t] = (int64_t) (pos1 + t);
-        float * r0 = m0.data() + (size_t) t * kv_pad0;
-        for (int col = 0; col < pos0 + t + 1; ++col) r0[col] = 0.0f;
-        float * r1 = m1.data() + (size_t) t * kv_pad1;
-        for (int col = 0; col < pos1 + t + 1; ++col) r1[col] = 0.0f;
-    }
+    const size_t mask_b = sizeof(float) * total_mask_floats;
+    const size_t pos_b = sizeof(int64_t) * (size_t) T;
+    const size_t slots_b = sizeof(int32_t) * (size_t) B;
+    const size_t hidden_b = want_hidden ? embed_b : 0;
+    const size_t vt = ws.out_logits_expert ? (size_t) w.vocab_target : (size_t) w.n_vocab;
+    const size_t ve = ws.out_logits_expert ? (size_t) w.vocab_expert : 0;
+    const size_t row_t_b = sizeof(float) * vt;
+    const size_t row_e_b = sizeof(float) * ve;
+    const size_t logits_t_b = want_full ? row_t_b * (size_t) n_logit_rows : 0;
+    const size_t logits_e_b = (want_full && ws.out_logits_expert) ? row_e_b * (size_t) n_logit_rows : 0;
+    const size_t greedy_t_bytes = want_greedy
+        ? (sizeof(int32_t) + (ws.out_best_val ? sizeof(float) : 0)) * (size_t) T : 0;
+    const size_t greedy_e_bytes = (want_greedy && ws.out_best_expert)
+        ? (sizeof(int32_t) + sizeof(float)) * (size_t) T : 0;
+    const size_t row_pad_b = (size_t) n_logit_rows * 256u;
 
     const bool use_pinned = (direct || split_cached) && nemochonk_pinned_io_enabled() &&
-        cache0.io_stage.reserve(target_backend, embed_b + mask0_b + mask1_b + 2 * pos_b + logits_t_b + hidden_b + 4096);
-    const size_t exp_need = greedy_only ? (sizeof(int32_t) + sizeof(float)) * (size_t) T + 256 : logits_e_b;
-    const bool use_pinned_e = use_pinned && expert_backend != nullptr &&
-        ((greedy_only && best_expert != nullptr) || logits_e_b > 0) &&
-        cache0.io_stage_expert.reserve(expert_backend, exp_need + 4096);
+        ws.io_stage.reserve(target_backend, embed_b + mask_b + pos_b + slots_b +
+                            logits_t_b + greedy_t_bytes + hidden_b + row_pad_b + 4096);
+    const size_t exp_need = logits_e_b + greedy_e_bytes;
+    const bool use_pinned_e = use_pinned && expert_backend != nullptr && exp_need > 0 &&
+        ws.io_stage_expert.reserve(expert_backend, exp_need + row_pad_b + 4096);
+
     if (use_pinned) {
-        cache0.io_stage.reset();
-        if (use_pinned_e) cache0.io_stage_expert.reset();
-        cache0.io_stage.set(target_backend, inp_embed, embed, 0, embed_b);
-        cache0.io_stage.set(target_backend, kq_mask0, m0.data(), 0, mask0_b);
-        cache0.io_stage.set(target_backend, kq_mask1, m1.data(), 0, mask1_b);
-        cache0.io_stage.set(target_backend, pos_idx0, p0_arr, 0, pos_b);
-        cache0.io_stage.set(target_backend, pos_idx1, p1_arr, 0, pos_b);
+        ws.io_stage.reset();
+        if (use_pinned_e) ws.io_stage_expert.reset();
+        ws.io_stage.set(target_backend, ws.in_embed, embed, 0, embed_b);
+        if (ws.in_mask_all->buffer) {
+            ws.io_stage.set(target_backend, ws.in_mask_all, ws.scratch_mask.data(), 0, mask_b);
+        }
+        if (ws.in_pos_all->buffer) {
+            ws.io_stage.set(target_backend, ws.in_pos_all, ws.scratch_pos.data(), 0, pos_b);
+        }
+        if (ws.in_slot_ids->buffer) {
+            ws.io_stage.set(target_backend, ws.in_slot_ids, ws.scratch_slots.data(), 0, slots_b);
+        }
     } else {
-        ggml_backend_tensor_set(inp_embed, embed, 0, embed_b);
-        ggml_backend_tensor_set(kq_mask0, m0.data(), 0, mask0_b);
-        ggml_backend_tensor_set(kq_mask1, m1.data(), 0, mask1_b);
-        ggml_backend_tensor_set(pos_idx0, p0_arr, 0, pos_b);
-        ggml_backend_tensor_set(pos_idx1, p1_arr, 0, pos_b);
+        ggml_backend_tensor_set(ws.in_embed, embed, 0, embed_b);
+        if (ws.in_mask_all->buffer) {
+            ggml_backend_tensor_set(ws.in_mask_all, ws.scratch_mask.data(), 0, mask_b);
+        }
+        if (ws.in_pos_all->buffer) {
+            ggml_backend_tensor_set(ws.in_pos_all, ws.scratch_pos.data(), 0, pos_b);
+        }
+        if (ws.in_slot_ids->buffer) {
+            ggml_backend_tensor_set(ws.in_slot_ids, ws.scratch_slots.data(), 0, slots_b);
+        }
     }
 
-    const bool graph_safe = direct || split_cached;
+    const bool cached_run = (direct || split_cached);
     const ScopedCudaGraphOverrides graph_overrides(
-        /*disable_graphs=*/!graph_safe, /*mmvq_max_ncols=*/0,
-        /*skip_property_check=*/graph_safe && reuse,
+        /*disable_graphs=*/!cached_run, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/cached_run && reuse,
         /*ds4_mix_mmv_max_tokens=*/0, /*mmvq_batch_invariant=*/true,
         /*mmvq_invariant_max_ncols=*/std::max(8, T));
+
     ggml_status status = GGML_STATUS_FAILED;
     const void * pin_bt = nullptr, * pin_vt = nullptr, * pin_be = nullptr, * pin_ve = nullptr;
-    const void * pin_lt = nullptr, * pin_le = nullptr, * pin_h = nullptr;
+    const void * pin_h = nullptr;
+    std::vector<const void *> pin_lt_rows;
+    std::vector<const void *> pin_le_rows;
+    if (want_full && use_pinned) {
+        pin_lt_rows.assign((size_t) T, nullptr);
+        if (use_pinned_e && ws.out_logits_expert) {
+            pin_le_rows.assign((size_t) T, nullptr);
+        }
+    }
     if (direct && use_pinned) {
-        status = ggml_backend_graph_compute_async(target_backend, gf);
+        status = ggml_backend_graph_compute_async(target_backend, ws.gf);
         if (status == GGML_STATUS_SUCCESS) {
-            if (greedy_only) pin_bt = cache0.io_stage.get(target_backend, best_target, 0, sizeof(int32_t) * (size_t) T);
-            else pin_lt = cache0.io_stage.get(target_backend, logits, 0, logits_t_b);
-            pin_h = cache0.io_stage.get(target_backend, x, 0, hidden_b);
+            if (want_greedy) {
+                pin_bt = ws.io_stage.get(target_backend, ws.out_best, 0, sizeof(int32_t) * (size_t) T);
+            }
+            if (want_full) {
+                for (int r = 0; r < T; ++r) {
+                    if ((full_mask & (1u << r)) == 0) continue;
+                    pin_lt_rows[(size_t) r] = ws.io_stage.get(
+                        target_backend, ws.out_logits, (size_t) r * row_t_b, row_t_b);
+                }
+            }
+            if (want_hidden) {
+                pin_h = ws.io_stage.get(target_backend, ws.out_hidden, 0, hidden_b);
+            }
         }
         ggml_backend_synchronize(target_backend);
     } else if (split_cached && use_pinned) {
-        status = ggml_backend_sched_graph_compute_async(se->sched, gf);
+        status = ggml_backend_sched_graph_compute_async(ws.sched, ws.gf);
         if (status == GGML_STATUS_SUCCESS) {
-            if (greedy_only) {
-                pin_bt = cache0.io_stage.get(target_backend, best_target, 0, sizeof(int32_t) * (size_t) T);
-                if (best_val_target) pin_vt = cache0.io_stage.get(target_backend, best_val_target, 0, sizeof(float) * (size_t) T);
-                if (use_pinned_e && best_expert && best_val_expert) {
-                    pin_be = cache0.io_stage_expert.get(expert_backend, best_expert, 0, sizeof(int32_t) * (size_t) T);
-                    pin_ve = cache0.io_stage_expert.get(expert_backend, best_val_expert, 0, sizeof(float) * (size_t) T);
+            if (want_greedy) {
+                pin_bt = ws.io_stage.get(target_backend, ws.out_best, 0, sizeof(int32_t) * (size_t) T);
+                if (ws.out_best_val) {
+                    pin_vt = ws.io_stage.get(target_backend, ws.out_best_val, 0, sizeof(float) * (size_t) T);
                 }
-            } else {
-                pin_lt = cache0.io_stage.get(target_backend, logits, 0, logits_t_b);
-                if (use_pinned_e) pin_le = cache0.io_stage_expert.get(expert_backend, logits_expert, 0, logits_e_b);
+                if (use_pinned_e && ws.out_best_expert && ws.out_best_val_expert) {
+                    pin_be = ws.io_stage_expert.get(expert_backend, ws.out_best_expert, 0, sizeof(int32_t) * (size_t) T);
+                    pin_ve = ws.io_stage_expert.get(expert_backend, ws.out_best_val_expert, 0, sizeof(float) * (size_t) T);
+                }
             }
-            pin_h = cache0.io_stage.get(target_backend, x, 0, hidden_b);
+            if (want_full) {
+                for (int r = 0; r < T; ++r) {
+                    if ((full_mask & (1u << r)) == 0) continue;
+                    pin_lt_rows[(size_t) r] = ws.io_stage.get(
+                        target_backend, ws.out_logits, (size_t) r * row_t_b, row_t_b);
+                    if (!pin_le_rows.empty()) {
+                        pin_le_rows[(size_t) r] = ws.io_stage_expert.get(
+                            expert_backend, ws.out_logits_expert, (size_t) r * row_e_b, row_e_b);
+                    }
+                }
+            }
+            if (want_hidden) {
+                pin_h = ws.io_stage.get(target_backend, ws.out_hidden, 0, hidden_b);
+            }
         }
-        ggml_backend_sched_synchronize(se->sched);
+        ggml_backend_sched_synchronize(ws.sched);
     } else if (split_cached) {
-        status = ggml_backend_sched_graph_compute_async(se->sched, gf);
-        ggml_backend_sched_synchronize(se->sched);
+        status = ggml_backend_sched_graph_compute_async(ws.sched, ws.gf);
+        ggml_backend_sched_synchronize(ws.sched);
+    } else if (direct) {
+        status = ggml_backend_graph_compute(target_backend, ws.gf);
     } else {
-        status = direct ? ggml_backend_graph_compute(target_backend, gf)
-                        : ggml_backend_sched_graph_compute(sched, gf);
+        status = ggml_backend_sched_graph_compute(fallback_sched, ws.gf);
     }
+
     if (status != GGML_STATUS_SUCCESS) {
-        if (se) {
-            se->gf = nullptr;
-            se->direct = false;
-            se->split_cached = false;
+        if (!direct && !split_cached && fallback_sched) {
+            ggml_backend_sched_replan(fallback_sched);
+            ggml_backend_sched_reset(fallback_sched);
         }
-        set_last_error("nemochonk: batch2 graph compute failed");
+        free_nemochonk_batched_workspace(ws, target_backend, expert_backend);
+        set_last_error("nemochonk: batched graph compute failed");
         return false;
     }
     if (split_cached) {
@@ -2065,19 +2359,19 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
         }
     }
 
-    if (greedy_only) {
+    if (want_greedy) {
         std::vector<int32_t> id_t((size_t) T);
         if (pin_bt) std::memcpy(id_t.data(), pin_bt, sizeof(int32_t) * (size_t) T);
-        else ggml_backend_tensor_get(best_target, id_t.data(), 0, sizeof(int32_t) * (size_t) T);
-        if (best_expert && best_val_target && best_val_expert) {
+        else ggml_backend_tensor_get(ws.out_best, id_t.data(), 0, sizeof(int32_t) * (size_t) T);
+        if (ws.out_best_expert && ws.out_best_val && ws.out_best_val_expert) {
             std::vector<float> val_t((size_t) T), val_e((size_t) T);
             std::vector<int32_t> id_e((size_t) T);
             if (pin_vt) std::memcpy(val_t.data(), pin_vt, sizeof(float) * (size_t) T);
-            else ggml_backend_tensor_get(best_val_target, val_t.data(), 0, sizeof(float) * (size_t) T);
+            else ggml_backend_tensor_get(ws.out_best_val, val_t.data(), 0, sizeof(float) * (size_t) T);
             if (pin_be) std::memcpy(id_e.data(), pin_be, sizeof(int32_t) * (size_t) T);
-            else ggml_backend_tensor_get(best_expert, id_e.data(), 0, sizeof(int32_t) * (size_t) T);
+            else ggml_backend_tensor_get(ws.out_best_expert, id_e.data(), 0, sizeof(int32_t) * (size_t) T);
             if (pin_ve) std::memcpy(val_e.data(), pin_ve, sizeof(float) * (size_t) T);
-            else ggml_backend_tensor_get(best_val_expert, val_e.data(), 0, sizeof(float) * (size_t) T);
+            else ggml_backend_tensor_get(ws.out_best_val_expert, val_e.data(), 0, sizeof(float) * (size_t) T);
             for (int r = 0; r < T; ++r) {
                 out_greedy_tok[r] = (val_e[(size_t) r] > val_t[(size_t) r])
                     ? (w.vocab_target + id_e[(size_t) r]) : id_t[(size_t) r];
@@ -2085,35 +2379,98 @@ bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
         } else {
             std::memcpy(out_greedy_tok, id_t.data(), sizeof(int32_t) * (size_t) T);
         }
-        out_logits.clear();
-    } else if (logits_expert) {
-        out_logits.resize((size_t) w.n_vocab * (size_t) T);
-        const size_t vt = (size_t) w.vocab_target, ve = (size_t) w.vocab_expert;
-        std::vector<float> tmp_t(vt * (size_t) T), tmp_e(ve * (size_t) T);
-        if (pin_lt) std::memcpy(tmp_t.data(), pin_lt, logits_t_b);
-        else ggml_backend_tensor_get(logits, tmp_t.data(), 0, logits_t_b);
-        if (pin_le) std::memcpy(tmp_e.data(), pin_le, logits_e_b);
-        else ggml_backend_tensor_get(logits_expert, tmp_e.data(), 0, logits_e_b);
-        for (size_t r = 0; r < (size_t) T; ++r) {
-            std::memcpy(out_logits.data() + r * (size_t) w.n_vocab, tmp_t.data() + r * vt, vt * sizeof(float));
-            std::memcpy(out_logits.data() + r * (size_t) w.n_vocab + vt, tmp_e.data() + r * ve, ve * sizeof(float));
+    }
+    if (want_full) {
+        out_logits.resize((size_t) w.n_vocab * (size_t) n_logit_rows);
+        size_t dst_row = 0;
+        for (int r = 0; r < T; ++r) {
+            if ((full_mask & (1u << r)) == 0) continue;
+            float * dst = out_logits.data() + dst_row * (size_t) w.n_vocab;
+            const void * pin_lt = !pin_lt_rows.empty() ? pin_lt_rows[(size_t) r] : nullptr;
+            if (pin_lt) {
+                std::memcpy(dst, pin_lt, row_t_b);
+            } else {
+                ggml_backend_tensor_get(ws.out_logits, dst, (size_t) r * row_t_b, row_t_b);
+            }
+            if (ws.out_logits_expert) {
+                const void * pin_le = !pin_le_rows.empty() ? pin_le_rows[(size_t) r] : nullptr;
+                if (pin_le) {
+                    std::memcpy(dst + vt, pin_le, row_e_b);
+                } else {
+                    ggml_backend_tensor_get(ws.out_logits_expert, dst + vt, (size_t) r * row_e_b, row_e_b);
+                }
+            }
+            ++dst_row;
         }
     } else {
-        out_logits.resize((size_t) w.n_vocab * (size_t) T);
-        if (pin_lt) std::memcpy(out_logits.data(), pin_lt, logits_t_b);
-        else ggml_backend_tensor_get(logits, out_logits.data(), 0, logits_t_b);
+        out_logits.clear();
     }
-    out_hidden.resize((size_t) w.n_embd * (size_t) T);
-    if (pin_h) std::memcpy(out_hidden.data(), pin_h, hidden_b);
-    else ggml_backend_tensor_get(x, out_hidden.data(), 0, hidden_b);
+    if (want_hidden) {
+        out_hidden.resize((size_t) w.n_embd * (size_t) T);
+        if (pin_h) std::memcpy(out_hidden.data(), pin_h, hidden_b);
+        else ggml_backend_tensor_get(ws.out_hidden, out_hidden.data(), 0, hidden_b);
+    } else {
+        out_hidden.clear();
+    }
 
     if (nemochonk_profile_enabled()) {
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_p0).count();
-        std::fprintf(stderr, "[nemochonk-profile] batch2 T=%d reuse=%d total=%.2f ms\n",
-                     T, (int) reuse, ms);
+        std::fprintf(stderr, "[nemochonk-profile] batch B=%d R=%d T=%d verify=%d reuse=%d total=%.2f ms\n",
+                     B, R, T, (int) verify, (int) reuse, ms);
     }
     return true;
+}
+
+}  // namespace
+
+bool nemochonk_graph_decode_batch(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t fallback_sched,
+                                  const NemoChonkWeights & w,
+                                  const NemochonkSlotStates & slot_states,
+                                  NemochonkCache * const * caches,
+                                  const int * slot_ids,
+                                  const int * positions,
+                                  int n_slots,
+                                  const float * embed,
+                                  bool want_hidden,
+                                  uint32_t logits_row_mask,
+                                  NemochonkBatchedWorkspace & ws,
+                                  std::vector<float> & out_logits,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok,
+                                  bool * out_alloc_failed) {
+    return nemochonk_graph_batch_run(target_backend, expert_backend, fallback_sched,
+                                     w, slot_states, caches, slot_ids, positions,
+                                     n_slots, /*n_per_slot=*/1,
+                                     embed, want_hidden, logits_row_mask,
+                                     /*verify=*/false, ws, out_logits, out_hidden,
+                                     out_greedy_tok, out_alloc_failed);
+}
+
+bool nemochonk_graph_verify_batch(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t fallback_sched,
+                                  const NemoChonkWeights & w,
+                                  const NemochonkSlotStates & slot_states,
+                                  NemochonkCache * const * caches,
+                                  const int * slot_ids,
+                                  const int * positions,
+                                  int n_slots,
+                                  int n_per_slot,
+                                  const float * embed,
+                                  NemochonkBatchedWorkspace & ws,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok,
+                                  bool * out_alloc_failed) {
+    std::vector<float> unused_logits;
+    return nemochonk_graph_batch_run(target_backend, expert_backend, fallback_sched,
+                                     w, slot_states, caches, slot_ids, positions,
+                                     n_slots, n_per_slot,
+                                     embed, /*want_hidden=*/true, /*logits_row_mask=*/0,
+                                     /*verify=*/true, ws, unused_logits, out_hidden,
+                                     out_greedy_tok, out_alloc_failed);
 }
 
 bool nemochonk_mtp_kv_update(ggml_backend_t target_backend,

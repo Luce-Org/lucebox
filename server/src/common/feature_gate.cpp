@@ -405,9 +405,6 @@ std::string check_feature_compatibility(
             const bool is_inkling2 = arch_is_inkling2_family(arch);
             if (arch != "qwen4exp" && arch != "nemochonk" && !is_inkling2)
                 return "--max-concurrency requires --paged-attention";
-            if (arch == "nemochonk" && args.max_concurrency > 2)
-                return "nemochonk full-cache concurrency supports at most 2 slots "
-                       "(--max-concurrency 1..2)";
             if (is_inkling2 && !args.draft_path.has_value())
                 return "inkling2 concurrent serving requires a 2DSD --draft";
             if (args.kv_pool_tokens != 0)

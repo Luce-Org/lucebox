@@ -1437,6 +1437,7 @@ private:
     std::unique_ptr<ResidencyOp> startup_release_;   // --swap-start released, nobody waits on it
     mutable std::mutex residency_info_mu_;
     nlohmann::json residency_info_;            // GET /v1/residency, refreshed by the serving thread
+    std::vector<size_t> last_residency_bytes_; // serving thread: tracks runtime workspace growth
     void handle_residency_request(SocketHandle fd, const std::string & method, const std::string & body);
     bool run_residency_op(ResidencyOp & op);          // client thread: queue it and wait
     void unlink_residency_op_locked(ResidencyOp ** link);   // queue_mu_ held: takes *link out of the queue
@@ -1448,8 +1449,12 @@ private:
     void service_residency_ops(bool releases_only = false);
     bool ensure_resident(std::string & error);        // serving thread
     bool residency_release(const std::vector<int> & gpus, std::string & error);  // serving thread
+    void publish_residency_snapshot(const ModelBackend::Residency & r,
+                                    const char * last_event, double seconds,
+                                    const std::string & error);
     void refresh_residency(const char * last_event = nullptr, double seconds = 0.0,
                            const std::string & error = std::string());
+    void refresh_residency_bytes();                   // serving thread: publish byte changes without rebudgeting
     bool residency_blocks_admission_locked() const {  // queue_mu_ held
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }

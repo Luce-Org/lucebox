@@ -29,28 +29,61 @@ bool is_gpu_greedy_sampler(const SamplerCfg & cfg) {
 
 }  // namespace
 
-NemochonkBatchEngine::NemochonkBatchEngine(NemochonkBackend & backend, int max_slots)
-    : owner_(backend), slot_count_(std::clamp(max_slots, 1, kSlots)) {}
+int NemochonkBatchEngine::active_slots() const {
+    return std::min({n_slots_, (int) slots_.size(), 1 + (int) extra_caches_.size()});
+}
+
+int NemochonkBatchEngine::cache_count() const {
+    return owner_.cache_.buf ? 1 + (int) extra_caches_.size() : 0;
+}
+
+const NemochonkCache & NemochonkBatchEngine::cache_at(int i) const {
+    return i == 0 ? owner_.cache_ : extra_caches_.at((size_t) (i - 1));
+}
 
 int NemochonkBatchEngine::pick_slot(const std::vector<int32_t> & prompt,
                                     int restore_tokens) const {
-    const int active_slots = cache1_ready_ ? slot_count_ : 1;
-    IdleSlotCandidate candidates[kSlots];
-    for (int i = 0; i < active_slots; ++i) {
-        candidates[i].occupied = slots_[i].occupied;
+    const int n = std::min(active_slots(), LUCE_MAX_CONCURRENCY);
+    IdleSlotCandidate candidates[LUCE_MAX_CONCURRENCY];
+    for (int i = 0; i < n; ++i) {
+        const Slot & s = slots_[(size_t) i];
+        candidates[i].occupied = s.occupied;
         candidates[i].committed_tokens =
-            slots_[i].last_had_images ? nullptr : &slots_[i].last_committed_tokens;
-        candidates[i].last_used_seq = slots_[i].last_used_seq;
+            s.last_had_images ? nullptr : &s.last_committed_tokens;
+        candidates[i].last_used_seq = s.last_used_seq;
     }
-    return select_idle_slot(candidates, active_slots, prompt, restore_tokens);
+    const int picked = select_idle_slot(candidates, n, prompt, restore_tokens);
+    if (picked < 0) return -1;
+    // When only a subset of slots carry MTP caches, preserve any L1 prefix hit
+    // across all slots, but prefer an idle MTP-capable slot (empty or warm)
+    // over a non-MTP slot when no slot holds a reusable prefix.
+    const int mtp_n = std::min(n_mtp_slots_, n);
+    if (mtp_n > 0 && mtp_n < n && picked >= mtp_n) {
+        bool picked_has_prefix_hit = false;
+        if (restore_tokens > 0 && static_cast<size_t>(restore_tokens) < prompt.size() &&
+            candidates[picked].committed_tokens &&
+            candidates[picked].committed_tokens->size() >= static_cast<size_t>(restore_tokens)) {
+            picked_has_prefix_hit = std::equal(
+                prompt.begin(), prompt.begin() + restore_tokens,
+                candidates[picked].committed_tokens->begin());
+        }
+        if (!picked_has_prefix_hit) {
+            const int mtp_pick = select_idle_slot(candidates, mtp_n, prompt, /*restore_tokens=*/0);
+            if (mtp_pick >= 0) return mtp_pick;
+        }
+    }
+    return picked;
 }
 
 bool NemochonkBatchEngine::checkpoint_active(const NemochonkSnapshot & s) const {
     return (s.ctx != nullptr && s.buf != nullptr) || s.deferred;
 }
 
+NemochonkBatchEngine::NemochonkBatchEngine(NemochonkBackend & backend)
+    : owner_(backend), slots_(1), spec_arbiter_(1) {}
 NemochonkBatchEngine::~NemochonkBatchEngine() {
     transfer_.release();
+    clear_stable_graphs();
     clear_nemochonk_stable_graphs(owner_.cache_, owner_.backend_, owner_.expert_backend_);
     for (int i = 0; i < kPrefixCheckpoints; ++i) {
         NemochonkSnapshot & snap = owner_.snapshots_[i];
@@ -58,10 +91,10 @@ NemochonkBatchEngine::~NemochonkBatchEngine() {
             free_nemochonk_snapshot(snap);
         }
     }
-    if (cache1_ready_) {
-        free_nemochonk_cache(cache1_, owner_.expert_backend_);
-        cache1_ready_ = false;
+    for (NemochonkCache & c : extra_caches_) {
+        if (c.buf) free_nemochonk_cache(c, owner_.expert_backend_);
     }
+    extra_caches_.clear();
     if (prefix_layout_cache_.ctx) {
         ggml_free(prefix_layout_cache_.ctx);
         prefix_layout_cache_.ctx = nullptr;
@@ -69,16 +102,23 @@ NemochonkBatchEngine::~NemochonkBatchEngine() {
 }
 
 void NemochonkBatchEngine::clear_stable_graphs() {
-    if (cache1_ready_) {
-        clear_nemochonk_stable_graphs(cache1_, owner_.backend_, owner_.expert_backend_);
+    for (NemochonkCache & c : extra_caches_) {
+        if (c.buf) {
+            clear_nemochonk_stable_graphs(c, owner_.backend_, owner_.expert_backend_);
+        }
     }
+    for (NemochonkBatchedWorkspace & ws : batched_ws_) {
+        free_nemochonk_batched_workspace(ws, owner_.backend_, owner_.expert_backend_);
+    }
+    batched_ws_.clear();
+    ws_use_seq_ = 0;
 }
 
 void NemochonkBatchEngine::invalidate_live_slots() {
-    const int active_slots = cache1_ready_ ? slot_count_ : 1;
-    for (int i = 0; i < active_slots; ++i) {
-        flush_deferred_slot(i);
-        Slot & s = slots_[i];
+    const int n = active_slots();
+    for (int i = 0; i < n; ++i) {
+        flush_or_drop_deferred_slot(i);
+        Slot & s = slots_[(size_t) i];
         s.last_committed_tokens.clear();
         s.last_mtp_ok = false;
         s.last_pending_h.clear();
@@ -90,45 +130,16 @@ void NemochonkBatchEngine::invalidate_live_slots() {
 }
 
 bool NemochonkBatchEngine::clear_idle_slot(int slot) {
-    const int active_slots = cache1_ready_ ? slot_count_ : 1;
-    if (slot < 0 || slot >= active_slots || slots_[slot].occupied) return false;
-    const int cp_idx = slots_[slot].deferred_checkpoint;
-    if (cp_idx >= 0) {
-        if (cp_idx >= kPrefixCheckpoints) return false;
-        NemochonkSnapshot & snap = owner_.snapshots_[cp_idx];
-        if (snap.deferred && snap.live_slot == slot) {
-            const int tokens = snap.cur_pos;
-            NemochonkSnapshot tmp;
-            if (!save_checkpoint(slot, cp_idx, tmp, tokens, snap.tokens,
-                                 /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
-                free_nemochonk_snapshot(tmp);
-                return false;
-            }
-            std::vector<int32_t> saved_tokens = std::move(snap.tokens);
-            slots_[slot].deferred_checkpoint = -1;
-            free_nemochonk_snapshot(snap);
-            std::swap(snap, tmp);
-            snap.tokens = std::move(saved_tokens);
-            snap.has_tokens = true;
-            snap.deferred = false;
-            snap.state_only = false;
-            snap.live_slot = -1;
-            snap.stored_bytes = nemochonk_snapshot_actual_bytes(snap);
-            std::fprintf(stderr,
-                "[nemochonk-pc] flushed deferred checkpoint=%d slot=%d tokens=%d bytes=%zu\n",
-                cp_idx + 1, slot, tokens, snap.stored_bytes);
-        } else if (!flush_deferred_slot(slot)) {
-            return false;
-        }
-    }
+    const int n = active_slots();
+    if (slot < 0 || slot >= n || slots_[(size_t) slot].occupied) return false;
+    if (!flush_deferred_slot(slot)) return false;
     reset_recurrent_only(slot);
     return true;
 }
 
 uint64_t NemochonkBatchEngine::host_state_bytes() const {
     uint64_t total = transfer_.allocated_bytes();
-    for (int i = 0; i < slot_count_; ++i) {
-        const Slot & s = slots_[i];
+    for (const Slot & s : slots_) {
         total += static_cast<uint64_t>(s.pending_h.capacity() * sizeof(float)) +
                  static_cast<uint64_t>(s.last_pending_h.capacity() * sizeof(float)) +
                  static_cast<uint64_t>(s.last_committed_tokens.capacity() * sizeof(int32_t));
@@ -138,13 +149,13 @@ uint64_t NemochonkBatchEngine::host_state_bytes() const {
 
 void NemochonkBatchEngine::append_live_slots(
         std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
-    const int active_slots = cache1_ready_ ? slot_count_ : 1;
-    for (int i = 0; i < active_slots; ++i) {
+    const int n = active_slots();
+    for (int i = 0; i < n; ++i) {
         const NemochonkCache & c = cache_of(i);
         if (!c.buf) continue;
         ModelBackend::MemoryReport::LiveSlot ls;
         ls.slot = i;
-        ls.busy = slots_[i].occupied;
+        ls.busy = slots_[(size_t) i].occupied;
         ls.tokens = c.cur_pos;
         ls.capacity_tokens = c.max_ctx;
         out.push_back(ls);
@@ -158,8 +169,47 @@ bool NemochonkBatchEngine::has_active_slots() const {
     return false;
 }
 
-size_t NemochonkBatchEngine::cache1_bytes() const {
-    return cache1_ready_ && cache1_.buf ? ggml_backend_buffer_get_size(cache1_.buf) : 0;
+size_t NemochonkBatchEngine::extra_caches_bytes() const {
+    size_t total = 0;
+    for (const NemochonkCache & c : extra_caches_) {
+        if (c.buf) total += ggml_backend_buffer_get_size(c.buf);
+        if (c.draft_short_buf) total += ggml_backend_buffer_get_size(c.draft_short_buf);
+    }
+    return total;
+}
+
+void NemochonkBatchEngine::graph_workspace_bytes(size_t & target_bytes,
+                                                 size_t & expert_bytes) const {
+    for (const NemochonkCache & c : extra_caches_) {
+        nemochonk_add_cache_graph_bytes(c, owner_.backend_, owner_.expert_backend_,
+                                        target_bytes, expert_bytes);
+    }
+    for (const NemochonkBatchedWorkspace & ws : batched_ws_) {
+        nemochonk_add_batched_workspace_bytes(ws, owner_.backend_, owner_.expert_backend_,
+                                              target_bytes, expert_bytes);
+    }
+}
+
+bool NemochonkBatchEngine::allocate_extra_caches(int max_ctx) {
+    if (n_slots_ <= 1) return true;
+    extra_caches_.resize((size_t) (n_slots_ - 1));
+    for (int s = 1; s < n_slots_; ++s) {
+        const bool with_mtp = (s < n_mtp_slots_);
+        if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx,
+                                    extra_caches_[(size_t) (s - 1)],
+                                    with_mtp,
+                                    &owner_.slot_states_, s)) {
+            std::fprintf(stderr,
+                         "[nemochonk] slot %d cache allocation failed (max_ctx=%d with_mtp=%d)\n",
+                         s, max_ctx, with_mtp ? 1 : 0);
+            for (int j = s - 1; j >= 1; --j) {
+                free_nemochonk_cache(extra_caches_[(size_t) (j - 1)], owner_.expert_backend_);
+            }
+            extra_caches_.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 bool NemochonkBatchEngine::release_device_state(std::string & error) {
@@ -167,13 +217,16 @@ bool NemochonkBatchEngine::release_device_state(std::string & error) {
         error = "nemochonk: cannot release while concurrent slots are active";
         return false;
     }
-    flush_all_deferred_slots();
-    transfer_.release();
-    if (cache1_ready_) {
-        clear_nemochonk_stable_graphs(cache1_, owner_.backend_, owner_.expert_backend_);
-        free_nemochonk_cache(cache1_, owner_.expert_backend_);
-        cache1_ready_ = false;
+    if (!flush_all_deferred_slots()) {
+        error = "nemochonk: failed to flush deferred prefix checkpoints before release";
+        return false;
     }
+    transfer_.release();
+    clear_stable_graphs();
+    for (NemochonkCache & c : extra_caches_) {
+        if (c.buf) free_nemochonk_cache(c, owner_.expert_backend_);
+    }
+    extra_caches_.clear();
     for (Slot & s : slots_) {
         s.request_id = 0;
         s.prompt.clear();
@@ -200,27 +253,44 @@ bool NemochonkBatchEngine::release_device_state(std::string & error) {
 }
 
 bool NemochonkBatchEngine::reinstate_device_state() {
-    if (slot_count_ < 2) return true;
-    if (cache1_ready_) return true;
-    const int max_ctx = owner_.context_limit();
-    if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
-        std::fprintf(stderr, "[nemochonk] second slot cache reinstate failed (max_ctx=%d)\n", max_ctx);
-        return false;
+    if (n_slots_ <= 1) return true;
+    if ((int) extra_caches_.size() == n_slots_ - 1) {
+        bool all_ready = true;
+        for (const NemochonkCache & c : extra_caches_) {
+            if (!c.buf) { all_ready = false; break; }
+        }
+        if (all_ready) return true;
+        for (NemochonkCache & c : extra_caches_) {
+            if (c.buf) free_nemochonk_cache(c, owner_.expert_backend_);
+        }
+        extra_caches_.clear();
     }
-    cache1_ready_ = true;
-    return true;
+    return allocate_extra_caches(owner_.context_limit());
 }
 
-bool NemochonkBatchEngine::init() {
-    const int max_ctx = owner_.context_limit();
-    if (slot_count_ >= 2) {
-        if (!create_nemochonk_cache(owner_.backend_, owner_.w_, max_ctx, cache1_)) {
-            std::fprintf(stderr, "[nemochonk] second slot cache allocation failed (max_ctx=%d)\n", max_ctx);
-            return false;
-        }
-        cache1_ready_ = true;
+bool NemochonkBatchEngine::init(int n_slots, int n_mtp_slots) {
+    clear_stable_graphs();
+    for (NemochonkCache & c : extra_caches_) {
+        if (c.buf) free_nemochonk_cache(c, owner_.expert_backend_);
     }
-    const NemochonkCache & ref_cache = cache1_ready_ ? cache1_ : owner_.cache_;
+    extra_caches_.clear();
+
+    n_slots_ = std::clamp(n_slots, 1, LUCE_MAX_CONCURRENCY);
+    n_mtp_slots_ = std::clamp(n_mtp_slots, 0, n_slots_);
+    slots_.clear();
+    slots_.resize((size_t) n_slots_);
+    spec_arbiter_.resize(n_slots_);
+
+    const int max_ctx = owner_.context_limit();
+    if (n_slots_ > 1 && !allocate_extra_caches(max_ctx)) {
+        n_slots_ = 1;
+        n_mtp_slots_ = std::min(n_mtp_slots_, 1);
+        slots_.resize(1);
+        spec_arbiter_.resize(1);
+        return false;
+    }
+
+    const NemochonkCache & ref_cache = owner_.cache_;
     if (prefix_layout_cache_.ctx) {
         ggml_free(prefix_layout_cache_.ctx);
         prefix_layout_cache_ = NemochonkCache{};
@@ -237,6 +307,7 @@ bool NemochonkBatchEngine::init() {
             prefix_layout_cache_.n_layer = ref_cache.n_layer;
             prefix_layout_cache_.n_vocab = ref_cache.n_vocab;
             prefix_layout_cache_.n_embd = ref_cache.n_embd;
+            prefix_layout_cache_.model_has_mtp = ref_cache.model_has_mtp;
             prefix_layout_cache_.k.assign(ref_cache.n_layer, nullptr);
             prefix_layout_cache_.v.assign(ref_cache.n_layer, nullptr);
             prefix_layout_cache_.indexer_k.assign(ref_cache.n_layer, nullptr);
@@ -280,11 +351,11 @@ bool NemochonkBatchEngine::init() {
 }
 
 NemochonkCache & NemochonkBatchEngine::cache_of(int slot) {
-    return slot == 0 ? owner_.cache_ : cache1_;
+    return slot == 0 ? owner_.cache_ : extra_caches_.at((size_t) (slot - 1));
 }
 
 const NemochonkCache & NemochonkBatchEngine::cache_of(int slot) const {
-    return slot == 0 ? owner_.cache_ : cache1_;
+    return slot == 0 ? owner_.cache_ : extra_caches_.at((size_t) (slot - 1));
 }
 
 int NemochonkBatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
@@ -294,16 +365,17 @@ int NemochonkBatchEngine::checkpoint_index(PrefixStoreRef checkpoint) const {
 
 void NemochonkBatchEngine::clear_deferred_checkpoint_ref(int cp_idx) {
     if (cp_idx < 0 || cp_idx >= kPrefixCheckpoints) return;
-    for (int i = 0; i < slot_count_; ++i) {
-        if (slots_[i].deferred_checkpoint == cp_idx) {
-            slots_[i].deferred_checkpoint = -1;
+    const int n = (int) slots_.size();
+    for (int i = 0; i < n; ++i) {
+        if (slots_[(size_t) i].deferred_checkpoint == cp_idx) {
+            slots_[(size_t) i].deferred_checkpoint = -1;
         }
     }
 }
 
 void NemochonkBatchEngine::invalidate_slot_live_state(int slot) {
-    if (slot < 0 || slot >= slot_count_) return;
-    Slot & s = slots_[slot];
+    if (slot < 0 || slot >= active_slots()) return;
+    Slot & s = slots_[(size_t) slot];
     if (s.deferred_checkpoint >= 0 && s.deferred_checkpoint < kPrefixCheckpoints) {
         const int cp_idx = s.deferred_checkpoint;
         s.deferred_checkpoint = -1;
@@ -317,24 +389,28 @@ void NemochonkBatchEngine::invalidate_slot_live_state(int slot) {
 }
 
 bool NemochonkBatchEngine::flush_deferred_slot(int slot) {
-    if (slot < 0 || slot >= slot_count_) return true;
-    Slot & s = slots_[slot];
+    if (slot < 0 || slot >= active_slots()) return true;
+    Slot & s = slots_[(size_t) slot];
     const int index = s.deferred_checkpoint;
     if (index < 0) return true;
-    s.deferred_checkpoint = -1;
-    if (index >= kPrefixCheckpoints) return false;
-    NemochonkSnapshot & snap = owner_.snapshots_[index];
-    if (!snap.deferred || snap.live_slot != slot) return true;
-    const int tokens = snap.cur_pos;
-    std::vector<int32_t> saved_tokens = std::move(snap.tokens);
-    snap.live_slot = -1;
-    snap.deferred = false;
-    NemochonkSnapshot tmp;
-    if (!save_checkpoint(slot, index, tmp, tokens, saved_tokens,
-                         /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
-        free_nemochonk_snapshot(snap);
+    if (index >= kPrefixCheckpoints) {
+        s.deferred_checkpoint = -1;
         return false;
     }
+    NemochonkSnapshot & snap = owner_.snapshots_[index];
+    if (!snap.deferred || snap.live_slot != slot) {
+        s.deferred_checkpoint = -1;
+        return true;
+    }
+    const int tokens = snap.cur_pos;
+    NemochonkSnapshot tmp;
+    if (!save_checkpoint(slot, index, tmp, tokens, snap.tokens,
+                         /*logits=*/nullptr, /*n_vocab=*/0, /*state_only=*/false)) {
+        free_nemochonk_snapshot(tmp);
+        return false;
+    }
+    std::vector<int32_t> saved_tokens = std::move(snap.tokens);
+    s.deferred_checkpoint = -1;
     free_nemochonk_snapshot(snap);
     std::swap(snap, tmp);
     snap.tokens = std::move(saved_tokens);
@@ -349,11 +425,23 @@ bool NemochonkBatchEngine::flush_deferred_slot(int slot) {
     return true;
 }
 
-void NemochonkBatchEngine::flush_all_deferred_slots() {
-    const int active_slots = cache1_ready_ ? slot_count_ : 1;
-    for (int i = 0; i < active_slots; ++i) {
-        flush_deferred_slot(i);
+void NemochonkBatchEngine::flush_or_drop_deferred_slot(int slot) {
+    if (flush_deferred_slot(slot)) return;
+    if (slot < 0 || slot >= active_slots()) return;
+    Slot & s = slots_[(size_t) slot];
+    const int index = s.deferred_checkpoint;
+    s.deferred_checkpoint = -1;
+    if (index >= 0 && index < kPrefixCheckpoints) {
+        free_nemochonk_snapshot(owner_.snapshots_[index]);
     }
+}
+
+bool NemochonkBatchEngine::flush_all_deferred_slots() {
+    const int n = active_slots();
+    for (int i = 0; i < n; ++i) {
+        if (!flush_deferred_slot(i)) return false;
+    }
+    return true;
 }
 
 bool NemochonkBatchEngine::supports_prefix_store() const {
@@ -394,9 +482,9 @@ bool NemochonkBatchEngine::prefix_checkpoint_restorable(PrefixStoreRef checkpoin
         return false;
     }
     if (snap.deferred) {
-        if (snap.live_slot < 0 || snap.live_slot >= slot_count_) return false;
-        if (snap.live_slot == 1 && !cache1_ready_) return false;
-        return slots_[snap.live_slot].deferred_checkpoint == index &&
+        if (snap.live_slot < 0 || snap.live_slot >= active_slots()) return false;
+        if (!cache_of(snap.live_slot).buf) return false;
+        return slots_[(size_t) snap.live_slot].deferred_checkpoint == index &&
                cache_of(snap.live_slot).cur_pos == snap.cur_pos;
     }
     return snap.ctx != nullptr && snap.buf != nullptr;
@@ -530,8 +618,8 @@ PrefixStoreEvent NemochonkBatchEngine::capture_inline_prefix(
             std::chrono::steady_clock::now() - started).count();
     };
     const int index = checkpoint_index(ticket.checkpoint);
-    if (!ticket.valid() || index < 0 || slot < 0 || slot >= slot_count_ ||
-        !slots_[slot].occupied) {
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= active_slots() ||
+        !slots_[(size_t) slot].occupied) {
         event.error = "invalid prefix capture boundary";
         event.elapsed_us = elapsed_us();
         return event;
@@ -594,7 +682,7 @@ PrefixStoreEvent NemochonkBatchEngine::capture_inline_prefix(
 
 bool NemochonkBatchEngine::arm_followup_capture(
         int slot, PrefixCaptureTicket ticket, int restored_tokens) {
-    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) return false;
+    if (slot < 0 || slot >= active_slots() || !slots_[(size_t) slot].occupied) return false;
     if (!ticket.valid() || checkpoint_index(ticket.checkpoint) < 0) return false;
     Slot & s = slots_[slot];
     if (s.has_images && (s.first_image_begin <= 0 ||
@@ -612,6 +700,13 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
     AdmitResult result;
+    if (owner_.held_ != NemochonkBackend::Held::all ||
+        !owner_.cache_.buf || active_slots() < n_slots_ ||
+        (n_slots_ > 1 && !owner_.slot_states_.buf)) {
+        result.status = AdmitResult::Status::failed;
+        result.error = "nemochonk model is released";
+        return result;
+    }
     const int index = plan.restore.valid() ? checkpoint_index(plan.restore) : -1;
     const bool prefix_ok = index >= 0 && plan.restore.tokens > 0 &&
         plan.restore.tokens < (int) prompt.size() &&
@@ -624,7 +719,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
     const int slot = pick_slot(prompt, restore_tokens);
     if (slot < 0) {
         result.status = AdmitResult::Status::busy;
-        result.error = slot_count_ == 1 ? "the NemoChonk slot is busy" : "both NemoChonk slots are busy";
+        result.error = "all NemoChonk slots are busy";
         return result;
     }
     if (prompt.empty()) {
@@ -667,7 +762,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
     NemochonkCache & cache = cache_of(slot);
 
     if (!plan.restore.valid()) {
-        flush_deferred_slot(slot);
+        flush_or_drop_deferred_slot(slot);
         reset_recurrent_only(slot);
         init_slot(slot);
         s.mtp_ok = owner_.w_.mtp.present && cache.mtp_k &&
@@ -706,7 +801,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
             s.deferred_checkpoint = -1;
             free_nemochonk_snapshot(owner_.snapshots_[index]);
         } else if (s.deferred_checkpoint >= 0) {
-            flush_deferred_slot(slot);
+            flush_or_drop_deferred_slot(slot);
         }
         init_slot(slot);
         s.prefill_pos = plan.restore.tokens;
@@ -727,12 +822,12 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
             (unsigned long long) plan.restore.id, slot, plan.restore.tokens);
     } else if (fast_b) {
         if (s.deferred_checkpoint >= 0 && s.deferred_checkpoint != index) {
-            flush_deferred_slot(slot);
+            flush_or_drop_deferred_slot(slot);
         }
         NemochonkSnapshot & cp = owner_.snapshots_[index];
         bool donor_ok = true;
         if (cp.deferred) {
-            donor_ok = cp.live_slot >= 0 && cp.live_slot < slot_count_ &&
+            donor_ok = cp.live_slot >= 0 && cp.live_slot < active_slots() &&
                        flush_deferred_slot(cp.live_slot);
         }
         if (donor_ok && !cp.deferred) {
@@ -757,11 +852,11 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
             }
         }
     } else if (prefix_ok) {
-        flush_deferred_slot(slot);
+        flush_or_drop_deferred_slot(slot);
         NemochonkSnapshot & cp = owner_.snapshots_[index];
         bool donor_ok = true;
         if (cp.deferred) {
-            donor_ok = cp.live_slot >= 0 && cp.live_slot < slot_count_ &&
+            donor_ok = cp.live_slot >= 0 && cp.live_slot < active_slots() &&
                        flush_deferred_slot(cp.live_slot);
         }
         const NemochonkSnapshot * kv_source = nullptr;
@@ -769,7 +864,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
             const int kv_index = checkpoint_index(plan.restore_kv);
             if (kv_index >= 0 && kv_index != index) {
                 NemochonkSnapshot & kv_cp = owner_.snapshots_[kv_index];
-                if (kv_cp.deferred && kv_cp.live_slot >= 0 && kv_cp.live_slot < slot_count_) {
+                if (kv_cp.deferred && kv_cp.live_slot >= 0 && kv_cp.live_slot < active_slots()) {
                     flush_deferred_slot(kv_cp.live_slot);
                 }
                 const bool kv_tokens_ok = !cp.has_tokens || !kv_cp.has_tokens ||
@@ -809,7 +904,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
 
     if (!restored) {
         if (plan.restore.valid()) discard_prefix_store(plan.restore);
-        flush_deferred_slot(slot);
+        flush_or_drop_deferred_slot(slot);
         reset_recurrent_only(slot);
         init_slot(slot);
         s.mtp_ok = owner_.w_.mtp.present && cache.mtp_k &&
@@ -829,7 +924,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_with_prefix(
 
 bool NemochonkBatchEngine::slot_committed_history(
         int slot, std::vector<int32_t> & out) const {
-    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) return false;
+    if (slot < 0 || slot >= active_slots() || !slots_[(size_t) slot].occupied) return false;
     const Slot & s = slots_[slot];
     if (s.has_images) return false;
     const size_t committed_gen = s.history.empty() ? 0 : s.history.size() - 1;
@@ -853,8 +948,8 @@ PrefixStoreEvent NemochonkBatchEngine::capture_slot_prefix(
             std::chrono::steady_clock::now() - started).count();
     };
     const int index = checkpoint_index(ticket.checkpoint);
-    if (!ticket.valid() || index < 0 || slot < 0 || slot >= slot_count_ ||
-        !slots_[slot].occupied) {
+    if (!ticket.valid() || index < 0 || slot < 0 || slot >= active_slots() ||
+        !slots_[(size_t) slot].occupied) {
         event.error = "invalid prefix capture";
         event.elapsed_us = elapsed_us();
         return event;
@@ -874,7 +969,7 @@ PrefixStoreEvent NemochonkBatchEngine::capture_slot_prefix(
     }
     if (slots_[slot].deferred_checkpoint >= 0 &&
         slots_[slot].deferred_checkpoint != index) {
-        flush_deferred_slot(slot);
+        flush_or_drop_deferred_slot(slot);
     }
     NemochonkSnapshot & destination = owner_.snapshots_[index];
     if (destination.deferred && destination.live_slot >= 0 &&
@@ -952,7 +1047,7 @@ void NemochonkBatchEngine::reset_recurrent_only(int slot) {
 }
 
 void NemochonkBatchEngine::reset_slot_state(int slot) {
-    flush_deferred_slot(slot);
+    flush_or_drop_deferred_slot(slot);
     Slot & s = slots_[slot];
     s.request_id = 0;
     s.prompt.clear();
@@ -1030,7 +1125,8 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
         const SamplerCfg & sampler) {
     AdmitResult result;
     if (owner_.held_ != NemochonkBackend::Held::all ||
-        (slot_count_ >= 2 && !cache1_ready_) || !owner_.cache_.buf) {
+        !owner_.cache_.buf || active_slots() < n_slots_ ||
+        (n_slots_ > 1 && !owner_.slot_states_.buf)) {
         result.status = AdmitResult::Status::failed;
         result.error = "nemochonk model is released";
         return result;
@@ -1038,7 +1134,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
     const int slot = pick_slot(prompt, /*restore_tokens=*/0);
     if (slot < 0) {
         result.status = AdmitResult::Status::busy;
-        result.error = slot_count_ == 1 ? "the NemoChonk slot is busy" : "both NemoChonk slots are busy";
+        result.error = "all NemoChonk slots are busy";
         return result;
     }
     if (prompt.empty()) {
@@ -1070,7 +1166,7 @@ BatchEngine::AdmitResult NemochonkBatchEngine::admit_impl(
 }
 
 void NemochonkBatchEngine::retire(int slot) {
-    if (slot < 0 || slot >= slot_count_) return;
+    if (slot < 0 || slot >= active_slots()) return;
     Slot & s = slots_[slot];
     NemochonkCache & cache = cache_of(slot);
     if (s.occupied) {
@@ -1109,8 +1205,9 @@ void NemochonkBatchEngine::retire(int slot) {
 }
 
 StepPlanLimits NemochonkBatchEngine::step_plan_limits(int decode_rows) const {
+    const int n = active_slots();
     const int granule = std::max(1, owner_.chunk_);
-    const int prefill_slots = slot_count_ - std::clamp(decode_rows, 0, slot_count_);
+    const int prefill_slots = n - std::clamp(decode_rows, 0, n);
     if (decode_rows > 0) {
         const int sequences = std::min(prefill_slots, 1);
         return {sequences, granule, sequences * granule, granule, 0.5, 2048};
@@ -1177,7 +1274,7 @@ bool NemochonkBatchEngine::rollback_slot(int slot, int total_rows, int retained_
 BatchEngine::PrefillOutput NemochonkBatchEngine::prefill_slot(int slot, int max_tokens) {
     PrefillOutput out;
     out.slot = slot;
-    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) {
+    if (slot < 0 || slot >= active_slots() || !slots_[(size_t) slot].occupied) {
         out.status = PrefillOutput::Status::failed;
         out.error = "invalid prefill slot";
         return out;
@@ -1694,7 +1791,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_slot(
         int slot, int32_t input_token, bool allow_spec) {
     DecodeOutput out;
     out.slot = slot;
-    if (slot < 0 || slot >= slot_count_ || !slots_[slot].occupied) {
+    if (slot < 0 || slot >= active_slots() || !slots_[(size_t) slot].occupied) {
         out.failed = true;
         out.error = "invalid decode slot";
         return out;
@@ -1719,47 +1816,331 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_slot(
     return decode_ar(slot, input_token);
 }
 
-NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
-        const StepInput & in0, const StepInput & in1,
-        DecodeOutput & out0, DecodeOutput & out1,
-        std::string & fatal_error) {
-    if (!cache1_ready_) return PairStatus::Ineligible;
-    if (owner_.w_.expert_mode == NemoChonkExpertMode::DynamicHotEP) return PairStatus::Ineligible;
-    const int k = std::min(owner_.mtp_depth_, NEMOCHONK_MTP_MAX_DEPTH);
+bool NemochonkBatchEngine::can_verify_mtp_batch(
+        const std::vector<StepInput> & inputs) const {
+    const int B = (int) inputs.size();
+    if (B < 2 || B > kMaxBatchedVerifySlots) return false;
+    if (!owner_.slot_states_.buf) return false;
+    if (owner_.w_.expert_mode == NemoChonkExpertMode::DynamicHotEP) return false;
+    if (!owner_.w_.mtp.present || owner_.mtp_depth_ <= 0 || owner_.w_.layers.empty()) return false;
+    const int k = std::min(owner_.mtp_depth_, 3);
     const int R = k + 1;
-    // Keep batched 2-slot verify within the 8-column batch-invariant ceiling (T = 2*R <= 8).
-    if (k <= 0 || R > 4 || !in0.allow_speculation || !in1.allow_speculation) return PairStatus::Ineligible;
-    if (in0.slot == in1.slot || in0.slot < 0 || in0.slot >= slot_count_ ||
-        in1.slot < 0 || in1.slot >= slot_count_) return PairStatus::Ineligible;
     for (const NemoChonkLayer & L : owner_.w_.layers) {
-        if (L.attn_kind == NemoChonkAttnKind::Recr && !L.fused_gdn) return PairStatus::Ineligible;
+        if (L.attn_kind == NemoChonkAttnKind::Recr && !L.fused_gdn) return false;
+    }
+    const int n = active_slots();
+    const int n_embd = owner_.w_.n_embd;
+    std::vector<uint8_t> seen((size_t) n, 0);
+    for (const StepInput & in : inputs) {
+        if (!in.allow_speculation || in.slot < 0 || in.slot >= n) return false;
+        if (seen[(size_t) in.slot]) return false;
+        seen[(size_t) in.slot] = 1;
+        const Slot & s = slots_[(size_t) in.slot];
+        if (!s.occupied || s.history.empty() || !s.mtp_ok) return false;
+        if (!is_gpu_greedy_sampler(s.sampler)) return false;
+        if ((int) s.pending_h.size() != n_embd) return false;
+        const NemochonkCache & c = cache_of(in.slot);
+        if (!c.mtp_k || !c.verify_rollback_ok) return false;
+        if (c.cur_pos + R > c.max_ctx ||
+            c.mtp_cur_pos + R > c.mtp_max_ctx ||
+            c.mtp_cur_pos != c.cur_pos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+NemochonkBatchedWorkspace & NemochonkBatchEngine::select_batched_workspace(
+        const NemochonkCache * const * caches, int n_slots,
+        int rows_per_slot, bool verify, bool want_hidden,
+        bool full_logits, bool need_greedy) {
+    NemochonkBatchedWorkspace * vacant = nullptr;
+    for (NemochonkBatchedWorkspace & ws : batched_ws_) {
+        if (!ws.ctx && ws.batch_slots == 0) {
+            if (!vacant) vacant = &ws;
+            continue;
+        }
+        if (ws.batch_slots != n_slots ||
+            ws.rows_per_slot != rows_per_slot ||
+            ws.verify != verify ||
+            ws.want_hidden != want_hidden ||
+            ws.full_logits != full_logits ||
+            ws.need_greedy != need_greedy ||
+            (int) ws.caches.size() != n_slots) {
+            continue;
+        }
+        bool same = true;
+        for (int i = 0; i < n_slots; ++i) {
+            if (ws.caches[(size_t) i] != caches[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            ws.last_use = ++ws_use_seq_;
+            return ws;
+        }
+    }
+    if (vacant) {
+        vacant->last_use = ++ws_use_seq_;
+        return *vacant;
+    }
+    const int ws_cap = std::max(1, nemochonk_batched_workspace_cap(n_slots_));
+    if ((int) batched_ws_.size() < ws_cap) {
+        batched_ws_.emplace_back();
+        NemochonkBatchedWorkspace & ws = batched_ws_.back();
+        ws.last_use = ++ws_use_seq_;
+        return ws;
+    }
+    size_t victim = 0;
+    for (size_t i = 1; i < batched_ws_.size(); ++i) {
+        if (batched_ws_[i].last_use < batched_ws_[victim].last_use) {
+            victim = i;
+        }
+    }
+    NemochonkBatchedWorkspace & ws = batched_ws_[victim];
+    free_nemochonk_batched_workspace(ws, owner_.backend_, owner_.expert_backend_);
+    ws.last_use = ++ws_use_seq_;
+    return ws;
+}
+
+bool NemochonkBatchEngine::reclaim_graph_workspaces_for_oom() {
+    bool any = !owner_.cache_.stable_ctxs.empty();
+    if (!any) {
+        for (const NemochonkCache & c : extra_caches_) {
+            if (!c.stable_ctxs.empty()) {
+                any = true;
+                break;
+            }
+        }
+    }
+    if (!any) {
+        for (const NemochonkBatchedWorkspace & ws : batched_ws_) {
+            if (ws.ctx || ws.gallocr || ws.sched) {
+                any = true;
+                break;
+            }
+        }
+    }
+    if (!any) return false;
+    if (owner_.cache_.buf) {
+        clear_nemochonk_stable_graphs(owner_.cache_, owner_.backend_, owner_.expert_backend_);
+    }
+    clear_stable_graphs();
+    if (owner_.backend_ && ggml_backend_is_cuda(owner_.backend_)) {
+        ggml_backend_cuda_trim_pool(owner_.backend_);
+    }
+    if (owner_.expert_backend_ && ggml_backend_is_cuda(owner_.expert_backend_)) {
+        ggml_backend_cuda_trim_pool(owner_.expert_backend_);
+    }
+    return true;
+}
+
+NemochonkBatchEngine::BatchStatus NemochonkBatchEngine::decode_ar_batch(
+        const std::vector<StepInput> & inputs,
+        bool record_arbiter_plain,
+        std::vector<DecodeOutput> & outputs,
+        std::string & fatal_error) {
+    const int B = (int) inputs.size();
+    const int n = active_slots();
+    if (B < 2 || B > n || !owner_.slot_states_.buf) return BatchStatus::Ineligible;
+    if (owner_.w_.expert_mode == NemoChonkExpertMode::DynamicHotEP) return BatchStatus::Ineligible;
+    for (const NemoChonkLayer & L : owner_.w_.layers) {
+        if (L.attn_kind == NemoChonkAttnKind::Recr && !L.fused_gdn) return BatchStatus::Ineligible;
     }
 
-    // Canonicalize order so slot 0 always maps to cache0 (owner_.cache_) and
-    // slot 1 always maps to cache1 (cache1_), preserving stable GPU graph addresses.
-    const bool swapped = (in0.slot == 1);
-    const StepInput & a_in = swapped ? in1 : in0;
-    const StepInput & b_in = swapped ? in0 : in1;
-    Slot & s0 = slots_[0];
-    Slot & s1 = slots_[1];
-    if (!s0.occupied || !s1.occupied || s0.history.empty() || s1.history.empty()) return PairStatus::Ineligible;
-    if (!s0.mtp_ok || !s1.mtp_ok) return PairStatus::Ineligible;
+    std::vector<uint8_t> seen((size_t) n, 0);
+    for (const StepInput & in : inputs) {
+        if (in.slot < 0 || in.slot >= n || seen[(size_t) in.slot]) return BatchStatus::Ineligible;
+        seen[(size_t) in.slot] = 1;
+        const Slot & s = slots_[(size_t) in.slot];
+        if (!s.occupied || s.history.empty()) return BatchStatus::Ineligible;
+        const NemochonkCache & c = cache_of(in.slot);
+        if (c.cur_pos + 1 > c.max_ctx) return BatchStatus::Ineligible;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Canonicalize order by slot ID ascending for higher LRU workspace hit rate.
+    std::vector<int> order((size_t) B);
+    for (int i = 0; i < B; ++i) order[(size_t) i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return inputs[(size_t) a].slot < inputs[(size_t) b].slot;
+    });
+
+    std::vector<int> slot_ids((size_t) B);
+    std::vector<int> positions((size_t) B);
+    std::vector<int32_t> tokens((size_t) B);
+    std::vector<NemochonkCache *> caches((size_t) B, nullptr);
+    bool any_greedy = false;
+    bool want_hidden = false;
+    uint32_t logits_row_mask = 0;
+    int n_sampled_rows = 0;
+    for (int i = 0; i < B; ++i) {
+        const StepInput & in = inputs[(size_t) order[(size_t) i]];
+        Slot & s = slots_[(size_t) in.slot];
+        NemochonkCache & c = cache_of(in.slot);
+        if (s.history.back() != in.token) s.history.back() = in.token;
+        slot_ids[(size_t) i] = in.slot;
+        positions[(size_t) i] = c.cur_pos;
+        tokens[(size_t) i] = in.token;
+        caches[(size_t) i] = &c;
+        const bool g = is_gpu_greedy_sampler(s.sampler);
+        any_greedy = any_greedy || g;
+        if (!g) {
+            logits_row_mask |= (1u << i);
+            ++n_sampled_rows;
+        }
+        if (c.mtp_k != nullptr && s.mtp_ok &&
+            c.mtp_cur_pos < c.mtp_max_ctx && c.mtp_cur_pos == c.cur_pos) {
+            want_hidden = true;
+        }
+    }
+
+    std::vector<float> embed;
+    if (!embed_tokens(tokens.data(), B, embed)) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
+        fatal_error = "embedding failed";
+        return BatchStatus::Fatal;
+    }
+
+    const bool need_full_logits = (logits_row_mask != 0);
+    std::vector<float> logits, hidden;
+    std::vector<int32_t> greedy_toks(any_greedy ? (size_t) B : 0, -1);
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        NemochonkBatchedWorkspace & ws = select_batched_workspace(
+            caches.data(), B, /*rows_per_slot=*/1, /*verify=*/false,
+            want_hidden, need_full_logits, any_greedy);
+        bool alloc_failed = false;
+        ok = nemochonk_graph_decode_batch(
+            owner_.backend_, owner_.expert_backend_, owner_.sched_,
+            owner_.w_, owner_.slot_states_,
+            caches.data(), slot_ids.data(), positions.data(),
+            B, embed.data(), want_hidden, logits_row_mask,
+            ws, logits, hidden,
+            any_greedy ? greedy_toks.data() : nullptr,
+            &alloc_failed);
+        if (ok) break;
+        if (attempt == 0 && alloc_failed && reclaim_graph_workspaces_for_oom()) {
+            continue;
+        }
+        break;
+    }
+    if (!ok) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
+        fatal_error = luce_last_error();
+        if (fatal_error.empty()) fatal_error = "nemochonk: batched AR decode failed";
+        return BatchStatus::Fatal;
+    }
+
+    const int vocab = owner_.w_.n_vocab;
     const int n_embd = owner_.w_.n_embd;
-    if ((int) s0.pending_h.size() != n_embd || (int) s1.pending_h.size() != n_embd) return PairStatus::Ineligible;
-    NemochonkCache & c0 = owner_.cache_;
-    NemochonkCache & c1 = cache1_;
-    if (!c0.mtp_k || !c1.mtp_k || !c0.verify_rollback_ok || !c1.verify_rollback_ok) return PairStatus::Ineligible;
-    const int pos0 = c0.cur_pos;
-    const int pos1 = c1.cur_pos;
-    if (pos0 + R > c0.max_ctx || pos0 + R > c0.mtp_max_ctx ||
-        pos1 + R > c1.max_ctx || pos1 + R > c1.mtp_max_ctx) return PairStatus::Ineligible;
-    if (!is_gpu_greedy_sampler(s0.sampler) || !is_gpu_greedy_sampler(s1.sampler)) return PairStatus::Ineligible;
+    if (need_full_logits && logits.size() != (size_t) n_sampled_rows * (size_t) vocab) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
+        fatal_error = "missing batched decode logits";
+        return BatchStatus::Fatal;
+    }
 
-    if (s0.history.back() != a_in.token) s0.history.back() = a_in.token;
-    if (s1.history.back() != b_in.token) s1.history.back() = b_in.token;
+    outputs.resize((size_t) B);
+    std::vector<float> old_hidden;
+    size_t sampled_idx = 0;
+    for (int i = 0; i < B; ++i) {
+        const int sl = slot_ids[(size_t) i];
+        const int pos = positions[(size_t) i];
+        Slot & s = slots_[(size_t) sl];
+        NemochonkCache & c = *caches[(size_t) i];
 
-    // Draft both slots (chained on GPU when tok_embd_gpu is resident).
-    std::vector<int32_t> dr0((size_t) k), dr1((size_t) k);
+        if (c.mtp_k != nullptr && s.mtp_ok) {
+            if (want_hidden &&
+                c.mtp_cur_pos == pos &&
+                pos + 1 <= c.mtp_max_ctx &&
+                hidden.size() >= (size_t) (i + 1) * (size_t) n_embd) {
+                old_hidden.assign((size_t) n_embd, 0.0f);
+                if ((int) s.pending_h.size() == n_embd) {
+                    std::memcpy(old_hidden.data(), s.pending_h.data(),
+                                sizeof(float) * (size_t) n_embd);
+                }
+                if (!nemochonk_mtp_kv_update(owner_.backend_, owner_.expert_backend_,
+                                             owner_.kv_sched_, owner_.w_, c,
+                                             pos, 1,
+                                             embed.data() + (size_t) i * (size_t) n_embd,
+                                             old_hidden.data())) {
+                    s.mtp_ok = false;
+                    s.pending_h.clear();
+                    c.mtp_cur_pos = 0;
+                } else {
+                    c.mtp_cur_pos = pos + 1;
+                    s.pending_h.assign(
+                        hidden.begin() + (size_t) i * (size_t) n_embd,
+                        hidden.begin() + (size_t) (i + 1) * (size_t) n_embd);
+                }
+            } else {
+                s.mtp_ok = false;
+                s.pending_h.clear();
+                c.mtp_cur_pos = 0;
+            }
+        }
+
+        c.cur_pos = pos + 1;
+        int32_t tok = -1;
+        if (is_gpu_greedy_sampler(s.sampler)) {
+            if (!any_greedy || greedy_toks[(size_t) i] < 0) {
+                for (int bad : slot_ids) invalidate_slot_live_state(bad);
+                fatal_error = "missing greedy decode token";
+                return BatchStatus::Fatal;
+            }
+            tok = greedy_toks[(size_t) i];
+        } else if (need_full_logits) {
+            tok = sample_logits(logits.data() + sampled_idx * (size_t) vocab, vocab,
+                                s.sampler, s.history, s.rng);
+            ++sampled_idx;
+        } else {
+            for (int bad : slot_ids) invalidate_slot_live_state(bad);
+            fatal_error = "missing decode logits";
+            return BatchStatus::Fatal;
+        }
+        s.history.push_back(tok);
+        s.pending = tok;
+        nemochonk_draft_shortlist_observe(c, owner_.w_, &tok, 1);
+        DecodeOutput dout;
+        dout.slot = sl;
+        dout.token = tok;
+        outputs[(size_t) order[(size_t) i]] = std::move(dout);
+    }
+
+    if (record_arbiter_plain) {
+        const double elapsed_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        spec_arbiter_.record(B, false, (double) B, elapsed_s);
+    }
+    return BatchStatus::Ok;
+}
+
+NemochonkBatchEngine::BatchStatus NemochonkBatchEngine::decode_mtp_batch(
+        const std::vector<StepInput> & inputs,
+        std::vector<DecodeOutput> & outputs,
+        std::string & fatal_error) {
+    if (!can_verify_mtp_batch(inputs)) return BatchStatus::Ineligible;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int B = (int) inputs.size();
+    const int k = std::min(owner_.mtp_depth_, 3);
+    const int R = k + 1;
+    const int n_embd = owner_.w_.n_embd;
+
+    // Canonicalize order by slot ID ascending for higher LRU workspace hit rate.
+    std::vector<int> order((size_t) B);
+    for (int i = 0; i < B; ++i) order[(size_t) i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return inputs[(size_t) a].slot < inputs[(size_t) b].slot;
+    });
+
+    std::vector<int> slot_ids((size_t) B);
+    std::vector<int> positions((size_t) B);
+    std::vector<NemochonkCache *> caches((size_t) B, nullptr);
+    std::vector<std::vector<int32_t>> drafts((size_t) B, std::vector<int32_t>((size_t) k));
+
     auto run_draft = [&](NemochonkCache & ca, Slot & s, int pos, int32_t tok,
                          std::vector<int32_t> & dr) -> bool {
         if (owner_.w_.tok_embd_gpu && owner_.w_.mtp.layer.expert_on_target) {
@@ -1777,50 +2158,94 @@ NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
             d_h.clear();
             if (!nemochonk_mtp_draft(owner_.backend_, owner_.expert_backend_,
                                      owner_.draft_sched_, owner_.w_, ca,
-                                     pos + i, eb.data(), cur_h.data(), best, d_h)) return false;
+                                     pos + i, eb.data(), cur_h.data(), best, d_h)) {
+                return false;
+            }
             dr[(size_t) i] = best;
             feed = best;
             cur_h.swap(d_h);
         }
         return true;
     };
-    if (!run_draft(c0, s0, pos0, a_in.token, dr0) || !run_draft(c1, s1, pos1, b_in.token, dr1)) {
-        // Pre-commit draft failure: committed cache/positions are untouched;
-        // let solo decode_slot handle per-slot fallback to AR cleanly.
-        return PairStatus::Ineligible;
+
+    for (int b = 0; b < B; ++b) {
+        const StepInput & in = inputs[(size_t) order[(size_t) b]];
+        Slot & s = slots_[(size_t) in.slot];
+        NemochonkCache & c = cache_of(in.slot);
+        if (s.history.back() != in.token) s.history.back() = in.token;
+        slot_ids[(size_t) b] = in.slot;
+        positions[(size_t) b] = c.cur_pos;
+        caches[(size_t) b] = &c;
+        if (!run_draft(c, s, c.cur_pos, in.token, drafts[(size_t) b])) {
+            // Disable MTP on the failing slot so subsequent batched decode steps
+            // do not repeatedly re-enter decode_mtp_batch and fail on the same slot.
+            s.mtp_ok = false;
+            s.pending_h.clear();
+            c.mtp_cur_pos = 0;
+            return BatchStatus::Ineligible;
+        }
     }
 
-    std::vector<int32_t> vt((size_t) (2 * R));
-    vt[0] = a_in.token;
-    for (int i = 0; i < k; ++i) vt[(size_t) (1 + i)] = dr0[(size_t) i];
-    vt[(size_t) R] = b_in.token;
-    for (int i = 0; i < k; ++i) vt[(size_t) (R + 1 + i)] = dr1[(size_t) i];
+    std::vector<int32_t> vt((size_t) (B * R));
+    for (int b = 0; b < B; ++b) {
+        const StepInput & in = inputs[(size_t) order[(size_t) b]];
+        vt[(size_t) (b * R)] = in.token;
+        for (int i = 0; i < k; ++i) {
+            vt[(size_t) (b * R + 1 + i)] = drafts[(size_t) b][(size_t) i];
+        }
+    }
+
     std::vector<float> v_embed;
-    if (!embed_tokens(vt.data(), 2 * R, v_embed)) {
-        invalidate_slot_live_state(0);
-        invalidate_slot_live_state(1);
+    if (!embed_tokens(vt.data(), B * R, v_embed)) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
         fatal_error = "embedding failed";
-        return PairStatus::Fatal;
+        return BatchStatus::Fatal;
     }
 
-    std::vector<float> v_logits, v_hidden;
-    std::vector<int32_t> greedy_toks((size_t) (2 * R), -1);
-    if (!nemochonk_graph_verify_batch2(owner_.backend_, owner_.expert_backend_,
-                                       owner_.sched_, owner_.w_, c0, c1,
-                                       pos0, pos1, R, v_embed.data(),
-                                       v_logits, v_hidden, greedy_toks.data())) {
-        invalidate_slot_live_state(0);
-        invalidate_slot_live_state(1);
+    std::vector<float> v_hidden;
+    std::vector<int32_t> greedy_toks((size_t) (B * R), -1);
+    bool ok = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        NemochonkBatchedWorkspace & ws = select_batched_workspace(
+            caches.data(), B, R, /*verify=*/true, /*want_hidden=*/true,
+            /*full_logits=*/false, /*need_greedy=*/true);
+        bool alloc_failed = false;
+        ok = nemochonk_graph_verify_batch(
+            owner_.backend_, owner_.expert_backend_, owner_.sched_,
+            owner_.w_, owner_.slot_states_,
+            caches.data(), slot_ids.data(), positions.data(),
+            B, R, v_embed.data(),
+            ws, v_hidden, greedy_toks.data(),
+            &alloc_failed);
+        if (ok) break;
+        if (attempt == 0 && alloc_failed && reclaim_graph_workspaces_for_oom()) {
+            continue;
+        }
+        break;
+    }
+    if (!ok) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
         fatal_error = luce_last_error();
-        if (fatal_error.empty()) fatal_error = "nemochonk: batch2 verify failed";
-        return PairStatus::Fatal;
+        if (fatal_error.empty()) fatal_error = "nemochonk: batched verify failed";
+        return BatchStatus::Fatal;
     }
 
-    auto finish_slot = [&](int sl, NemochonkCache & ca, Slot & s, int pos,
-                           const std::vector<int32_t> & dr, int row_off,
-                           DecodeOutput & dout) -> bool {
-        dout = DecodeOutput{};
-        dout.slot = sl;
+    if (v_hidden.size() < (size_t) (B * R) * (size_t) n_embd) {
+        for (int sl : slot_ids) invalidate_slot_live_state(sl);
+        fatal_error = "missing batched verify hidden states";
+        return BatchStatus::Fatal;
+    }
+
+    outputs.resize((size_t) B);
+    long long emitted_total = 0;
+    for (int b = 0; b < B; ++b) {
+        const int sl = slot_ids[(size_t) b];
+        const int pos = positions[(size_t) b];
+        const int row_off = b * R;
+        NemochonkCache & ca = *caches[(size_t) b];
+        Slot & s = slots_[(size_t) sl];
+        const std::vector<int32_t> & dr = drafts[(size_t) b];
+
         std::vector<int32_t> new_tokens;
         new_tokens.reserve((size_t) R);
         int accepted = 0, j = 0;
@@ -1847,17 +2272,19 @@ NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
         }
         const int retained = j + 1;
         if (!rollback_slot(sl, R, retained)) {
-            fatal_error = "MTP batch2 verify rollback failed";
-            return false;
+            for (int bad : slot_ids) invalidate_slot_live_state(bad);
+            fatal_error = "MTP batched verify rollback failed";
+            return BatchStatus::Fatal;
         }
         for (int32_t tok : new_tokens) s.history.push_back(tok);
         bool catch_ok = true;
         if (retained > 1) {
-            catch_ok = nemochonk_mtp_kv_update(owner_.backend_, owner_.expert_backend_,
-                                               owner_.kv_sched_, owner_.w_, ca,
-                                               pos + 1, retained - 1,
-                                               v_embed.data() + (size_t) (row_off + 1) * (size_t) n_embd,
-                                               v_hidden.data() + (size_t) row_off * (size_t) n_embd);
+            catch_ok = nemochonk_mtp_kv_update(
+                owner_.backend_, owner_.expert_backend_,
+                owner_.kv_sched_, owner_.w_, ca,
+                pos + 1, retained - 1,
+                v_embed.data() + (size_t) (row_off + 1) * (size_t) n_embd,
+                v_hidden.data() + (size_t) row_off * (size_t) n_embd);
         }
         if (!catch_ok) {
             s.mtp_ok = false;
@@ -1865,31 +2292,30 @@ NemochonkBatchEngine::PairStatus NemochonkBatchEngine::decode_mtp_pair(
             ca.mtp_cur_pos = 0;
         } else {
             ca.mtp_cur_pos = pos + retained;
-            s.pending_h.assign(v_hidden.begin() + (size_t) (row_off + j) * (size_t) n_embd,
-                               v_hidden.begin() + (size_t) (row_off + j + 1) * (size_t) n_embd);
+            s.pending_h.assign(
+                v_hidden.begin() + (size_t) (row_off + j) * (size_t) n_embd,
+                v_hidden.begin() + (size_t) (row_off + j + 1) * (size_t) n_embd);
         }
         ca.cur_pos = pos + retained;
         s.pending = final_tok;
         nemochonk_draft_shortlist_observe(ca, owner_.w_, new_tokens.data(), (int) new_tokens.size());
+        emitted_total += (long long) new_tokens.size();
+
+        DecodeOutput dout;
+        dout.slot = sl;
         dout.token = new_tokens.back();
         if (new_tokens.size() > 1) {
             dout.committed_tokens.assign(new_tokens.begin(), new_tokens.end() - 1);
         }
         dout.spec_offered = k;
         dout.spec_accepted = accepted;
-        return true;
-    };
-
-    DecodeOutput r0, r1;
-    if (!finish_slot(0, c0, s0, pos0, dr0, 0, r0) ||
-        !finish_slot(1, c1, s1, pos1, dr1, R, r1)) {
-        invalidate_slot_live_state(0);
-        invalidate_slot_live_state(1);
-        return PairStatus::Fatal;
+        outputs[(size_t) order[(size_t) b]] = std::move(dout);
     }
-    out0 = swapped ? std::move(r1) : std::move(r0);
-    out1 = swapped ? std::move(r0) : std::move(r1);
-    return PairStatus::Ok;
+
+    const double elapsed_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    spec_arbiter_.record(B, true, (double) emitted_total, elapsed_s);
+    return BatchStatus::Ok;
 }
 
 BatchEngine::StepResult NemochonkBatchEngine::step(const StepPlan & plan) {
@@ -1917,22 +2343,45 @@ BatchEngine::StepResult NemochonkBatchEngine::step(const StepPlan & plan) {
             return result;
         }
     }
-    if (plan.decode.size() == 2) {
-        DecodeOutput d0, d1;
-        std::string fatal_err;
-        const PairStatus pst = decode_mtp_pair(plan.decode[0], plan.decode[1], d0, d1, fatal_err);
-        if (pst == PairStatus::Ok) {
-            result.decode.push_back(std::move(d0));
-            result.decode.push_back(std::move(d1));
-            return result;
+    if (plan.decode.size() >= 2) {
+        const int B = (int) plan.decode.size();
+        const bool mtp_eligible = can_verify_mtp_batch(plan.decode);
+        const bool try_mtp = mtp_eligible && spec_arbiter_.verify_pays(B);
+        if (try_mtp) {
+            std::vector<DecodeOutput> batch_out;
+            std::string fatal_err;
+            const BatchStatus st = decode_mtp_batch(plan.decode, batch_out, fatal_err);
+            if (st == BatchStatus::Ok) {
+                result.decode = std::move(batch_out);
+                return result;
+            }
+            if (st == BatchStatus::Fatal) {
+                rollback_step_captures();
+                result.prefills.clear();
+                result.decode.clear();
+                result.error = std::move(fatal_err);
+                result.state_clean = false;
+                return result;
+            }
         }
-        if (pst == PairStatus::Fatal) {
-            rollback_step_captures();
-            result.prefills.clear();
-            result.decode.clear();
-            result.error = std::move(fatal_err);
-            result.state_clean = false;
-            return result;
+        {
+            const bool record_plain_rate = mtp_eligible && !try_mtp;
+            std::vector<DecodeOutput> batch_out;
+            std::string fatal_err;
+            const BatchStatus st = decode_ar_batch(
+                plan.decode, record_plain_rate, batch_out, fatal_err);
+            if (st == BatchStatus::Ok) {
+                result.decode = std::move(batch_out);
+                return result;
+            }
+            if (st == BatchStatus::Fatal) {
+                rollback_step_captures();
+                result.prefills.clear();
+                result.decode.clear();
+                result.error = std::move(fatal_err);
+                result.state_clean = false;
+                return result;
+            }
         }
     }
     for (const StepInput & input : plan.decode) {

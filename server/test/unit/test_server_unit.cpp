@@ -770,6 +770,51 @@ TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_laye
         paged.max_concurrency = 4;
         TEST_ASSERT(gguf_kv_cache_bytes(p, 262144, paged) > single_kv);
     }
+
+    // nemochonk: scales per-slot KV + recurrent + sidecar MTP/rollback across 1..10 slots,
+    // and strips MTP/rollback when NEMOCHONK_MTP_DEPTH=0.
+    {
+        luce_test::ScopedEnvVar clear_mtp_path{"NEMOCHONK_MTP_PATH", nullptr};
+        luce_test::ScopedEnvVar clear_mtp_depth{"NEMOCHONK_MTP_DEPTH", nullptr};
+        const std::filesystem::path nc_dir = test_tmp_path("luce_test_kv_nemochonk");
+        std::error_code nc_ec;
+        std::filesystem::remove_all(nc_dir, nc_ec);
+        std::filesystem::create_directories(nc_dir / "MTP");
+        const std::string p = (nc_dir / "NemoChonk-KV.gguf").string();
+        const std::string p_mtp = (nc_dir / "MTP" / "mtp-NemoChonk-KV.gguf").string();
+
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "nemochonk");
+        gguf_set_val_u32(g, "nemochonk.block_count", 2);
+        gguf_set_val_u32(g, "nemochonk.attention.key_length", 256);
+        gguf_set_val_u32(g, "nemochonk.attention.indexer.key_length", 128);
+        gguf_set_val_u32(g, "nemochonk.ssm.conv_kernel", 4);
+        gguf_set_val_u32(g, "nemochonk.ssm.inner_size", 512);
+        gguf_set_val_u32(g, "nemochonk.ssm.state_size", 128);
+        gguf_set_val_u32(g, "nemochonk.ssm.group_count", 4);
+        const int32_t kv_arr[2] = {1, 0};
+        gguf_set_arr_data(g, "nemochonk.attention.head_count_kv", GGUF_TYPE_INT32, kv_arr, 2);
+        gguf_write_to_file(g, p.c_str(), /*only_meta=*/true);
+        gguf_free(g);
+
+        gguf_context * gm = gguf_init_empty();
+        gguf_set_val_str(gm, "general.architecture", "nemochonk");
+        gguf_write_to_file(gm, p_mtp.c_str(), /*only_meta=*/true);
+        gguf_free(gm);
+
+        const uint64_t kv_c1 = gguf_kv_cache_bytes(p, 4096);
+        GgufKvCacheOptions c10;
+        c10.max_concurrency = 10;
+        const uint64_t kv_c10 = gguf_kv_cache_bytes(p, 4096, c10);
+        TEST_ASSERT(kv_c1 > 0);
+        TEST_ASSERT(kv_c10 == kv_c1 * 10);
+        {
+            luce_test::ScopedEnvVar depth0{"NEMOCHONK_MTP_DEPTH", "0"};
+            const uint64_t kv_c1_nomtp = gguf_kv_cache_bytes(p, 4096);
+            TEST_ASSERT(kv_c1_nomtp > 0 && kv_c1_nomtp < kv_c1);
+        }
+        std::filesystem::remove_all(nc_dir, nc_ec);
+    }
 }
 
 // gguf_model_memory separates dense vs routed-expert GPU-resident bytes across
@@ -912,6 +957,51 @@ TEST_CASE(ServerUnitFixture, test_gguf_model_memory_splits_dense_and_experts) {
     const GgufModelMemory mix = gguf_model_memory(mix_path);
     TEST_ASSERT(mix.has_expert_split);
     TEST_ASSERT(mix.has_unstreamable_experts);
+
+    // nemochonk GGUF includes discovered MTP sidecar dense and expert tensors.
+    luce_test::ScopedEnvVar clear_mtp_path{"NEMOCHONK_MTP_PATH", nullptr};
+    const std::filesystem::path nc_dir = test_tmp_path("luce_test_mem_nemochonk");
+    std::error_code nc_ec;
+    std::filesystem::remove_all(nc_dir, nc_ec);
+    std::filesystem::create_directories(nc_dir / "MTP");
+    const std::string nc_path = (nc_dir / "NemoChonk-Test.gguf").string();
+    const std::string nc_mtp_path = (nc_dir / "MTP" / "mtp-NemoChonk-Test.gguf").string();
+    uint64_t nc_dense = 0, nc_expert = 0;
+    {
+        ggml_init_params mp{ggml_tensor_overhead() * 16 + 4096, nullptr, true};
+        ggml_context * m1 = ggml_init(mp);
+        gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, "general.architecture", "nemochonk");
+        gguf_set_val_u32(g1, "nemochonk.block_count", 2);
+        add_f32_tensor(m1, g1, "token_embd.weight", 64, 32);              // host-only
+        nc_dense += add_f32_tensor(m1, g1, "output.weight", 64, 16);
+        nc_expert += add_f32_tensor(m1, g1, "blk.0.ffn_up_exps.weight", 64, 32);
+        gguf_write_to_file(g1, nc_path.c_str(), /*only_meta=*/true);
+        gguf_free(g1);
+        ggml_free(m1);
+
+        ggml_context * m2 = ggml_init(mp);
+        gguf_context * g2 = gguf_init_empty();
+        nc_dense += add_f32_tensor(m2, g2, "blk.2.nextn.eh_proj.weight", 64, 16);
+        nc_dense += add_f32_tensor(m2, g2, "blk.2.draft_output.weight", 64, 16);
+        nc_expert += add_f32_tensor(m2, g2, "blk.2.ffn_up_exps.weight", 64, 32);
+        gguf_write_to_file(g2, nc_mtp_path.c_str(), /*only_meta=*/true);
+        gguf_free(g2);
+        ggml_free(m2);
+    }
+    const GgufModelMemory nc = gguf_model_memory(nc_path);
+    TEST_ASSERT(nc.has_expert_split);
+    TEST_ASSERT(nc.dense_bytes == nc_dense);
+    TEST_ASSERT(nc.expert_bytes == nc_expert);
+    TEST_ASSERT(nc.total_bytes == nc_dense + nc_expert);
+    // Sidecar weights are still uploaded by nemochonk_loader when NEMOCHONK_MTP_DEPTH=0.
+    {
+        luce_test::ScopedEnvVar depth0{"NEMOCHONK_MTP_DEPTH", "0"};
+        const GgufModelMemory nc_depth0 = gguf_model_memory(nc_path);
+        TEST_ASSERT(nc_depth0.dense_bytes == nc_dense);
+        TEST_ASSERT(nc_depth0.expert_bytes == nc_expert);
+    }
+    std::filesystem::remove_all(nc_dir, nc_ec);
 }
 
 TEST_CASE(ServerUnitFixture, test_api_format_names_are_total) {
@@ -31358,7 +31448,10 @@ namespace luce::common {
 
 struct NemochonkL1TestAccess {
     static void init_tiny_cache(ggml_backend_t cpu, NemochonkCache & c, int max_ctx,
-                                bool with_mtp = false) {
+                                bool with_mtp = false,
+                                bool model_has_mtp = false,
+                                const NemochonkSlotStates * slot_states = nullptr,
+                                int state_slot = -1) {
         ggml_init_params p{ggml_tensor_overhead() * 24 + 4096, nullptr, true};
         c.ctx = ggml_init(p);
         c.n_layer = 2;
@@ -31367,6 +31460,9 @@ struct NemochonkL1TestAccess {
         c.max_ctx = max_ctx;
         c.max_ctx_pad = max_ctx;
         c.n_vocab = 16;
+        c.n_embd = 4;
+        c.model_has_mtp = with_mtp || model_has_mtp;
+        c.slot_states = slot_states;
         c.backend = cpu;
         c.k.assign(2, nullptr);
         c.v.assign(2, nullptr);
@@ -31376,7 +31472,16 @@ struct NemochonkL1TestAccess {
         c.k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
         c.v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
         c.indexer_k[0] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
-        c.state[1] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 4, 4, 1);
+        if (slot_states && state_slot >= 0 && state_slot < slot_states->n_slots &&
+            slot_states->state.size() > 1 && slot_states->state[1]) {
+            ggml_tensor * stacked = slot_states->state[1];
+            c.state[1] = ggml_view_3d(c.ctx, stacked,
+                                      stacked->ne[0], stacked->ne[1], stacked->ne[2],
+                                      stacked->nb[1], stacked->nb[2],
+                                      (size_t) state_slot * stacked->nb[3]);
+        } else {
+            c.state[1] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 4, 4, 1);
+        }
         c.conv[1] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, 3, 4);
         if (with_mtp) {
             c.mtp_max_ctx = max_ctx;
@@ -31388,25 +31493,52 @@ struct NemochonkL1TestAccess {
         }
         c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, cpu);
         ggml_backend_buffer_clear(c.buf, 0);
+        if (slot_states && c.state[1]) {
+            ggml_backend_tensor_memset(c.state[1], 0, 0, ggml_nbytes(c.state[1]));
+        }
         c.cur_pos = 0;
         c.mtp_cur_pos = 0;
     }
 
     static std::unique_ptr<NemochonkBackend> make_backend(ggml_backend_t cpu, int max_ctx,
-                                                         bool with_mtp = false) {
+                                                         bool with_mtp = false,
+                                                         int n_slots = 2,
+                                                         int n_mtp_slots = -1) {
+        if (n_mtp_slots < 0) n_mtp_slots = with_mtp ? n_slots : 0;
         NemochonkBackendConfig cfg;
+        cfg.max_concurrency = n_slots;
         auto be = std::make_unique<NemochonkBackend>(cfg);
         be->backend_ = cpu;
         be->snap_backend_ = cpu;
+        be->n_slots_ = n_slots;
+        be->n_mtp_slots_ = n_mtp_slots;
         be->w_.n_layer = 2;
         be->w_.n_embd = 4;
         be->w_.n_vocab = 16;
+        be->w_.ssm_d_state = 4;
+        be->w_.ssm_n_group = 1;
         be->w_.mtp.present = with_mtp;
         be->mtp_depth_ = with_mtp ? 1 : 0;
-        init_tiny_cache(cpu, be->cache_, max_ctx, with_mtp);
+        be->w_.layers.resize(2);
+        be->w_.layers[0].attn_kind = NemoChonkAttnKind::Attn;
+        be->w_.layers[1].attn_kind = NemoChonkAttnKind::Recr;
+        const NemochonkSlotStates * ss = nullptr;
+        if (n_slots > 1) {
+            if (create_nemochonk_slot_states(cpu, be->w_, n_slots, be->slot_states_)) {
+                ss = &be->slot_states_;
+            }
+        }
+        init_tiny_cache(cpu, be->cache_, max_ctx, n_mtp_slots > 0, with_mtp, ss, ss ? 0 : -1);
         auto eng = std::make_unique<NemochonkBatchEngine>(*be);
-        init_tiny_cache(cpu, eng->cache1_, max_ctx, with_mtp);
-        eng->cache1_ready_ = true;
+        eng->n_slots_ = n_slots;
+        eng->n_mtp_slots_ = n_mtp_slots;
+        eng->slots_.resize((size_t) n_slots);
+        eng->spec_arbiter_.resize(n_slots);
+        eng->extra_caches_.resize((size_t) std::max(0, n_slots - 1));
+        for (int s = 1; s < n_slots; ++s) {
+            init_tiny_cache(cpu, eng->extra_caches_[(size_t) (s - 1)], max_ctx,
+                            s < n_mtp_slots, with_mtp, ss, ss ? s : -1);
+        }
         be->batch_engine_ = std::move(eng);
         return be;
     }
@@ -31415,10 +31547,15 @@ struct NemochonkL1TestAccess {
         if (!be) return;
         be->batch_engine_.reset();
         free_nemochonk_cache(be->cache_);
+        free_nemochonk_slot_states(be->slot_states_);
         // Caller frees shared `cpu` backend; clear pointers before ~NemochonkBackend.
         be->backend_ = nullptr;
         be->snap_backend_ = nullptr;
         be.reset();
+    }
+
+    static uint64_t slot_states_bytes(const NemochonkBackend & be) {
+        return be.slot_states_.buf ? ggml_backend_buffer_get_size(be.slot_states_.buf) : 0;
     }
 
     static NemochonkCache & cache(NemochonkBatchEngine & e, int slot) {
@@ -31463,6 +31600,222 @@ struct NemochonkL1TestAccess {
 };
 
 }  // namespace luce::common
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_c10_slot_states_and_layout_invariance) {
+    // NemoChonk C=10 budget-derived MTP slot sizing, workspace cap, warm MTP
+    // slot admission, stacked SlotStates, memory_report, and cross-slot L3
+    // disk-layout invariance.
+    constexpr size_t kMtpExtra = 360ULL << 20;
+    // Dual-GPU expert-split: target competes with resident experts (spare < 0),
+    // so MTP caps at 4 verify slots without arbitrary context cliffs.
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, true,
+                    16LL << 30, -(30LL << 30)) == 4);
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(4, true, kMtpExtra, true,
+                    16LL << 30, -(30LL << 30)) == 4);
+    // Roomy monolithic GPU: spare headroom after all weights expands to all 10 slots.
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, true,
+                    32LL << 30, 32LL << 30) == 10);
+    // Tight GPU: smoothly degrades to what fits without OOM; known negative
+    // headroom disables MTP rather than falling back to unknown-VRAM default.
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, true,
+                    800LL << 20, 800LL << 20) == 2);
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, true, 0, 0) == 0);
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, true,
+                    -(500LL << 20), -(500LL << 20)) == 0);
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, false, kMtpExtra, true,
+                    32LL << 30, 32LL << 30) == 0);
+    // Unknown VRAM falls back conservatively to min(n_slots, 4).
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(10, true, kMtpExtra, false, 0, 0) == 4);
+    TEST_ASSERT(nemochonk_affordable_mtp_slots(2, true, kMtpExtra, false, 0, 0) == 2);
+
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/32,
+                                                  /*with_mtp=*/true,
+                                                  /*n_slots=*/10,
+                                                  /*n_mtp_slots=*/4);
+    auto * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+
+    // Warm MTP slot admission: once slots 0..3 are warm and idle while slots 4..9
+    // are empty, a fresh request must prefer an idle MTP slot (LRU slot 0) over
+    // empty non-MTP slot 4.
+    SamplerCfg scfg;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> p(6, 100 + i);
+        const auto adm = eng->admit((uint64_t) (i + 1), p, scfg);
+        TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm.slot == i);
+        NemochonkL1TestAccess::simulate_prefill(*eng, adm.slot, 6);
+        eng->retire(adm.slot);
+    }
+    {
+        std::vector<int32_t> fresh(6, 200);
+        const auto adm = eng->admit(5, fresh, scfg);
+        TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm.slot == 0);
+        NemochonkL1TestAccess::simulate_prefill(*eng, adm.slot, 6);
+        eng->retire(adm.slot);
+    }
+    // L2-miss restore (checkpoint exists in RAM, not live in any slot's L1)
+    // also prefers an idle MTP slot over empty non-MTP slot 4.
+    {
+        std::vector<int32_t> cp_toks = {301, 302, 303, 304, 305, 306};
+        const auto adm = eng->admit(6, cp_toks, scfg);
+        TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm.slot >= 0 && adm.slot < 4);
+        const int saved_slot = adm.slot;
+        NemochonkL1TestAccess::simulate_prefill(*eng, saved_slot, 4);
+        PrefixCaptureTicket tk;
+        tk.id = 1;
+        tk.checkpoint = {1, 4};
+        const auto ev = NemochonkL1TestAccess::capture_inline(*eng, saved_slot, tk);
+        TEST_ASSERT(ev.status == PrefixStoreEvent::Status::saved);
+        eng->retire(saved_slot);
+        TEST_ASSERT(eng->flush_deferred_slot(saved_slot));
+        // Overwrite saved_slot so checkpoint {1, 4} lives only in L2 RAM.
+        std::vector<int32_t> other(6, 400);
+        const auto adm_ov = eng->admit(7, other, scfg);
+        TEST_ASSERT(adm_ov.status == BatchEngine::AdmitResult::Status::admitted);
+        NemochonkL1TestAccess::simulate_prefill(*eng, adm_ov.slot, 6);
+        eng->retire(adm_ov.slot);
+        // Ensure no slot still matches cp_toks[0..4).
+        for (int s = 0; s < 4; ++s) {
+            if (NemochonkL1TestAccess::last_committed_tokens(*eng, s).size() >= 4 &&
+                NemochonkL1TestAccess::last_committed_tokens(*eng, s)[0] == 301) {
+                TEST_ASSERT(eng->clear_idle_slot(s));
+            }
+        }
+        PrefixStorePlan pplan;
+        pplan.restore = {1, 4};
+        std::vector<int32_t> restore_p = {301, 302, 303, 304, 999, 998};
+        const auto adm_l2 = eng->admit_with_prefix(8, restore_p, scfg, pplan);
+        TEST_ASSERT(adm_l2.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm_l2.slot >= 0 && adm_l2.slot < 4);
+        TEST_ASSERT((adm_l2.prefix_store.restored == PrefixStoreRef{1, 4}));
+        eng->retire(adm_l2.slot);
+    }
+    // When all 4 MTP slots are busy, a 5th concurrent request spills to slot 4,
+    // and an L1 prefix hit on non-MTP slot 4 is preserved even when MTP slots are idle.
+    {
+        int busy[4];
+        for (int i = 0; i < 4; ++i) {
+            std::vector<int32_t> p(6, 500 + i);
+            const auto adm = eng->admit((uint64_t) (20 + i), p, scfg);
+            TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted);
+            TEST_ASSERT(adm.slot >= 0 && adm.slot < 4);
+            busy[i] = adm.slot;
+        }
+        std::vector<int32_t> p4 = {601, 602, 603, 604, 605, 606, 607, 608};
+        const auto adm4 = eng->admit(24, p4, scfg);
+        TEST_ASSERT(adm4.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm4.slot == 4);
+        NemochonkL1TestAccess::simulate_prefill(*eng, 4, 6);
+        PrefixCaptureTicket tk4;
+        tk4.id = 2;
+        tk4.checkpoint = {2, 6};
+        const auto ev4 = NemochonkL1TestAccess::capture_inline(*eng, 4, tk4);
+        TEST_ASSERT(ev4.status == PrefixStoreEvent::Status::saved);
+        // Complete the rest of p4's prefill so retire() keeps slot 4 warm in L1.
+        NemochonkL1TestAccess::simulate_prefill(*eng, 4, 8);
+        for (int i = 0; i < 4; ++i) eng->retire(busy[i]);
+        eng->retire(4);
+
+        PrefixStorePlan hit_plan;
+        hit_plan.restore = {2, 6};
+        std::vector<int32_t> p4_next = {601, 602, 603, 604, 605, 606, 777, 778};
+        const auto adm_hit = eng->admit_with_prefix(25, p4_next, scfg, hit_plan);
+        TEST_ASSERT(adm_hit.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(adm_hit.slot == 4);
+        TEST_ASSERT((adm_hit.prefix_store.restored == PrefixStoreRef{2, 6}));
+        eng->retire(4);
+    }
+    eng->invalidate_live_slots();
+
+    // Verify stacked SlotStates backing slabs are isolated & memory_report counts all 10 slots once.
+    auto & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    auto & c5 = NemochonkL1TestAccess::cache(*eng, 5);
+    TEST_ASSERT(c0.state[1]->data != c5.state[1]->data);
+    const float marker0 = 1.25f;
+    const float marker5 = 7.75f;
+    ggml_backend_tensor_set(c0.state[1], &marker0, 0, sizeof(float));
+    ggml_backend_tensor_set(c5.state[1], &marker5, 0, sizeof(float));
+    float rd0 = 0.0f, rd5 = 0.0f;
+    ggml_backend_tensor_get(c0.state[1], &rd0, 0, sizeof(float));
+    ggml_backend_tensor_get(c5.state[1], &rd5, 0, sizeof(float));
+    TEST_ASSERT(rd0 == marker0 && rd5 == marker5);
+
+    const auto rep = be->memory_report();
+    TEST_ASSERT(rep.cache.slots.size() == 10);
+    TEST_ASSERT(rep.cache.capacity_tokens == 32);
+    for (const auto & sl : rep.cache.slots) {
+        TEST_ASSERT(sl.capacity_tokens == 32);
+    }
+    // Stacked slot_states buffer is counted once (no double-counting of per-slot views).
+    uint64_t expected_conv = 0;
+    for (int i = 0; i < 10; ++i) {
+        expected_conv += ggml_nbytes(NemochonkL1TestAccess::cache(*eng, i).conv[1]);
+    }
+    const uint64_t expected_rec =
+        NemochonkL1TestAccess::slot_states_bytes(*be) + expected_conv;
+    TEST_ASSERT(rep.cache.recurrent_bytes == expected_rec);
+
+    // L3 layout invariance: snapshot saved from non-MTP slot 5 adopts cleanly onto MTP slot 0.
+    c5.cur_pos = 8;
+    NemochonkSnapshot s_from_5;
+    TEST_ASSERT(save_nemochonk_snapshot(c5, cpu, s_from_5, nullptr, 16, 42,
+                                        nullptr, nullptr, nullptr, false, false));
+    TEST_ASSERT(s_from_5.mtp_k_snap != nullptr);
+    TEST_ASSERT(!s_from_5.has_mtp);
+    NemochonkSnapshot s_from_0;
+    c0.cur_pos = 8;
+    c0.mtp_cur_pos = 8;
+    const std::vector<float> ph(4, 0.5f);
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, s_from_0, nullptr, 16, 42,
+                                        nullptr, nullptr, &ph, true, false));
+    // Every tensor name, dtype, and invariant dims (ne[0], ne[2], ne[3]) must match.
+    std::vector<std::string> sig0, sig5;
+    for (ggml_tensor * t = ggml_get_first_tensor(s_from_0.ctx); t; t = ggml_get_next_tensor(s_from_0.ctx, t)) {
+        sig0.push_back(std::string(t->name) + ":" + std::to_string((int) t->type) + ":" +
+                       std::to_string(t->ne[0]) + ":" + std::to_string(t->ne[2]) + ":" + std::to_string(t->ne[3]));
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(s_from_5.ctx); t; t = ggml_get_next_tensor(s_from_5.ctx, t)) {
+        sig5.push_back(std::string(t->name) + ":" + std::to_string((int) t->type) + ":" +
+                       std::to_string(t->ne[0]) + ":" + std::to_string(t->ne[2]) + ":" + std::to_string(t->ne[3]));
+    }
+    TEST_ASSERT(!sig0.empty() && sig0 == sig5);
+
+    // Restore slot 0's MTP snapshot into non-MTP slot 5 cleanly.
+    bool out_has_mtp = true;
+    TEST_ASSERT(restore_nemochonk_snapshot(s_from_0, c5, nullptr, false, false,
+                                           nullptr, nullptr, &out_has_mtp));
+    TEST_ASSERT(!out_has_mtp);
+    TEST_ASSERT(c5.cur_pos == 8);
+
+    // Reverse adoption: detach ctx/buf saved on non-MTP slot 5, adopt onto MTP slot 0,
+    // and restore cleanly without claiming MTP state.
+    ggml_context * detached_ctx = s_from_5.ctx;
+    ggml_backend_buffer_t detached_buf = s_from_5.buf;
+    s_from_5.ctx = nullptr;
+    s_from_5.buf = nullptr;
+    NemochonkSnapshot adopted_on_0;
+    TEST_ASSERT(adopt_nemochonk_snapshot(c0, detached_ctx, detached_buf, 8, 42, adopted_on_0));
+    TEST_ASSERT(!adopted_on_0.has_mtp);
+    c0.cur_pos = 0;
+    c0.mtp_cur_pos = 0;
+    bool adopted_has_mtp = true;
+    TEST_ASSERT(restore_nemochonk_snapshot(adopted_on_0, c0, nullptr, false, false,
+                                           nullptr, nullptr, &adopted_has_mtp));
+    TEST_ASSERT(!adopted_has_mtp);
+    TEST_ASSERT(c0.cur_pos == 8);
+
+    free_nemochonk_snapshot(adopted_on_0);
+    free_nemochonk_snapshot(s_from_0);
+    free_nemochonk_snapshot(s_from_5);
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
 
 TEST_CASE(ServerUnitFixture, test_prefix_cache_min_capture_tokens_threshold) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();

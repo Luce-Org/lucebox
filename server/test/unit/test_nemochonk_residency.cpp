@@ -9,12 +9,15 @@
 #include "../../src/nemochonk/nemochonk_backend.h"
 #include "../../src/nemochonk/nemochonk_batch_engine.h"
 #include "../../src/nemochonk/nemochonk_cache.h"
+#include "../../src/nemochonk/nemochonk_graph.h"
 #include "../../src/nemochonk/nemochonk_internal.h"
 #include "../../src/nemochonk/nemochonk_loader.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-cuda.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -341,8 +344,16 @@ struct NemochonkResidencyTestAccess {
         b.expert_backend_ = expert;
         b.snap_backend_ = snap;
     }
+    static void set_snap_backend(NemochonkBackend & b, ggml_backend_t snap) {
+        b.snap_backend_ = snap;
+    }
     static NemoChonkWeights & weights(NemochonkBackend & b) { return b.w_; }
     static NemochonkCache & cache(NemochonkBackend & b) { return b.cache_; }
+    static NemochonkSlotStates & slot_states(NemochonkBackend & b) { return b.slot_states_; }
+    static void set_slots(NemochonkBackend & b, int n_slots, int n_mtp_slots = 0) {
+        b.n_slots_ = n_slots;
+        b.n_mtp_slots_ = n_mtp_slots;
+    }
     static void set_frozen_meta(NemochonkBackend & b, int max_ctx, size_t snap_bytes, bool has_expert_tier) {
         b.max_ctx_ = max_ctx;
         b.snapshot_bytes_ = snap_bytes;
@@ -356,6 +367,9 @@ struct NemochonkResidencyTestAccess {
     }
     static void set_slot_prefill(NemochonkBatchEngine & e, int slot, int pos) {
         e.slots_[slot].prefill_pos = pos;
+    }
+    static std::vector<NemochonkBatchedWorkspace> & batched_workspaces(NemochonkBatchEngine & e) {
+        return e.batched_ws_;
     }
 };
 
@@ -393,12 +407,15 @@ TEST_CASE(NemochonkResidencyFixture, cpu_batch_engine_checkpoint_and_keepable_in
     kt.tensor = t_target;
     w.kept_target_plan.target_tensors.push_back(kt);
 
-    REQUIRE(create_nemochonk_cache(cpu_target, w, 256, Access::cache(backend)));
+    Access::set_slots(backend, 2, 0);
+    REQUIRE(create_nemochonk_slot_states(cpu_target, w, 2, Access::slot_states(backend)));
+    REQUIRE(create_nemochonk_cache(cpu_target, w, 256, Access::cache(backend),
+                                   /*with_mtp=*/false, &Access::slot_states(backend), 0));
     const size_t snap_est = nemochonk_snapshot_bytes_estimate(Access::cache(backend), 1);
     Access::set_frozen_meta(backend, Access::cache(backend).max_ctx, snap_est, /*has_expert_tier=*/true);
 
     Access::batch_engine(backend) = std::make_unique<NemochonkBatchEngine>(backend);
-    REQUIRE(Access::batch_engine(backend)->init());
+    REQUIRE(Access::batch_engine(backend)->init(2, 0));
     auto & eng = *Access::batch_engine(backend);
 
     // Residency reports keepable={1} in Held::all.
@@ -464,7 +481,8 @@ TEST_CASE(NemochonkResidencyFixture, cpu_batch_engine_checkpoint_and_keepable_in
     CHECK(w.kept_expert_buf != nullptr);
     CHECK(t_target->buffer == nullptr && t_target->data == nullptr);
     CHECK(t_expert->buffer == w.kept_expert_buf && t_expert->data != nullptr);
-    CHECK(!eng.has_cache1());
+    CHECK(eng.cache_count() == 0);
+    CHECK(Access::slot_states(backend).buf == nullptr);
 
     // While released: keepable still includes 1, estimates & checkpoints survive, admit refuses cleanly.
     const auto r_exp = backend.residency();
@@ -494,7 +512,9 @@ TEST_CASE(NemochonkResidencyFixture, cpu_batch_engine_checkpoint_and_keepable_in
 
     // Recreate caches & reinstate batch engine -> admit_with_prefix restores bit-exact KV/recurrent rows.
     w = make_tiny_weights();
-    REQUIRE(create_nemochonk_cache(cpu_target, w, 256, Access::cache(backend)));
+    REQUIRE(create_nemochonk_slot_states(cpu_target, w, 2, Access::slot_states(backend)));
+    REQUIRE(create_nemochonk_cache(cpu_target, w, 256, Access::cache(backend),
+                                   /*with_mtp=*/false, &Access::slot_states(backend), 0));
     REQUIRE(eng.reinstate_device_state());
     Access::set_held(backend, NemochonkHeld::all);
     PrefixStorePlan pplan;
@@ -502,7 +522,7 @@ TEST_CASE(NemochonkResidencyFixture, cpu_batch_engine_checkpoint_and_keepable_in
     const auto radm = eng.admit_with_prefix(3, prompt2, scfg, pplan);
     REQUIRE(radm.status == BatchEngine::AdmitResult::Status::admitted);
     CHECK((radm.prefix_store.restored == PrefixStoreRef{1, cap_pos}));
-    const auto & rc = (radm.slot == 0) ? Access::cache(backend) : eng.cache1();
+    const auto & rc = eng.cache_at(radm.slot);
     const size_t kv_rows_bytes = (size_t) cap_pos * rc.k[0]->nb[1];
     const size_t idx_rows_bytes = (size_t) cap_pos * rc.indexer_k[0]->nb[1];
     CHECK(std::memcmp(read_tensor_bytes(rc.k[0]).data(), k_exp.data(), kv_rows_bytes) == 0);
@@ -519,4 +539,325 @@ TEST_CASE(NemochonkResidencyFixture, cpu_batch_engine_checkpoint_and_keepable_in
     CHECK(backend.release_gpus({0}, err));
     CHECK(Access::held(backend) == NemochonkHeld::none);
     CHECK(w.expert_buf == nullptr && w.kept_expert_buf == nullptr);
+}
+
+TEST_CASE(NemochonkResidencyFixture, deferred_flush_failure_and_workspace_residency_accounting) {
+    using Access = luce::common::NemochonkResidencyTestAccess;
+    ggml_backend_t cpu_target = ggml_backend_cpu_init();
+    ggml_backend_t cpu_snap = ggml_backend_cpu_init();
+    REQUIRE(cpu_target && cpu_snap);
+
+    NemochonkBackendConfig cfg;
+    cfg.device.gpu = 0;
+    cfg.device.max_ctx = 256;
+    NemochonkBackend backend(cfg);
+    Access::set_backends(backend, cpu_target, nullptr, cpu_snap);
+
+    auto & w = Access::weights(backend);
+    w = make_tiny_weights();
+    w.ctx = ggml_init({ggml_tensor_overhead() * 4 + 4096, nullptr, true});
+    REQUIRE(w.ctx != nullptr);
+    w.buf = ggml_backend_alloc_buffer(cpu_target, 4096);
+    REQUIRE(w.buf != nullptr);
+
+    Access::set_slots(backend, 2, 0);
+    REQUIRE(create_nemochonk_slot_states(cpu_target, w, 2, Access::slot_states(backend)));
+    REQUIRE(create_nemochonk_cache(cpu_target, w, 256, Access::cache(backend),
+                                   /*with_mtp=*/false, &Access::slot_states(backend), 0));
+    Access::set_frozen_meta(backend, Access::cache(backend).max_ctx,
+                            nemochonk_snapshot_bytes_estimate(Access::cache(backend), 1),
+                            /*has_expert_tier=*/false);
+
+    Access::batch_engine(backend) = std::make_unique<NemochonkBatchEngine>(backend);
+    REQUIRE(Access::batch_engine(backend)->init(2, 0));
+    auto & eng = *Access::batch_engine(backend);
+
+    // Residency accounts for retained batched graph workspace buffers.
+    const size_t base_target_bytes = backend.residency().bytes[0];
+    {
+        NemochonkBatchedWorkspace ws;
+        ws.ctx = ggml_init({ggml_graph_overhead_custom(16, false) +
+                            ggml_tensor_overhead() * 16 + 4096, nullptr, true});
+        REQUIRE(ws.ctx != nullptr);
+        ggml_cgraph * gf = ggml_new_graph_custom(ws.ctx, 16, false);
+        ggml_tensor * a = ggml_new_tensor_1d(ws.ctx, GGML_TYPE_F32, 1024);
+        ggml_tensor * b = ggml_scale(ws.ctx, a, 2.0f);
+        ggml_build_forward_expand(gf, b);
+        ws.gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu_target));
+        REQUIRE(ws.gallocr && ggml_gallocr_alloc_graph((ggml_gallocr_t) ws.gallocr, gf));
+        const size_t ws_bytes = ggml_gallocr_get_buffer_size((ggml_gallocr_t) ws.gallocr, 0);
+        REQUIRE(ws_bytes > 0);
+        Access::batched_workspaces(eng).push_back(std::move(ws));
+        CHECK(backend.residency().bytes[0] == base_target_bytes + ws_bytes);
+        eng.clear_stable_graphs();
+        CHECK(backend.residency().bytes[0] == base_target_bytes);
+    }
+
+    // Create an idle slot holding a live-deferred checkpoint.
+    std::vector<int32_t> prompt(10, 9);
+    SamplerCfg scfg;
+    const auto adm = eng.admit(1, prompt, scfg);
+    REQUIRE(adm.status == BatchEngine::AdmitResult::Status::admitted);
+    const int slot = adm.slot;
+    Access::set_slot_prefill(eng, slot, 10);
+    auto & c0 = Access::cache(backend);
+    c0.cur_pos = 10;
+    PrefixCaptureTicket tk;
+    tk.id = 1;
+    tk.checkpoint = {1, 10};
+    const auto ev = eng.capture_slot_prefix(slot, tk);
+    REQUIRE(ev.status == PrefixStoreEvent::Status::saved);
+    eng.retire(slot);
+    REQUIRE(eng.prefix_checkpoint_restorable({1, 10}));
+
+    // Simulate snapshot allocation failure: release_gpus must fail without
+    // tearing down GPU caches or destroying the deferred checkpoint.
+    Access::set_snap_backend(backend, nullptr);
+    std::string err;
+    CHECK(!backend.release_gpus({0}, err));
+    CHECK(!err.empty());
+    CHECK(Access::held(backend) == NemochonkHeld::all);
+    CHECK(w.buf != nullptr);
+    CHECK(Access::cache(backend).buf != nullptr);
+    CHECK(eng.cache_count() == 2);
+    CHECK(eng.prefix_checkpoint_restorable({1, 10}));
+
+    // Once snapshot backend is available again, release_gpus flushes the
+    // preserved deferred checkpoint to RAM and releases target state cleanly.
+    Access::set_snap_backend(backend, cpu_snap);
+    err.clear();
+    CHECK(backend.release_gpus({0}, err));
+    CHECK(Access::held(backend) == NemochonkHeld::none);
+    CHECK(w.buf == nullptr);
+    CHECK(eng.cache_count() == 0);
+    CHECK(eng.prefix_checkpoint_restorable({1, 10}));
+}
+
+TEST_CASE(NemochonkResidencyFixture, batched_graph_failure_cleanup_and_gpu_mixed_logits) {
+    // 1. CPU: verify failed direct ggml_gallocr_alloc_graph destroys ws
+    // (including the poisoned gallocr whose node_allocs were recorded before
+    // buffer allocation failed) and reports alloc_failed=true.
+    {
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        REQUIRE(cpu != nullptr);
+        NemoChonkWeights w = make_tiny_weights();
+        w.hc_streams = 3;
+        w.n_layer = 0;
+        w.layers.clear();
+        w.n_embd = 32;
+        w.n_vocab = 16;
+        w.backend = cpu;
+        ggml_context * wctx = ggml_init({ggml_tensor_overhead() * 16 + 4096, nullptr, true});
+        REQUIRE(wctx != nullptr);
+        w.hc_head_read = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 3);
+        w.output_norm = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, w.n_embd);
+        w.output = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, w.n_embd, w.n_vocab);
+
+        NemochonkCache c0, c1;
+        c0.max_ctx = 64;
+        c0.max_ctx_pad = 64;
+        c1.max_ctx = 64;
+        c1.max_ctx_pad = 64;
+        NemochonkSlotStates ss;
+        ss.n_slots = 2;
+        NemochonkBatchedWorkspace ws;
+        ggml_backend_buffer_t tiny_buf = ggml_backend_alloc_buffer(cpu, 16);
+        REQUIRE(tiny_buf != nullptr);
+        ws.gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+        REQUIRE(ws.gallocr != nullptr);
+        ggml_gallocr_set_external_buffer((ggml_gallocr_t) ws.gallocr, 0, tiny_buf);
+
+        NemochonkCache * caches[2] = {&c0, &c1};
+        const int slot_ids[2] = {0, 1};
+        const int positions[2] = {0, 0};
+        std::vector<float> embed((size_t) (2 * w.n_embd), 0.1f);
+        std::vector<float> logits, hidden;
+        int32_t greedy[2] = {-1, -1};
+        bool alloc_failed = false;
+        CHECK(!nemochonk_graph_decode_batch(
+            cpu, nullptr, nullptr, w, ss, caches, slot_ids, positions, 2,
+            embed.data(), /*want_hidden=*/false, /*logits_row_mask=*/0,
+            ws, logits, hidden, greedy, &alloc_failed));
+        CHECK(alloc_failed);
+        CHECK(ws.ctx == nullptr);
+        CHECK(ws.gf == nullptr);
+        CHECK(ws.gallocr == nullptr);
+        CHECK(ws.sched == nullptr);
+        CHECK(ws.batch_slots == 0);
+        ggml_backend_buffer_free(tiny_buf);
+        ggml_free(wctx);
+        ggml_backend_free(cpu);
+    }
+
+    // 2. GPU: verify mixed greedy + sampled batched decode (split LM-head when
+    // >=2 GPUs exist, direct otherwise) across changing logits_row_mask and
+    // reordered slots on workspace reuse.
+    const int n_gpu = ggml_backend_cuda_get_device_count();
+    if (n_gpu <= 0) return;
+
+    ggml_backend_t gpu0 = ggml_backend_cuda_init(0);
+    REQUIRE(gpu0 != nullptr);
+    ggml_backend_t gpu1 = (n_gpu >= 2) ? ggml_backend_cuda_init(1) : nullptr;
+
+    constexpr int kEmbd = 32;
+    constexpr int kVocabT = 10;
+    constexpr int kVocabE = 6;
+    constexpr int kVocab = kVocabT + kVocabE;
+
+    NemoChonkWeights w;
+    w.n_layer = 0;
+    w.n_embd = kEmbd;
+    w.n_vocab = kVocab;
+    w.hc_streams = 3;
+    w.rms_eps = 1e-5f;
+    w.backend = gpu0;
+    w.expert_backend = gpu1;
+
+    ggml_context * wctx_t = ggml_init({ggml_tensor_overhead() * 16 + 4096, nullptr, true});
+    REQUIRE(wctx_t != nullptr);
+    w.hc_head_read = ggml_new_tensor_1d(wctx_t, GGML_TYPE_F32, 3);
+    w.output_norm = ggml_new_tensor_1d(wctx_t, GGML_TYPE_F32, kEmbd);
+
+    ggml_context * wctx_e = nullptr;
+    ggml_backend_buffer_t wbuf_e = nullptr;
+    if (gpu1) {
+        w.vocab_target = kVocabT;
+        w.vocab_expert = kVocabE;
+        w.output_target = ggml_new_tensor_2d(wctx_t, GGML_TYPE_F32, kEmbd, kVocabT);
+        wctx_e = ggml_init({ggml_tensor_overhead() * 8 + 4096, nullptr, true});
+        REQUIRE(wctx_e != nullptr);
+        w.output_expert = ggml_new_tensor_2d(wctx_e, GGML_TYPE_F32, kEmbd, kVocabE);
+        wbuf_e = ggml_backend_alloc_ctx_tensors(wctx_e, gpu1);
+        REQUIRE(wbuf_e != nullptr);
+    } else {
+        w.output = ggml_new_tensor_2d(wctx_t, GGML_TYPE_F32, kEmbd, kVocab);
+    }
+    ggml_backend_buffer_t wbuf_t = ggml_backend_alloc_ctx_tensors(wctx_t, gpu0);
+    REQUIRE(wbuf_t != nullptr);
+
+    const float hc_w[3] = {1.0f, 0.0f, 0.0f};
+    const std::vector<float> gamma(kEmbd, 1.0f);
+    std::vector<float> lm_w((size_t) (kVocab * kEmbd), 0.0f);
+    for (int v = 0; v < kVocab; ++v) {
+        for (int j = 0; j < kEmbd; ++j) {
+            // Distinct non-trivial rows across both target [0..9] and expert [10..15] vocab.
+            lm_w[(size_t) (v * kEmbd + j)] =
+                ((v % kEmbd) == j ? 2.5f : 0.05f * std::sin((float) (v * 7 + j * 3)));
+        }
+    }
+    ggml_backend_tensor_set(w.hc_head_read, hc_w, 0, sizeof(hc_w));
+    ggml_backend_tensor_set(w.output_norm, gamma.data(), 0, gamma.size() * sizeof(float));
+    if (gpu1) {
+        ggml_backend_tensor_set(w.output_target, lm_w.data(), 0,
+                                (size_t) (kVocabT * kEmbd) * sizeof(float));
+        ggml_backend_tensor_set(w.output_expert, lm_w.data() + kVocabT * kEmbd, 0,
+                                (size_t) (kVocabE * kEmbd) * sizeof(float));
+    } else {
+        ggml_backend_tensor_set(w.output, lm_w.data(), 0, lm_w.size() * sizeof(float));
+    }
+
+    auto ref_logits = [&](const float * emb) {
+        double ss_sum = 0.0;
+        for (int j = 0; j < kEmbd; ++j) ss_sum += (double) emb[j] * (double) emb[j];
+        const float inv_rms = 1.0f / std::sqrt((float) (ss_sum / kEmbd) + w.rms_eps);
+        std::vector<float> out(kVocab, 0.0f);
+        for (int v = 0; v < kVocab; ++v) {
+            float acc = 0.0f;
+            for (int j = 0; j < kEmbd; ++j) {
+                acc += lm_w[(size_t) (v * kEmbd + j)] * (emb[j] * inv_rms);
+            }
+            out[(size_t) v] = acc;
+        }
+        return out;
+    };
+    auto ref_argmax = [&](const std::vector<float> & lg) {
+        int best = 0;
+        for (int v = 1; v < kVocab; ++v) {
+            if (lg[(size_t) v] > lg[(size_t) best]) best = v;
+        }
+        return best;
+    };
+
+    // 3 distinct embeddings whose argmaxes land in target (3), expert (13), target (7).
+    std::vector<float> emb_by_slot[3];
+    const int peaks[3] = {3, 13, 7};
+    for (int s = 0; s < 3; ++s) {
+        emb_by_slot[s].assign(kEmbd, 0.05f);
+        emb_by_slot[s][(size_t) peaks[s]] = 4.0f;
+    }
+
+    NemochonkCache caches_storage[3];
+    for (int s = 0; s < 3; ++s) {
+        caches_storage[s].max_ctx = 64;
+        caches_storage[s].max_ctx_pad = 64;
+    }
+    NemochonkSlotStates ss;
+    ss.n_slots = 3;
+    NemochonkBatchedWorkspace ws;
+
+    struct Case {
+        int slot_order[3];   // cache/slot order passed to graph
+        int emb_order[3];    // which embedding sits in each batch row
+        uint32_t mask;
+        bool expect_reuse;
+    };
+    const Case cases[4] = {
+        {{0, 1, 2}, {0, 1, 2}, 0b010u, false}, // initial build: row 1 sampled, rows 0 & 2 greedy
+        {{0, 1, 2}, {0, 1, 2}, 0b101u, true},  // true workspace reuse with flipped logits_row_mask
+        {{0, 1, 2}, {2, 0, 1}, 0b001u, true},  // true workspace reuse: canonical slot order, permuted rows
+        {{2, 0, 1}, {2, 0, 1}, 0b011u, false}, // different cache order triggers clean rebuild
+    };
+    const ggml_cgraph * gf_first = nullptr;
+    for (const Case & tc : cases) {
+        NemochonkCache * caches[3] = {
+            &caches_storage[tc.slot_order[0]],
+            &caches_storage[tc.slot_order[1]],
+            &caches_storage[tc.slot_order[2]],
+        };
+        const int positions[3] = {0, 1, 2};
+        std::vector<float> embed((size_t) (3 * kEmbd));
+        for (int r = 0; r < 3; ++r) {
+            std::memcpy(embed.data() + (size_t) r * kEmbd,
+                        emb_by_slot[tc.emb_order[r]].data(), kEmbd * sizeof(float));
+        }
+        std::vector<float> logits, hidden;
+        int32_t greedy[3] = {-1, -1, -1};
+        bool alloc_failed = false;
+        REQUIRE(nemochonk_graph_decode_batch(
+            gpu0, gpu1, nullptr, w, ss, caches, tc.slot_order, positions, 3,
+            embed.data(), /*want_hidden=*/false, tc.mask,
+            ws, logits, hidden, greedy, &alloc_failed));
+        CHECK(!alloc_failed);
+        if (!gf_first) {
+            gf_first = ws.gf;
+            REQUIRE(gf_first != nullptr);
+        } else if (tc.expect_reuse) {
+            CHECK(ws.gf == gf_first);
+        }
+
+        size_t sampled_row = 0;
+        for (int r = 0; r < 3; ++r) {
+            const std::vector<float> exp = ref_logits(emb_by_slot[tc.emb_order[r]].data());
+            const int exp_best = ref_argmax(exp);
+            CHECK(exp_best == peaks[tc.emb_order[r]]);
+            CHECK(greedy[r] == exp_best);
+            if ((tc.mask & (1u << r)) != 0) {
+                REQUIRE(logits.size() >= (sampled_row + 1) * (size_t) kVocab);
+                const float * got = logits.data() + sampled_row * (size_t) kVocab;
+                for (int v = 0; v < kVocab; ++v) {
+                    CHECK(std::fabs(got[v] - exp[(size_t) v]) < 1e-3f);
+                }
+                ++sampled_row;
+            }
+        }
+        CHECK(logits.size() == sampled_row * (size_t) kVocab);
+    }
+
+    free_nemochonk_batched_workspace(ws, gpu0, gpu1);
+    ggml_backend_buffer_free(wbuf_t);
+    ggml_free(wctx_t);
+    if (wbuf_e) ggml_backend_buffer_free(wbuf_e);
+    if (wctx_e) ggml_free(wctx_e);
+    if (gpu1) ggml_backend_free(gpu1);
+    ggml_backend_free(gpu0);
 }

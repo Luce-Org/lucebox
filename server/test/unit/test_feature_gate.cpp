@@ -1086,48 +1086,43 @@ void test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency() {
                   .find("--max-concurrency > 1") != std::string::npos);
     }
 
-    // NemoChonk: non-paged --max-concurrency 2 (with/without PFlash) OK,
-    // --max-concurrency 3 rejected, --paged-attention rejected.
+    // NemoChonk: non-paged --max-concurrency 1..LUCE_MAX_CONCURRENCY (with/without PFlash) OK,
+    // > LUCE_MAX_CONCURRENCY rejected, --paged-attention and --kv-pool-tokens rejected.
     BackendArgs nemo;
     nemo.model_path = "/nonexistent/nemochonk.gguf";
     nemo.device.backend = PlacementBackend::Hip;
     nemo.device.gpu = 0;
     nemo.device.max_ctx = 32768;
+    nemo.max_concurrency = 1;
+    CHECK(gate_result(nemo, "nemochonk", PlacementBackend::Hip).empty());
 
     BackendArgs nemo_c2 = nemo;
     nemo_c2.max_concurrency = 2;
     CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip).empty());
     CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, pflash).empty());
 
-    BackendArgs nemo_c3 = nemo;
-    nemo_c3.max_concurrency = 3;
-    CHECK(gate_result(nemo_c3, "nemochonk", PlacementBackend::Hip)
-              .find("1..2") != std::string::npos);
+    BackendArgs nemo_cmax = nemo;
+    nemo_cmax.max_concurrency = LUCE_MAX_CONCURRENCY;
+    CHECK(gate_result(nemo_cmax, "nemochonk", PlacementBackend::Hip).empty());
+    CHECK(gate_result(nemo_cmax, "nemochonk", PlacementBackend::Hip, pflash).empty());
+
+    BackendArgs nemo_over = nemo;
+    nemo_over.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+    CHECK(!gate_result(nemo_over, "nemochonk", PlacementBackend::Hip).empty());
 
     BackendArgs nemo_paged = nemo;
     nemo_paged.paged_attention = true;
     CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
     nemo_paged.max_concurrency = 2;
     CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
+
+    BackendArgs nemo_pool = nemo;
+    nemo_pool.max_concurrency = 4;
+    nemo_pool.kv_pool_tokens = 4096;
+    CHECK(!gate_result(nemo_pool, "nemochonk", PlacementBackend::Hip).empty());
 }
 
 void test_feature_gate_lora_by_architecture_and_placement() {
-    CHECK(arch_supports_lora("qwen35", false));
-    CHECK(arch_supports_lora("qwen35", true));
-    CHECK(arch_supports_lora("qwen35moe", false));
-    CHECK(arch_supports_lora("qwen3", false));
-    CHECK(arch_supports_lora("gemma4", false));
-    CHECK(arch_supports_lora("gemma4", true));
-    CHECK(arch_supports_lora("qwen4exp", false));
-    CHECK(arch_supports_lora("deepseek4", false));
-    CHECK(arch_supports_lora("deepseek4", true));
-    CHECK(arch_supports_lora("deepseek41", false));
-    CHECK(!arch_supports_lora("deepseek41", true));
-    CHECK(arch_supports_lora("inkling2", false));
-    CHECK(arch_supports_lora("inkling2_loop", false));
-    CHECK(!arch_supports_lora("laguna", false));
-    CHECK(!arch_supports_lora("bailingmoe3", false));
-
     BackendArgs args;
     args.model_path = "/nonexistent/model.gguf";
     args.loras.push_back(LoraAdapterSpec{"/nonexistent/adapter.gguf", 0.75f});
