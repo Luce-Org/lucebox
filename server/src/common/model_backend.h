@@ -284,6 +284,12 @@ struct ModelBackend {
     // Memory held by the live cache and the saved snapshots, for /props.
     // Called on the thread that runs generation, never concurrently with it.
     struct MemoryReport {
+        struct LiveSlot {
+            int slot = -1;
+            bool busy = false;
+            int tokens = 0;
+            int capacity_tokens = 0;
+        };
         struct Cache {
             bool host = false;             // cache buffers live in host memory
             int64_t capacity_tokens = 0;   // positions one sequence can hold
@@ -297,6 +303,7 @@ struct ModelBackend {
             uint64_t other_bytes = 0;      // rollback, scratch rings, etc.
             uint64_t host_state_bytes = 0; // live host-side state beside the
                                            // cache (logits, feature windows)
+            std::vector<LiveSlot> slots;   // per-slot residency when exposed
         };
         struct Snapshot {
             int slot = -1;
@@ -304,6 +311,8 @@ struct ModelBackend {
             uint64_t bytes = 0;            // the snapshot buffer
             bool host = true;              // the buffer lives in host memory
             uint64_t host_copy_bytes = 0;  // host-side copies kept beside it
+            int live_slot = -1;            // live slot holding this deferred
+                                           // snapshot, or -1 if materialized
         };
         bool available = false;
         Cache cache;

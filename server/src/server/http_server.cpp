@@ -137,6 +137,21 @@ constexpr char kSseHeartbeat[] = ": keep-alive\n\n";
 // so a caller with somewhere else to go goes now, and one without asks again
 // soon instead of backing off for long.
 constexpr int kQueueFullRetryAfterSeconds = 1;
+
+// The whole value as a non-negative int, else `fallback` (also when unset).
+int env_nonneg_int(const char * name, int fallback) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    char * end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (errno != 0 || *end != '\0' || n < 0 || n > INT_MAX) {
+        std::fprintf(stderr, "[pc] ignoring %s=%s (want a non-negative integer); using %d\n",
+                     name, v, fallback);
+        return fallback;
+    }
+    return (int) n;
+}
 }
 
 namespace http_detail {
@@ -487,12 +502,12 @@ PflashChatTurnSpan pflash_chat_query_turn(
               [] (const Mark & a, const Mark & b) { return a.at < b.at; });
 
     // Families whose markers name the role (DeepSeek "<｜User｜>", Laguna
-    // "<user>", Inkling 2 "<|message_user|>") carry the role in the marker;
-    // generic markers (Qwen "<|im_start|>", Gemma "<|turn>") are followed by
-    // a "name\n" line.
+    // "<user>", Inkling 2 "<|message_user|>", Mistral "[INST]") carry the role
+    // in the marker; generic markers (Qwen "<|im_start|>", Gemma "<|turn>",
+    // Muse "<|start|>") are followed by a role name.
     const bool marker_carries_role =
         markers.role_starts_delimit || markers.family == "laguna" ||
-        markers.family == "inkling2";
+        markers.family == "inkling2" || markers.family == "mistral";
     const auto role_from_marker = [] (const std::string & marker) {
         std::string role;
         for (const char c : marker) {
@@ -516,19 +531,58 @@ PflashChatTurnSpan pflash_chat_query_turn(
         size_t close_end = 0;   // past the closing marker, if any
         std::string role;
         bool closed = false;
+        bool headerless = false;
     };
     std::vector<Turn> turns;
     for (size_t index = 0; index < marks.size(); ++index) {
         const Mark & mark = marks[index];
-        if (!mark.role) continue;
+        if (!mark.role) {
+            // In Mistral 5 (NemochonkCodec), assistant turns have no opening
+            // marker: they sit between a closing [/INST] or [/TOOL_RESULTS]
+            // and the following </s>.
+            if (markers.family == "mistral" &&
+                (mark.text == "[/INST]" || mark.text == "[/TOOL_RESULTS]") &&
+                index + 1 < marks.size() && marks[index + 1].text == "</s>") {
+                const Mark & next = marks[index + 1];
+                size_t content_at = mark.at + mark.len;
+                size_t content_end = next.at;
+                while (content_at < content_end && is_space(text[content_at])) {
+                    ++content_at;
+                }
+                while (content_end > content_at && is_space(text[content_end - 1])) {
+                    --content_end;
+                }
+                if (content_end > content_at) {
+                    Turn turn;
+                    turn.role = "assistant";
+                    turn.role_at = mark.at + mark.len;
+                    turn.content_at = content_at;
+                    turn.content_end = content_end;
+                    turn.close_end = next.at + next.len;
+                    turn.closed = true;
+                    turn.headerless = true;
+                    turns.push_back(std::move(turn));
+                }
+            }
+            continue;
+        }
         Turn turn;
         turn.role_at = mark.at;
         size_t content_at = mark.at + mark.len;
         if (marker_carries_role) {
-            turn.role = role_from_marker(mark.text);
-            if (markers.family == "inkling2" &&
-                turn.role.rfind("message", 0) == 0) {
-                turn.role.erase(0, 7);
+            if (markers.family == "mistral") {
+                if (mark.text == "[INST]") turn.role = "user";
+                else if (mark.text == "[SYSTEM_PROMPT]" ||
+                         mark.text == "[MODEL_SETTINGS]") turn.role = "system";
+                else if (mark.text == "[TOOL_RESULTS]") turn.role = "tool";
+                else if (mark.text == "[AVAILABLE_TOOLS]") turn.role = "tools";
+                else turn.role = role_from_marker(mark.text);
+            } else {
+                turn.role = role_from_marker(mark.text);
+                if (markers.family == "inkling2" &&
+                    turn.role.rfind("message", 0) == 0) {
+                    turn.role.erase(0, 7);
+                }
             }
         } else {
             size_t name_end = content_at;
@@ -564,6 +618,13 @@ PflashChatTurnSpan pflash_chat_query_turn(
                 if (tag_end != std::string::npos && tag_end + 2 <= content_end) {
                     content_at = tag_end + 2;
                 }
+            }
+        } else if (markers.family == "muse") {
+            const size_t tag = text.find("<|message|>", content_at);
+            if (tag != std::string::npos && tag < content_end &&
+                tag - content_at <= 128 &&
+                text.find('\n', content_at) >= tag) {
+                content_at = tag + 11;
             }
         }
         // Content ignores the whitespace the template wraps it in.
@@ -618,6 +679,9 @@ PflashChatTurnSpan pflash_chat_query_turn(
     chosen.generation_begin = usable < turns.size()
         ? token_at_offset(decoded, turns.back().role_at)
         : (int) prompt.size();
+    chosen.generation_byte = usable < turns.size()
+        ? turns.back().role_at
+        : text.size();
     chosen.later_turns = query_index + 1 < usable;
     if (chosen.role_begin > chosen.content_begin) {
         chosen.role_begin = chosen.content_begin;
@@ -631,6 +695,7 @@ PflashChatTurnSpan pflash_chat_query_turn(
         out.turn_end = token_from(turn.close_end);
         out.role_begin = (std::min)(out.role_begin, out.content_begin);
         out.role = turn.role;
+        out.headerless = turn.headerless;
         chosen.turns.push_back(std::move(out));
     }
     chosen.query_turn = (int) query_index;
@@ -796,6 +861,15 @@ static bool prompt_ends_in_open_think(const std::string & prompt,
     }
     if (end >= kThinkOpenLen &&
         prompt.compare(end - kThinkOpenLen, kThinkOpenLen, kThinkOpen) == 0) {
+        return true;
+    }
+    // Gemma 4 names its thinking channel. The prompt leaves it open after a
+    // tool result; the closed one of a turn without thinking ends in
+    // <channel|>.
+    static constexpr char kGemmaThinkOpen[] = "<|channel>thought";
+    static constexpr size_t kGemmaThinkOpenLen = sizeof(kGemmaThinkOpen) - 1;
+    if (arch == "gemma4" && end >= kGemmaThinkOpenLen &&
+        prompt.compare(end - kGemmaThinkOpenLen, kGemmaThinkOpenLen, kGemmaThinkOpen) == 0) {
         return true;
     }
     return arch == "nemochonk" && end >= kNemoThinkOpenLen &&
@@ -1105,7 +1179,9 @@ static const std::vector<std::string> kApiEndpoints = {
     "GET /status",
     "GET /status/events",
     "GET /status/json",
+    "GET /v1/cache/entries",
     "GET /v1/models",
+    "POST /v1/cache/clear",
     "POST /v1/chat/completions",
     "POST /v1/messages",
     "POST /v1/messages/count_tokens",
@@ -2119,6 +2195,10 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // Commits prune the snapshots they supersede: single-sequence serving in
     // KvCache::trim_after_commit, the concurrent scheduler as each capture lands.
     prefix_cache_.set_prunes_superseded(true);
+    const int min_capture = env_nonneg_int(
+        "LUCE_PC_MIN_CAPTURE_TOKENS",
+        config.min_prefix_capture_tokens > 0 ? config.min_prefix_capture_tokens : 0);
+    prefix_cache_.set_min_capture_tokens(min_capture);
     // Where the backend can drop a snapshot's attention rows, the turns a
     // commit supersedes stay as state-only backups (0: it cannot, and they
     // are freed as before). Concurrent serving asks its engine instead.
@@ -2130,6 +2210,8 @@ HttpServer::HttpServer(luce::engine::LuceEngine & engine,
     // different model, max_ctx, or chat_template (gemma4 ↔ qwen3.6, etc.).
     if (!disk_cache_.disabled()) {
         disk_cache_.set_identity_salt(compute_disk_cache_salt(config));
+        disk_cache_.set_layout_meta(
+            config.model_name, config.arch, config.kv_cache_k, config.kv_cache_v);
     }
     disk_cache_.init();
     // Report the effective state after initialization failure or a directory
@@ -2457,7 +2539,10 @@ HttpServer::~HttpServer() {
 
 void HttpServer::shutdown() {
     // Signal worker and accept loop to stop.
-    stopping_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stopping_.store(true);
+    }
     queue_cv_.notify_all();
     if (socket_is_valid(listen_fd_)) {
         socket_close(listen_fd_);
@@ -2465,6 +2550,7 @@ void HttpServer::shutdown() {
     }
     engine_.stop_serving();
     cancel_queued_residency_ops();
+    cancel_queued_cache_ops();
     if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
 
     // Close SSE client connections.
@@ -2506,8 +2592,10 @@ bool HttpServer::start_worker() {
     // and before the serving thread, the engine's one caller, starts. The
     // one-request worker has one slot whose cache holds the whole context.
     if (BatchEngine * engine = allow_concurrent ? backend_.batch_engine() : nullptr) {
+        has_batch_engine_.store(true, std::memory_order_release);
         load_.configure(engine->slot_count(), engine->kv_pool_tokens().total);
     } else {
+        has_batch_engine_.store(false, std::memory_order_release);
         load_.configure(1, config_.max_ctx);
     }
     luce::engine::LuceEngine::ServingLoops loops;
@@ -2739,8 +2827,14 @@ int HttpServer::run(const std::vector<HttpServer *> & models) {
     engine_.stop_serving();
     for (auto & model : models_) model.server->engine_.stop_serving();
     if (thermal_hint_thread_.joinable()) thermal_hint_thread_.join();
-    // The serving thread is gone: residency operations still queued never run.
+    // The serving thread is gone: residency and cache operations still queued never run.
     cancel_queued_residency_ops();
+    cancel_queued_cache_ops();
+    for (auto & model : models_) {
+        if (model.server == this) continue;
+        model.server->cancel_queued_residency_ops();
+        model.server->cancel_queued_cache_ops();
+    }
 
     // Every handler borrows a model context. Do not destroy those contexts
     // after an arbitrary grace period. Reads poll stopping_; workers have
@@ -2959,6 +3053,64 @@ void HttpServer::handle_client(SocketHandle fd) {
         } else {
             send_error(fd, 404, "no shared prefix " + id);
         }
+        socket_close(fd);
+        return;
+    }
+
+    if (hr.method == "GET" && hr.path == "/v1/cache/entries") {
+        json models_arr = json::array();
+        models_arr.push_back(cache_entries_json());
+        for (const auto & routed : models_) {
+            if (routed.server == this) continue;
+            models_arr.push_back(routed.server->cache_entries_json());
+        }
+        if (models_arr.size() > 1) {
+            std::unordered_map<std::string, std::unordered_set<std::string>> active_layouts_by_dir;
+            for (const auto & model_obj : models_arr) {
+                const std::string dir = model_obj.value("disk_dir", std::string());
+                if (dir.empty()) continue;
+                const std::string layout = model_obj.value("disk_layout", std::string());
+                if (!layout.empty()) active_layouts_by_dir[dir].insert(layout);
+                const auto entries_it = model_obj.find("disk_entries");
+                if (entries_it == model_obj.end() || !entries_it->is_array()) continue;
+                for (const auto & e : *entries_it) {
+                    if (e.value("active_layout", false)) {
+                        const std::string lid = e.value("layout_id", std::string());
+                        if (!lid.empty()) active_layouts_by_dir[dir].insert(lid);
+                    }
+                }
+            }
+            std::unordered_map<std::string, std::unordered_set<std::string>> seen_inactive_by_dir;
+            for (auto & model_obj : models_arr) {
+                const std::string dir = model_obj.value("disk_dir", std::string());
+                if (dir.empty()) continue;
+                auto entries_it = model_obj.find("disk_entries");
+                if (entries_it == model_obj.end() || !entries_it->is_array()) continue;
+                const auto & active_layouts = active_layouts_by_dir[dir];
+                auto & seen_inactive = seen_inactive_by_dir[dir];
+                json filtered = json::array();
+                for (auto & e : *entries_it) {
+                    if (e.value("active_layout", false)) {
+                        filtered.push_back(std::move(e));
+                        continue;
+                    }
+                    const std::string lid = e.value("layout_id", std::string());
+                    if (!lid.empty() && active_layouts.count(lid) != 0) continue;
+                    const std::string rel = e.value("rel_path", std::string());
+                    if (!rel.empty() && !seen_inactive.insert(rel).second) continue;
+                    filtered.push_back(std::move(e));
+                }
+                *entries_it = std::move(filtered);
+            }
+        }
+        send_response(fd, 200, "application/json",
+                      wire_json(json{{"object", "cache_entries"},
+                                     {"models", std::move(models_arr)}}) + "\n");
+        socket_close(fd);
+        return;
+    }
+    if (hr.method == "POST" && hr.path == "/v1/cache/clear") {
+        handle_cache_clear_request(fd, hr.body);
         socket_close(fd);
         return;
     }
@@ -3242,6 +3394,136 @@ std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
     });
 }
 
+std::string default_thinking_marker(const std::string & arch,
+                                    const std::string & card_marker) {
+    if (!card_marker.empty()) return card_marker;
+    if (arch == "gemma4") return "<channel|>";
+    if (arch_is_inkling2_family(arch)) return "<|end_message|>";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return "<|eom|>";
+    if (arch == "nemochonk") return "[/THINK]";
+    return "</think>";
+}
+
+// What a model that decides itself whether to think opens its thinking with.
+// Empty for one whose prompt opens it.
+static std::string default_thinking_open(const std::string & arch) {
+    if (arch == "gemma4") return "<|channel>";
+    if (arch_is_inkling2_family(arch)) return "<|message_model|><|content_thinking|>";
+    if (arch == "muse_glimmer" || arch == "muse-glimmer") return " to=self<|message|>";
+    if (arch == "nemochonk") return "[THINK]";
+    return {};
+}
+
+static bool thinking_marker_is_structural(const Tokenizer & tokenizer,
+                                          const std::vector<int32_t> & ids) {
+    if (ids.empty()) return false;
+    for (int32_t id : ids) {
+        if (id < 0 || !tokenizer.is_added_token(id)) return false;
+    }
+    return true;
+}
+
+std::string configure_thinking_markers(ServerConfig & config,
+                                       const Tokenizer & tokenizer,
+                                       const std::string & card_marker,
+                                       const std::string & card_hint) {
+    const std::string marker = default_thinking_marker(config.arch, card_marker);
+    const int32_t marker_id = tokenizer.token_to_id(marker);
+    if (marker_id >= 0 && tokenizer.is_added_token(marker_id)) {
+        config.think_marker_token_ids = {marker_id};
+    } else {
+        config.think_marker_token_ids = tokenizer.encode(marker);
+    }
+    const std::string open = default_thinking_open(config.arch);
+    if (!open.empty()) {
+        const int32_t open_id = tokenizer.token_to_id(open);
+        config.think_open_token_ids = open_id >= 0
+            ? std::vector<int32_t>{open_id}
+            : tokenizer.encode(open);
+    }
+    config.think_close_token_ids.clear();
+    if (config.hard_limit_reply_budget <= 0) {
+        return {};
+    }
+    const bool muse = config.arch == "muse_glimmer" || config.arch == "muse-glimmer";
+    // Muse's assistant turn is recipient-envelope messages; closing
+    // thinking ends the current self message and opens a user answer.
+    const std::string muse_close = "<|eom|><|start|>assistant to=user<|message|>";
+    const std::string close_text = !card_hint.empty()
+                                       ? card_hint
+                                       : (muse ? muse_close : marker);
+    config.think_close_token_ids = tokenizer.encode(close_text);
+    return close_text;
+}
+
+bool thinking_tags_are_tokens(const ServerConfig & config,
+                              const Tokenizer & tokenizer,
+                              const std::string & chat_codec_id) {
+    const auto has_added_marker = [&](const char * text) {
+        const int32_t id = tokenizer.token_to_id(text);
+        return id >= 0 && tokenizer.is_added_token(id);
+    };
+    if (config.arch == "nemochonk" || chat_codec_id.rfind("nemochonk/", 0) == 0) {
+        return has_added_marker("[/THINK]");
+    }
+    if (config.arch == "gemma4") {
+        return has_added_marker("<channel|>");
+    }
+    if (arch_is_inkling2_family(config.arch) || chat_codec_id.rfind("inkling2/", 0) == 0) {
+        return has_added_marker("<|end_message|>") || think_close_token(tokenizer) >= 0;
+    }
+    if (!chat_codec_id.empty()) {
+        return think_close_token(tokenizer) >= 0 ||
+               thinking_marker_is_structural(tokenizer, config.think_marker_token_ids);
+    }
+    return false;
+}
+
+void configure_thinking_wait(OutputConstraint::Options & options,
+                             const ServerConfig & config,
+                             const Tokenizer & tokenizer,
+                             const std::string & chat_codec_id) {
+    const bool is_nemochonk = config.arch == "nemochonk" ||
+        chat_codec_id.rfind("nemochonk/", 0) == 0;
+    const std::string fallback_arch = is_nemochonk ? std::string("nemochonk") : config.arch;
+    options.wait_for = config.think_marker_token_ids.empty()
+        ? default_thinking_marker(fallback_arch)
+        : tokenizer.decode(config.think_marker_token_ids);
+    options.wait_for_token = -1;
+    options.wait_for_tokens.clear();
+    if (!thinking_tags_are_tokens(config, tokenizer, chat_codec_id)) {
+        return;
+    }
+    if (!config.think_marker_token_ids.empty()) {
+        // Only promote to structural token matching when every marker token is a
+        // verified added/control token; ordinary BPE pieces must stay text-matched.
+        if (thinking_marker_is_structural(tokenizer, config.think_marker_token_ids)) {
+            options.wait_for_tokens = config.think_marker_token_ids;
+            if (config.think_marker_token_ids.size() == 1) {
+                options.wait_for_token = config.think_marker_token_ids.front();
+            }
+        }
+        return;
+    }
+    int32_t close_id = -1;
+    if (is_nemochonk) {
+        const int32_t id = tokenizer.token_to_id("[/THINK]");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else if (config.arch == "gemma4") {
+        const int32_t id = tokenizer.token_to_id("<channel|>");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else if (arch_is_inkling2_family(config.arch) || chat_codec_id.rfind("inkling2/", 0) == 0) {
+        const int32_t id = tokenizer.token_to_id("<|end_message|>");
+        if (id >= 0 && tokenizer.is_added_token(id)) close_id = id;
+    } else {
+        close_id = think_close_token(tokenizer);
+    }
+    if (close_id >= 0) {
+        options.wait_for_token = close_id;
+        options.wait_for_tokens = {close_id};
+    }
+}
+
 json pflash_passthrough_body(
         const ServerConfig & config, const ParsedRequest & req,
         const std::string & upstream_model, int effective_max_output) {
@@ -3311,6 +3593,7 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     // allows only its template's call format.
     std::vector<std::string> openers;
     if (has_tools) openers = chat_codec_ ? chat_codec_->tool_call_openers() : tool_call_openers(req.tools);
+    if (has_tools && config_.arch == "gemma4") openers.push_back(GEMMA_CALL_OPEN);
 
     const bool is_custom = has_custom && !must_call;
     std::string grammar;
@@ -3333,23 +3616,8 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
     }
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
-        const bool is_nemochonk = config_.arch == "nemochonk" ||
-            (chat_codec_ && chat_codec_->id().rfind("nemochonk/", 0) == 0);
-        options.wait_for = config_.think_marker_token_ids.empty()
-            ? std::string(is_nemochonk ? "[/THINK]" : "</think>")
-            : tokenizer_.decode(config_.think_marker_token_ids);
-        if (think_tags_are_tokens()) {
-            if (config_.think_marker_token_ids.size() == 1) {
-                options.wait_for_token = config_.think_marker_token_ids.front();
-            } else if (is_nemochonk) {
-                const int32_t close_id = tokenizer_.token_to_id("[/THINK]");
-                if (close_id >= 0 && tokenizer_.is_added_token(close_id)) {
-                    options.wait_for_token = close_id;
-                }
-            } else {
-                options.wait_for_token = think_close_token(tokenizer_);
-            }
-        }
+        http_detail::configure_thinking_wait(
+            options, config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
     }
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
@@ -5403,6 +5671,21 @@ std::string HttpServer::apply_pflash_compression(
                                 {turn.role_begin, turn.turn_end});
                         }
                     }
+                    const auto reply_query_end = [&](
+                            const http_detail::PflashChatTurn & user_turn,
+                            const http_detail::PflashChatTurn & reply_turn) -> int {
+                        // Headerless reply (Mistral 5 [/INST]<reply>): anchor on the
+                        // closing delimiter of the preceding user turn even if the
+                        // reply begins with leading whitespace/newline tokens.
+                        if (reply_turn.headerless) {
+                            return user_turn.turn_end > user_turn.content_end
+                                ? user_turn.turn_end : -1;
+                        }
+                        if (reply_turn.content_begin > reply_turn.role_begin) {
+                            return reply_turn.content_begin;
+                        }
+                        return -1;
+                    };
                     constexpr size_t history_queries = 3;
                     for (int index = chat_turn.query_turn - 1;
                          index >= 0 &&
@@ -5416,11 +5699,11 @@ std::string HttpServer::apply_pflash_compression(
                             // header of the reply that followed it.
                             const size_t reply = (size_t) index + 1;
                             if (reply < chat_turn.turns.size() &&
-                                chat_turn.turns[reply].role != "user" &&
-                                chat_turn.turns[reply].content_begin >
-                                    chat_turn.turns[reply].role_begin) {
-                                const int end = chat_turn.turns[reply].content_begin;
-                                history_query_spans.push_back({end - 1, end});
+                                chat_turn.turns[reply].role != "user") {
+                                const int end = reply_query_end(turn, chat_turn.turns[reply]);
+                                if (end > 0) {
+                                    history_query_spans.push_back({end - 1, end});
+                                }
                             }
                             continue;
                         }
@@ -5442,11 +5725,13 @@ std::string HttpServer::apply_pflash_compression(
                     if (prompt_end_query && history_queries > 0 &&
                         chat_turn.query_turn >= 0 &&
                         reply < chat_turn.turns.size() &&
-                        chat_turn.turns[reply].role != "user" &&
-                        chat_turn.turns[reply].content_begin >
-                            chat_turn.turns[reply].role_begin) {
-                        const int end = chat_turn.turns[reply].content_begin;
-                        keep_query_spans.push_back({end - 1, end});
+                        chat_turn.turns[reply].role != "user") {
+                        const int end = reply_query_end(
+                            chat_turn.turns[(size_t) chat_turn.query_turn],
+                            chat_turn.turns[reply]);
+                        if (end > 0) {
+                            keep_query_spans.push_back({end - 1, end});
+                        }
                     }
                 }
                 // The content spans of the latest ``count`` human messages
@@ -5695,9 +5980,13 @@ http_detail::PflashRestorablePrefix HttpServer::restorable_prefix_tokens(
         const std::vector<int32_t> & prompt,
         const DiskPrefixCachePolicy & disk_policy) {
     const int ram = ram_restorable_prefix_tokens(prompt);
+    const bool engine_private =
+        engine_checkpoints_.has_value() && engine_checkpoints_->supported() &&
+        !engine_checkpoints_->in_backend_slots();
     // The generation path looks the whole prompt up on disk only in Full
-    // scope; its probe is index-only, so is this one.
-    const bool disk_enabled = !disk_cache_.disabled() &&
+    // scope; its probe is index-only, so is this one. Engines with private
+    // concurrent checkpoints do not use the concurrent disk cache.
+    const bool disk_enabled = !engine_private && !disk_cache_.disabled() &&
         disk_policy.mode == DiskPrefixCacheMode::Full;
     int disk = 0;
     if (disk_enabled) {
@@ -5709,18 +5998,30 @@ http_detail::PflashRestorablePrefix HttpServer::restorable_prefix_tokens(
 
 int HttpServer::ram_restorable_prefix_tokens(
         const std::vector<int32_t> & prompt) {
+    // Engines whose concurrent checkpoints live privately in the BatchEngine
+    // (MuseGlimmerBatchEngine, NemochonkBatchEngine) do not populate
+    // BackendCheckpoints::used(). Probe them directly via engine_checkpoints_.
+    const bool engine_private =
+        engine_checkpoints_.has_value() && engine_checkpoints_->supported() &&
+        !engine_checkpoints_->in_backend_slots();
     // The snapshot the generation path would restore, if any; the backend then
     // says what a restore really skips (a KVFlash live session can cover more,
     // or a pooled snapshot less, than the snapshot itself holds).
     Checkpoint snapshot;
     int snapshot_tokens = 0;
-    int limit = prefix_cache_.disabled() ? 0 : (int) prompt.size();
+    int limit = prefix_cache_.disabled()
+        ? 0
+        : (engine_private ? (int) prompt.size() - 1 : (int) prompt.size());
     while (limit > 0) {
         const auto [slot, length] =
             prefix_cache_.lookup_candidate(prompt, limit);
         if (slot < 0 || length <= 0) break;
         const Checkpoint candidate = checkpoint_of(slot);
-        if (checkpoints_.used(candidate)) {
+        if (engine_private) {
+            if (engine_checkpoints_->restorable(candidate, length)) {
+                return length;
+            }
+        } else if (checkpoints_.used(candidate)) {
             const int position = checkpoints_.position(candidate);
             if (position > 0) {
                 snapshot = candidate;
@@ -5732,6 +6033,7 @@ int HttpServer::ram_restorable_prefix_tokens(
         // generation path invalidates it when it gets there.
         limit = length - 1;
     }
+    if (engine_private) return 0;
     return checkpoints_.restorable_prefix(prompt, snapshot, snapshot_tokens);
 }
 
@@ -5927,17 +6229,6 @@ std::string HttpServer::apply_unified_view(
         (turn.generation_begin >= input && !empty_generation_prompt)) {
         return serve_raw("no_generation_prompt");
     }
-    // The generation prompt, in target tokens: the raw prompt and every served prompt end with it.
-    const std::vector<int32_t> generation = empty_generation_prompt
-        ? std::vector<int32_t>{}
-        : pflash_generation_tokens(drafter_ids, turn.generation_begin);
-    if (!empty_generation_prompt &&
-        (generation.empty() || generation.size() >= raw.size() ||
-         !std::equal(generation.begin(), generation.end(), raw.end() - (long) generation.size()))) {
-        return serve_raw("generation_mismatch");
-    }
-    const int raw_gen_begin = prompt_tokens - (int) generation.size();
-
     // Both tokenisations decode to one text; units are cut where both start a token.
     const auto td = http_detail::decode_prompt_with_offsets(tokenizer_, raw);
     const auto dd = http_detail::decode_prompt_with_offsets(*drafter_tokenizer_, drafter_ids);
@@ -5951,6 +6242,27 @@ std::string HttpServer::apply_unified_view(
         }
         return *it == at ? (int) (it - decoded.token_begin.begin()) : -1;
     };
+    // The generation prompt, in target tokens: the raw prompt and every served prompt end with it.
+    // Prefer byte-exact lookup in the target tokenisation so a drafter merge across the boundary
+    // (e.g. "|><|" spanning "<|eot|><|start|>") does not corrupt the generation tail.
+    std::vector<int32_t> generation;
+    if (!empty_generation_prompt) {
+        if (turn.generation_byte != std::string::npos && turn.generation_byte < td.text.size()) {
+            const int gen_tok = token_at(td, turn.generation_byte);
+            if (gen_tok > 0 && gen_tok < prompt_tokens) {
+                generation.assign(raw.begin() + gen_tok, raw.end());
+            }
+        }
+        if (generation.empty()) {
+            generation = pflash_generation_tokens(drafter_ids, turn.generation_begin);
+        }
+    }
+    if (!empty_generation_prompt &&
+        (generation.empty() || generation.size() >= raw.size() ||
+         !std::equal(generation.begin(), generation.end(), raw.end() - (long) generation.size()))) {
+        return serve_raw("generation_mismatch");
+    }
+    const int raw_gen_begin = prompt_tokens - (int) generation.size();
     // The first token starting at or after ``at``.
     const auto token_from = [] (const http_detail::DecodedPrompt & decoded, size_t at) {
         return (int) (std::lower_bound(decoded.token_begin.begin(), decoded.token_begin.end(), at) -
@@ -6362,7 +6674,8 @@ std::string HttpServer::apply_unified_view(
                     : text.size();
                 size_t insert_byte = last_cand.ce;
                 if (turn_end > last_cand.ce) {
-                    for (const char * tag : {"</tool_response>", "</tool_result>"}) {
+                    for (const char * tag : {"</tool_response>", "</tool_result>",
+                                             "</tool_output>"}) {
                         const size_t tag_len = std::strlen(tag);
                         const size_t pos = text.find(tag, last_cand.ce);
                         if (pos != std::string::npos && pos + tag_len <= turn_end) {
@@ -7618,7 +7931,7 @@ std::string HttpServer::session_replay_blob(const ParsedRequest & req,
         if (!raw.empty()) entries.push_back({{"ids", ids}, {"raw", raw}});
     }
     if (entries.empty()) return std::string();
-    return json{{"tool_memory", entries}}.dump();
+    return wire_json(json{{"tool_memory", entries}});  // the text is as generated
 }
 
 void HttpServer::restore_replay_blobs() {
@@ -7722,6 +8035,18 @@ void HttpServer::publish_memory_report() {
             {"other_bytes", report.cache.other_bytes},
             {"host_state_bytes", report.cache.host_state_bytes},
         };
+        if (!report.cache.slots.empty()) {
+            json cache_slots = json::array();
+            for (const auto & ls : report.cache.slots) {
+                cache_slots.push_back({
+                    {"slot", ls.slot},
+                    {"busy", ls.busy},
+                    {"tokens", ls.tokens},
+                    {"capacity_tokens", ls.capacity_tokens},
+                });
+            }
+            cache["slots"] = std::move(cache_slots);
+        }
     }
     // Slot ranges: inline prefix entries, then the exact-prompt cache, and
     // the last backend slot stages disk-cache hits.
@@ -7733,13 +8058,20 @@ void HttpServer::publish_memory_report() {
             : snap.slot >= prefix_slots ? "prefill_cache"
             : prefix_cache_.agent_turn(snap.slot) ? "agent_turn"
             : "prefix";
+        const bool is_prefix_slot = (snap.slot >= 0 && snap.slot < prefix_slots);
         // Host-side copies are system RAM wherever the buffer lives.
         (snap.host ? host_bytes : device_bytes) += snap.bytes;
         host_bytes += snap.host_copy_bytes;
-        slots.push_back({{"slot", snap.slot}, {"kind", kind},
-                         {"tokens", snap.tokens},
-                         {"bytes", snap.bytes + snap.host_copy_bytes},
-                         {"location", snap.host ? "host" : "device"}});
+        json entry = {{"slot", snap.slot}, {"kind", kind},
+                      {"tokens", snap.tokens},
+                      {"bytes", snap.bytes + snap.host_copy_bytes},
+                      {"location", snap.host ? "host" : "device"},
+                      {"state_only", is_prefix_slot ? prefix_cache_.state_only(snap.slot) : false},
+                      {"pinned", is_prefix_slot ? prefix_cache_.pinned(snap.slot) : false}};
+        if (snap.live_slot >= 0) {
+            entry["live_slot"] = snap.live_slot;
+        }
+        slots.push_back(std::move(entry));
     }
     json out = {
         {"cache", std::move(cache)},
@@ -7789,17 +8121,384 @@ json HttpServer::memory_json() const {
         out["reports_published"] = memory_report_requests_;
     }
     out["process"] = process_memory_json();
+    const auto disk = kv_cache_.disk_enabled_for_serving()
+        ? disk_cache_.memory_summary(32)
+        : DiskPrefixCache::DiskMemorySummary{};
+    if (!disk.enabled) {
+        out["disk"] = nullptr;
+    } else {
+        json entries = json::array();
+        for (const auto & e : disk.entries) {
+            entries.push_back({
+                {"tokens", e.tokens},
+                {"bytes", e.bytes},
+                {"last_used_s", e.last_used_s},
+            });
+        }
+        json disk_json = {
+            {"bytes", disk.bytes},
+            {"budget_bytes", disk.budget_bytes},
+            {"count", disk.count},
+            {"entries", std::move(entries)},
+        };
+        const std::string layout_hex = disk_cache_.layout_name();
+        if (!layout_hex.empty()) {
+            disk_json["layout"] = layout_hex;
+        }
+        out["disk"] = std::move(disk_json);
+    }
     return out;
 }
 
+json HttpServer::cache_entries_json() const {
+    const bool has_engine = has_batch_engine_.load(std::memory_order_acquire);
+    const bool released = residency_released_.load(std::memory_order_acquire);
+    const bool can_clear_gpu = has_engine && !released;
+    const bool single_seq_busy = !has_engine && load_.to_json().value("slots_busy", 0) > 0;
+
+    json gpu_slots = json::array();
+    json ram_snapshots = json::array();
+    {
+        std::lock_guard<std::mutex> lock(memory_report_mu_);
+        if (memory_report_.is_object()) {
+            const auto cache_it = memory_report_.find("cache");
+            if (cache_it != memory_report_.end() && cache_it->is_object()) {
+                const auto slots_it = cache_it->find("slots");
+                if (slots_it != cache_it->end() && slots_it->is_array() && !slots_it->empty()) {
+                    for (const auto & slot : *slots_it) {
+                        if (!slot.is_object()) continue;
+                        json entry = slot;
+                        entry["freeable"] = can_clear_gpu && !entry.value("busy", false);
+                        gpu_slots.push_back(std::move(entry));
+                    }
+                } else if (cache_it->contains("capacity_tokens") &&
+                           (*cache_it)["capacity_tokens"].is_number()) {
+                    const json live_tokens = cache_it->value("live_tokens", json(nullptr));
+                    gpu_slots.push_back({
+                        {"slot", 0},
+                        {"busy", single_seq_busy},
+                        {"freeable", false},
+                        {"tokens", live_tokens.is_null() ? json(0) : live_tokens},
+                        {"capacity_tokens", (*cache_it)["capacity_tokens"]},
+                        {"location", cache_it->value("location", "device")},
+                    });
+                }
+            }
+            const auto snaps_it = memory_report_.find("snapshots");
+            if (snaps_it != memory_report_.end() && snaps_it->is_object()) {
+                const auto slots_it = snaps_it->find("slots");
+                if (slots_it != snaps_it->end() && slots_it->is_array()) {
+                    for (const auto & snap : *slots_it) {
+                        if (!snap.is_object()) continue;
+                        if (snap.value("kind", "") == "disk_staging") continue;
+                        if (snap.value("live_slot", -1) >= 0 &&
+                            snap.value("location", "") == "device") {
+                            continue;
+                        }
+                        ram_snapshots.push_back(snap);
+                    }
+                }
+            }
+        }
+    }
+
+    json disk_entries = json::array();
+    if (!disk_cache_.disabled()) {
+        for (const auto & e : disk_cache_.list_entries()) {
+            disk_entries.push_back({
+                {"rel_path", e.rel_path},
+                {"layout_id", e.layout_id},
+                {"token_count", e.token_count},
+                {"cur_pos", e.cur_pos},
+                {"bytes", e.bytes},
+                {"created_at", e.created_at},
+                {"last_used", e.last_used},
+                {"pinned", e.pinned},
+                {"active_layout", e.active_layout},
+            });
+        }
+    }
+
+    return {
+        {"model", config_.model_name},
+        {"can_clear_gpu", can_clear_gpu},
+        {"gpu_slots", std::move(gpu_slots)},
+        {"ram_snapshots", std::move(ram_snapshots)},
+        {"disk_enabled", kv_cache_.disk_enabled_for_serving()},
+        {"disk_dir", disk_cache_.cache_dir()},
+        {"disk_layout", disk_cache_.layout_name()},
+        {"disk_budget_bytes", disk_cache_.budget_bytes()},
+        {"disk_ttl_hours", config_.disk_cache_ttl_hours},
+        {"disk_entries", std::move(disk_entries)},
+    };
+}
+
+void HttpServer::handle_cache_clear_request(SocketHandle fd, const std::string & body) {
+    const json parsed = json::parse(
+        body.empty() ? std::string("{}") : body, nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        send_error(fd, 400, "expected a JSON object");
+        return;
+    }
+
+    HttpServer * target = this;
+    if (parsed.contains("model")) {
+        if (!parsed["model"].is_string()) {
+            send_error(fd, 400, "\"model\" must be a string");
+            return;
+        }
+        const std::string model_name = parsed["model"].get<std::string>();
+        if (!model_name.empty() && model_name != config_.model_name) {
+            target = nullptr;
+            for (const auto & routed : models_) {
+                if (routed.server->config_.model_name == model_name) {
+                    target = routed.server;
+                    break;
+                }
+            }
+            if (!target) {
+                send_error(fd, 404, "model not found: " + model_name);
+                return;
+            }
+        }
+    }
+
+    static constexpr size_t kMaxSlotSelectors = 256;
+    static constexpr size_t kMaxDiskPathSelectors = 512;
+    auto read_int_array = [&](const char * key, std::vector<int> & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        const auto & arr = parsed[key];
+        if (!arr.is_array()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be an array of integers");
+            return false;
+        }
+        if (arr.size() > kMaxSlotSelectors) {
+            send_error(fd, 400, std::string("\"") + key + "\" exceeds maximum of " +
+                                std::to_string(kMaxSlotSelectors) + " entries");
+            return false;
+        }
+        std::unordered_set<int> seen;
+        seen.reserve(arr.size());
+        for (const auto & el : arr) {
+            if (!el.is_number_integer()) {
+                send_error(fd, 400, std::string("\"") + key + "\" must contain only integers");
+                return false;
+            }
+            int val = 0;
+            if (el.is_number_unsigned()) {
+                const uint64_t u = el.get<uint64_t>();
+                if (u > (uint64_t) std::numeric_limits<int>::max()) {
+                    send_error(fd, 400, std::string("\"") + key + "\" values must be in range [0, " +
+                                        std::to_string(std::numeric_limits<int>::max()) + "]");
+                    return false;
+                }
+                val = (int) u;
+            } else {
+                const int64_t s = el.get<int64_t>();
+                if (s < 0 || s > (int64_t) std::numeric_limits<int>::max()) {
+                    send_error(fd, 400, std::string("\"") + key + "\" values must be in range [0, " +
+                                        std::to_string(std::numeric_limits<int>::max()) + "]");
+                    return false;
+                }
+                val = (int) s;
+            }
+            if (seen.insert(val).second) {
+                out.push_back(val);
+            }
+        }
+        return true;
+    };
+    auto read_string_array = [&](const char * key, std::vector<std::string> & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        const auto & arr = parsed[key];
+        if (!arr.is_array()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be an array of strings");
+            return false;
+        }
+        if (arr.size() > kMaxDiskPathSelectors) {
+            send_error(fd, 400, std::string("\"") + key + "\" exceeds maximum of " +
+                                std::to_string(kMaxDiskPathSelectors) + " entries");
+            return false;
+        }
+        std::unordered_set<std::string> seen;
+        seen.reserve(arr.size());
+        for (const auto & el : arr) {
+            if (!el.is_string()) {
+                send_error(fd, 400, std::string("\"") + key + "\" must contain only strings");
+                return false;
+            }
+            std::string s = el.get<std::string>();
+            if (seen.insert(s).second) {
+                out.push_back(std::move(s));
+            }
+        }
+        return true;
+    };
+    auto read_bool = [&](const char * key, bool & out) -> bool {
+        if (!parsed.contains(key)) return true;
+        if (!parsed[key].is_boolean()) {
+            send_error(fd, 400, std::string("\"") + key + "\" must be a boolean");
+            return false;
+        }
+        out = parsed[key].get<bool>();
+        return true;
+    };
+
+    CacheClearRequest clear_req;
+    std::vector<std::string> disk_paths;
+    bool clear_disk = false;
+    std::string clear_disk_layout;
+    if (!read_int_array("gpu_slots", clear_req.gpu_slots) ||
+        !read_int_array("ram_slots", clear_req.ram_slots) ||
+        !read_string_array("disk_paths", disk_paths) ||
+        !read_bool("clear_idle_gpu", clear_req.clear_idle_gpu) ||
+        !read_bool("clear_ram", clear_req.clear_ram) ||
+        !read_bool("clear_disk", clear_disk) ||
+        !read_bool("include_pinned", clear_req.include_pinned)) {
+        return;
+    }
+    if (parsed.contains("clear_disk_layout")) {
+        if (!parsed["clear_disk_layout"].is_string()) {
+            send_error(fd, 400, "\"clear_disk_layout\" must be a string");
+            return;
+        }
+        clear_disk_layout = parsed["clear_disk_layout"].get<std::string>();
+        if (clear_disk_layout.size() != 32) {
+            send_error(fd, 400, "\"clear_disk_layout\" must be exactly 32 hex characters");
+            return;
+        }
+        for (char & c : clear_disk_layout) {
+            const unsigned char uc = (unsigned char) c;
+            if (!std::isxdigit(uc)) {
+                send_error(fd, 400, "\"clear_disk_layout\" must be exactly 32 hex characters");
+                return;
+            }
+            c = (char) std::tolower(uc);
+        }
+    }
+
+    const bool want_runtime =
+        clear_req.clear_idle_gpu || clear_req.clear_ram ||
+        !clear_req.gpu_slots.empty() || !clear_req.ram_slots.empty();
+    const bool want_disk =
+        clear_disk || !clear_disk_layout.empty() || !disk_paths.empty();
+
+    CacheClearResult runtime_res;
+    if (want_runtime && !target->run_cache_clear_op(clear_req, runtime_res)) {
+        if (target->stopping_.load()) {
+            send_error(fd, 503, "server stopping");
+        } else {
+            send_error(fd, 409, "cache clear timed out while model was busy");
+        }
+        return;
+    }
+
+    uint64_t disk_deleted = 0;
+    uint64_t disk_freed_bytes = 0;
+    uint64_t disk_skipped = 0;
+    bool disk_ok = true;
+    std::vector<std::string> all_deleted_paths;
+    if (want_disk && !target->disk_cache_.disabled()) {
+        const bool clear_all_layouts = clear_disk && clear_disk_layout.empty();
+        if (!disk_paths.empty() && !clear_all_layouts) {
+            std::vector<std::string> uncovered_paths;
+            if (clear_disk_layout.empty()) {
+                uncovered_paths = std::move(disk_paths);
+            } else {
+                const std::string layout_prefix = clear_disk_layout + "/";
+                uncovered_paths.reserve(disk_paths.size());
+                for (std::string & p : disk_paths) {
+                    if (p.rfind(layout_prefix, 0) == 0) continue;
+                    uncovered_paths.push_back(std::move(p));
+                }
+            }
+            if (!uncovered_paths.empty()) {
+                const DiskDeleteResult dr =
+                    target->disk_cache_.delete_entries(uncovered_paths, clear_req.include_pinned);
+                disk_deleted += dr.deleted;
+                disk_freed_bytes += dr.freed_bytes;
+                disk_skipped += dr.skipped;
+                if (!dr.ok) disk_ok = false;
+                all_deleted_paths.insert(all_deleted_paths.end(),
+                                         dr.deleted_paths.begin(), dr.deleted_paths.end());
+            }
+        }
+        if (clear_disk || !clear_disk_layout.empty()) {
+            const DiskDeleteResult dr =
+                target->disk_cache_.clear_disk(clear_disk_layout, clear_req.include_pinned);
+            disk_deleted += dr.deleted;
+            disk_freed_bytes += dr.freed_bytes;
+            disk_skipped += dr.skipped;
+            if (!dr.ok) disk_ok = false;
+            all_deleted_paths.insert(all_deleted_paths.end(),
+                                     dr.deleted_paths.begin(), dr.deleted_paths.end());
+        }
+    }
+
+    if (!all_deleted_paths.empty()) {
+        // Reconcile pins.json immediately on the HTTP thread across all
+        // routed models sharing a catalog so updates are never lost on a
+        // serving-thread timeout.
+        const std::unordered_set<std::string> del_set(
+            all_deleted_paths.begin(), all_deleted_paths.end());
+        std::unordered_set<PrefixPins *> seen_pins;
+        auto prune_server_pins = [&](HttpServer * srv) {
+            if (!srv || !srv->shared_prefix_pins_) return;
+            if (seen_pins.insert(srv->shared_prefix_pins_.get()).second) {
+                srv->shared_prefix_pins_->prune_files(del_set);
+            }
+        };
+        prune_server_pins(this);
+        prune_server_pins(target);
+        for (const auto & routed : models_) {
+            prune_server_pins(routed.server);
+        }
+
+        const std::string target_dir = target->disk_cache_.cache_dir();
+        std::unordered_set<HttpServer *> seen_servers;
+        auto queue_reconcile = [&](HttpServer * srv) {
+            if (!srv || !seen_servers.insert(srv).second) return;
+            if (srv != target &&
+                (target_dir.empty() || srv->disk_cache_.cache_dir() != target_dir)) {
+                return;
+            }
+            CacheClearRequest reconcile_req;
+            reconcile_req.deleted_disk_paths = all_deleted_paths;
+            CacheClearResult reconcile_res;
+            if (!srv->run_cache_clear_op(reconcile_req, reconcile_res)) {
+                std::fprintf(stderr,
+                    "[server] failed to reconcile %zu deleted disk cache path(s) on serving thread for %s\n",
+                    reconcile_req.deleted_disk_paths.size(),
+                    srv->config_.model_name.c_str());
+            }
+        };
+        queue_reconcile(target);
+        for (const auto & routed : models_) {
+            queue_reconcile(routed.server);
+        }
+    }
+
+    json out = {
+        {"ok", disk_ok},
+        {"model", target->config_.model_name},
+        {"gpu_cleared", std::move(runtime_res.gpu_cleared)},
+        {"gpu_skipped_busy", std::move(runtime_res.gpu_skipped_busy)},
+        {"ram_freed", std::move(runtime_res.ram_freed)},
+        {"ram_skipped", std::move(runtime_res.ram_skipped)},
+        {"ram_freed_bytes", runtime_res.ram_freed_bytes},
+        {"disk_deleted", disk_deleted},
+        {"disk_freed_bytes", disk_freed_bytes},
+        {"disk_skipped", disk_skipped},
+    };
+    if (!disk_ok) {
+        out["error"] = "disk cache operation failed (index lock unavailable)";
+    }
+    send_response(fd, disk_ok ? 200 : 503, "application/json", wire_json(out) + "\n");
+}
+
 bool HttpServer::think_tags_are_tokens() const {
-    // NemoChonk uses [THINK]/[/THINK] control tokens as thinking boundaries
-    // (think_close_token checks "</think>", so arch/codec match explicitly).
-    return config_.arch == "nemochonk" ||
-        (chat_codec_ &&
-         (think_close_token(tokenizer_) >= 0 ||
-          chat_codec_->id().rfind("inkling2/", 0) == 0 ||
-          chat_codec_->id().rfind("nemochonk/", 0) == 0));
+    return http_detail::thinking_tags_are_tokens(
+        config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
 }
 
 bool HttpServer::save_generated_turn(
@@ -7876,8 +8575,11 @@ bool HttpServer::save_generated_turn(
 std::vector<ChatMessage> HttpServer::remember_tool_turn(
         const ParsedRequest & req, const std::vector<int32_t> & tokens,
         const SseEmitter & emitter) {
+    // What the emitter remembers of an Anthropic turn has the thinking in
+    // <think> tags. Gemma 4 has its own.
     const bool supported_format = req.format == ApiFormat::OPENAI_CHAT ||
-        req.format == ApiFormat::RESPONSES;
+        req.format == ApiFormat::RESPONSES ||
+        (req.format == ApiFormat::ANTHROPIC && config_.arch == "gemma4");
     const bool tool_turn = !req.tools.empty() && !emitter.tool_calls().empty() &&
         !emitter.accumulated_raw().empty();
     // Arbitrary Jinja templates need structured calls to render their results;
@@ -7940,8 +8642,15 @@ bool HttpServer::remember_codec_turn(const ParsedRequest & req, const std::vecto
     }
     const std::vector<int32_t> reply(generated.begin(), generated.end() - 1);
     TurnMemory::Turn turn;
-    if (!chat_codec_->generated_turn(req.rendered_prompt, req.prompt_tokens, reply, tokenizer_,
-                                     req.tools, message, turn)) {
+    try {
+        if (!chat_codec_->generated_turn(req.rendered_prompt, req.prompt_tokens, reply, tokenizer_,
+                                         req.tools, message, turn)) {
+            return false;
+        }
+        for (const auto & call : message.tool_calls) (void) call.arguments.dump();
+    } catch (const json::exception &) {
+        // A call with an unfinished character has no JSON. The client got
+        // U+FFFD in its place, so this is not the turn it sends back either.
         return false;
     }
     // The turn's key: the prompt it followed. Not with images, whose markers
@@ -8004,7 +8713,8 @@ void HttpServer::remember_agent_turn(
         }
     } else {
         std::vector<ChatMessage> messages = remember_tool_turn(req, result.tokens, emitter);
-        if (messages.empty()) return;
+        // The prefix cache keeps chat and Responses turns only.
+        if (messages.empty() || req.format == ApiFormat::ANTHROPIC) return;
 
         // A tool-checks note pass renders a conversation the client never sends
         // back (its calls' text is remembered above); a context-pruned request
@@ -8300,6 +9010,8 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
     }
     emitter->set_think_tags_are_tokens(think_tags_are_tokens());
     emitter->set_bare_tool_name_call(config_.arch == "laguna");
+    emitter->set_gemma_tool_calls(config_.arch == "gemma4",
+                                  http_detail::tool_choice_requires_call(req.tool_choice));
     emitter->set_thinking_opt_in(req.thinking_opt_in);
     if (req.stream) {
         emitter->set_openai_stream_usage(openai_stream_include_usage(req.raw_body));
@@ -8976,18 +9688,163 @@ void HttpServer::enqueue(ServerJob * job) {
 
 bool HttpServer::has_pending_jobs() {
     std::lock_guard<std::mutex> lock(queue_mu_);
-    return queue_head_ != nullptr || residency_head_ != nullptr;
+    return queue_head_ != nullptr || residency_head_ != nullptr || cache_op_head_ != nullptr;
+}
+
+void HttpServer::unlink_cache_op_locked(CacheClearOp ** link) {
+    CacheClearOp * op = *link;
+    *link = op->next;
+    op->next = nullptr;
+    if (cache_op_tail_ == op) {
+        cache_op_tail_ = nullptr;
+        for (CacheClearOp * q = cache_op_head_; q; q = q->next) cache_op_tail_ = q;
+    }
+}
+
+void HttpServer::cancel_queued_cache_ops() {
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stopping_.store(true);
+    }
+    queue_cv_.notify_all();
+    cache_op_cv_.notify_all();
+}
+
+bool HttpServer::run_cache_clear_op(const CacheClearRequest & req,
+                                    CacheClearResult & out,
+                                    int timeout_ms) {
+    CacheClearOp op;
+    op.req = req;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lk(queue_mu_);
+    if (stopping_.load()) return false;
+    op.next = nullptr;
+    if (cache_op_tail_) cache_op_tail_->next = &op;
+    else cache_op_head_ = &op;
+    cache_op_tail_ = &op;
+    queue_cv_.notify_all();
+    cache_op_cv_.wait_until(lk, deadline, [&] {
+        return op.done || (stopping_.load() && !op.running);
+    });
+    if (!op.done && !op.running) {
+        for (CacheClearOp ** p = &cache_op_head_; *p; p = &(*p)->next) {
+            if (*p == &op) {
+                unlink_cache_op_locked(p);
+                break;
+            }
+        }
+        return false;
+    }
+    if (!op.done) {
+        // Execution already started on the serving thread; wait for it to
+        // finish before stack-owned `op` goes out of scope.
+        cache_op_cv_.wait(lk, [&] { return op.done; });
+    }
+    out = std::move(op.result);
+    return true;
+}
+
+void HttpServer::service_cache_ops(BatchEngine * engine) {
+    static constexpr int kMaxOpsPerTurn = 8;
+    for (int serviced = 0; serviced < kMaxOpsPerTurn; ++serviced) {
+        CacheClearOp * op = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            if (stopping_.load()) return;
+            op = cache_op_head_;
+            if (!op) return;
+            unlink_cache_op_locked(&cache_op_head_);
+            op->running = true;
+        }
+        CacheClearResult res;
+        bool did_pin_reconcile = false;
+        if (!op->req.deleted_disk_paths.empty()) {
+            did_pin_reconcile =
+                kv_cache_.reconcile_deleted_disk_paths(op->req.deleted_disk_paths);
+        }
+        const bool did_runtime_clear =
+            op->req.clear_ram || !op->req.ram_slots.empty() ||
+            op->req.clear_idle_gpu || !op->req.gpu_slots.empty();
+        std::unordered_set<int> non_host_slots;
+        if (op->req.clear_ram || !op->req.ram_slots.empty()) {
+            const ModelBackend::MemoryReport report = backend_.memory_report();
+            for (const auto & snap : report.snapshots) {
+                if (!snap.host && snap.host_copy_bytes == 0) {
+                    non_host_slots.insert(snap.slot);
+                }
+            }
+        }
+        // Run RAM clear before GPU clear so clear_idle_slot() on backends that
+        // spill evicted slot state to host RAM doesn't repopulate RAM right
+        // before clear_all_ram() frees it.
+        if (op->req.clear_ram) {
+            kv_cache_.clear_all_ram(
+                op->req.include_pinned,
+                &res.ram_freed, &res.ram_skipped, &res.ram_freed_bytes,
+                &non_host_slots);
+        } else if (!op->req.ram_slots.empty()) {
+            std::unordered_set<int> seen_ram;
+            for (int s : op->req.ram_slots) {
+                if (!seen_ram.insert(s).second) continue;
+                uint64_t freed_bytes = 0;
+                if (kv_cache_.free_ram_slot(s, op->req.include_pinned, &freed_bytes,
+                                            &non_host_slots)) {
+                    res.ram_freed.push_back(s);
+                    res.ram_freed_bytes += freed_bytes;
+                } else {
+                    res.ram_skipped.push_back(s);
+                }
+            }
+        }
+        std::unordered_set<int> seen_gpu;
+        const bool released = residency_released_.load(std::memory_order_acquire);
+        if (released) {
+            for (int s : op->req.gpu_slots) {
+                if (!seen_gpu.insert(s).second) continue;
+                res.gpu_skipped_busy.push_back(s);
+            }
+        } else {
+            if (op->req.clear_idle_gpu && engine) {
+                for (int s = 0; s < engine->slot_count(); ++s) {
+                    if (!seen_gpu.insert(s).second) continue;
+                    if (engine->clear_idle_slot(s)) {
+                        res.gpu_cleared.push_back(s);
+                    } else {
+                        res.gpu_skipped_busy.push_back(s);
+                    }
+                }
+            }
+            for (int s : op->req.gpu_slots) {
+                if (!seen_gpu.insert(s).second) continue;
+                if (engine && engine->clear_idle_slot(s)) {
+                    res.gpu_cleared.push_back(s);
+                } else {
+                    res.gpu_skipped_busy.push_back(s);
+                }
+            }
+        }
+        if (did_runtime_clear || did_pin_reconcile) {
+            publish_memory_report();
+        }
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            op->result = std::move(res);
+            op->done = true;
+        }
+        cache_op_cv_.notify_all();
+    }
 }
 
 // The only dequeue that runs residency operations (residency.cpp) and brings a
 // released model back: the serving loops call it once nothing runs. The
 // polling dequeues below admit nothing while an operation is queued or the
 // model is released, so running requests finish first.
-ServerJob * HttpServer::dequeue() {
+ServerJob * HttpServer::dequeue(BatchEngine * engine) {
     std::unique_lock<std::mutex> lk(queue_mu_);
     while (true) {
         // Use timed wait so the worker periodically wakes to send SSE heartbeats.
-        while (!queue_head_ && !residency_head_ && !stopping_.load()) {
+        while (!queue_head_ && !residency_head_ && !cache_op_head_ && !stopping_.load()) {
             if (queue_cv_.wait_for(lk, std::chrono::seconds(30)) == std::cv_status::timeout) {
                 // Send SSE heartbeat (comment line) to detect disconnected clients.
                 lk.unlock();
@@ -8997,6 +9854,7 @@ ServerJob * HttpServer::dequeue() {
         }
         if (stopping_.load()) {
             residency_cv_.notify_all();   // queued operations give up
+            cache_op_cv_.notify_all();
             if (!queue_head_) return nullptr;
             if (residency_released_.load(std::memory_order_acquire)) {
                 // Nothing to run it on: answer it instead of loading the model to stop.
@@ -9011,6 +9869,13 @@ ServerJob * HttpServer::dequeue() {
             service_residency_ops();
             lk.lock();
             continue;
+        } else if (cache_op_head_) {
+            lk.unlock();
+            service_cache_ops(engine);
+            lk.lock();
+            if (!queue_head_ || stopping_.load() || residency_head_) {
+                continue;
+            }
         }
         if (!queue_head_) return nullptr;
         if (residency_released_.load(std::memory_order_acquire) && !stopping_.load()) {
@@ -9170,10 +10035,11 @@ int HttpServer::queued_shared_prefix(const std::vector<int32_t> & prompt) {
 ServerJob * HttpServer::dequeue_for(
         std::chrono::steady_clock::duration timeout) {
     std::unique_lock<std::mutex> lk(queue_mu_);
-    if (!queue_head_ && !residency_head_ && !stopping_.load() &&
+    if (!queue_head_ && !residency_head_ && !cache_op_head_ && !stopping_.load() &&
         timeout > std::chrono::steady_clock::duration::zero()) {
         queue_cv_.wait_for(lk, timeout, [&] {
-            return queue_head_ != nullptr || residency_head_ != nullptr || stopping_.load();
+            return queue_head_ != nullptr || residency_head_ != nullptr ||
+                   cache_op_head_ != nullptr || stopping_.load();
         });
     }
     if (residency_blocks_admission_locked()) return nullptr;

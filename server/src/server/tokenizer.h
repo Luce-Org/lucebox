@@ -78,6 +78,11 @@ public:
     // True for a control token (GGUF token type control).
     bool is_control_token(int32_t id) const;
 
+    // True for a token the vocabulary types as normal text, other than the
+    // special IDs its metadata names and repaired markers. False when the
+    // vocabulary carries no token types.
+    bool is_normal_token(int32_t id) const;
+
     // Tekken / Pixtral pre-tokenizer (exposed for unit tests).
     static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bool num3);
 
@@ -112,6 +117,7 @@ private:
         const std::vector<std::pair<size_t, size_t>> & spans,
         const std::vector<int32_t> & as_text) const;
     std::vector<int32_t> control_ids_;  // sorted
+    std::vector<bool> normal_tokens_;
 
     // Special token IDs
     int32_t bos_id_ = -1;

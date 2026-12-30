@@ -99,4 +99,7 @@ int geometric_sample_device_logits_cuda(const float * d_logits,
                                         double r_uniform,
                                         void * stream = nullptr);
 
+// Free calling thread's device scratch if allocated on `device`.
+void geometric_sampler_release_device(int device);
+
 }  // namespace luce::common

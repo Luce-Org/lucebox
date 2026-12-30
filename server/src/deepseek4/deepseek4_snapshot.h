@@ -97,12 +97,16 @@ bool deepseek4_snapshot_declare_at(ggml_context * ctx,
                                    DeepSeek4Snapshot & out);
 
 // Copy the live cache (and the aux the snapshot was declared with) into the
-// allocated snapshot tensors and set `out.cur_pos`.
+// allocated snapshot tensors and set `out.cur_pos`. When `base_snap` is a
+// compatible whole host-resident snapshot of an earlier prefix, its leading
+// compressed/index rows are memcpy'd in host RAM and only the tail rows are
+// fetched from `cache`.
 bool deepseek4_snapshot_fill(const DeepSeek4Cache & cache,
                              const DeepSeek4SnapshotAux * aux,
                              DeepSeek4Snapshot & out,
                              ggml_backend_t cache_backend = nullptr,
-                             bool sync_backend = true);
+                             bool sync_backend = true,
+                             const DeepSeek4Snapshot * base_snap = nullptr);
 
 // declare + allocate on `snapshot_backend` + fill, in a context owned by `out`.
 // `aux == nullptr` produces a snapshot without the aux sidecar (not
@@ -111,7 +115,31 @@ bool deepseek4_snapshot_save(const DeepSeek4Cache & cache,
                              ggml_backend_t snapshot_backend,
                              DeepSeek4Snapshot & out,
                              const DeepSeek4SnapshotAux * aux = nullptr,
-                             ggml_backend_t cache_backend = nullptr);
+                             ggml_backend_t cache_backend = nullptr,
+                             const DeepSeek4Snapshot * base_snap = nullptr);
+
+// Build a snapshot directly from one paged KV cache slot (using the exact same
+// tensor names, types, and shapes as deepseek4_snapshot_declare(), with a
+// zeroed hc_state_snap). When `base_snap` is a compatible whole host-resident
+// snapshot of an earlier prefix, leading compressed/index rows are memcpy'd in
+// host RAM and only tail blocks are copied from `src`.
+bool deepseek4_snapshot_save_paged(const DeepSeek4Weights & w,
+                                   const DeepSeek4PagedCache & src,
+                                   uint32_t slot,
+                                   const int32_t * block_table, uint32_t block_table_len,
+                                   int tokens,
+                                   ggml_backend_t snapshot_backend,
+                                   DeepSeek4Snapshot & out,
+                                   const DeepSeek4SnapshotAux * aux = nullptr,
+                                   const DeepSeek4Snapshot * base_snap = nullptr);
+
+// Exact ggml host buffer allocation size for deepseek4_snapshot_save_paged()
+// (or its state-only form when `state_only` is true).
+size_t deepseek4_paged_snapshot_bytes_estimate(const DeepSeek4Weights & w,
+                                               const DeepSeek4PagedCache & paged,
+                                               int tokens,
+                                               const DeepSeek4SnapshotAux * aux,
+                                               bool state_only = false);
 
 // A state-only `snap` takes its compressed and index rows from `rows_from`,
 // a whole snapshot of a prompt that extends it.
@@ -148,7 +176,9 @@ bool deepseek4_snapshot_bind(ggml_context * ctx,
 bool deepseek4_snapshot_validate(const DeepSeek4Weights & w,
                                  int max_ctx,
                                  const DeepSeek4Snapshot & snap,
-                                 std::string * why);
+                                 std::string * why = nullptr,
+                                 int layer_begin = 0,
+                                 int layer_end = -1);
 
 void free_deepseek4_snapshot(DeepSeek4Snapshot & s);
 

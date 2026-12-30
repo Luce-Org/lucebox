@@ -76,6 +76,8 @@ struct CachedDevVec {
         if (cap < v.size()) {
             if (dev) (void)cudaFree(dev);
             dev = nullptr;
+            cap = 0;
+            host.clear();
             if (cudaMalloc(&dev, v.size() * sizeof(T)) != cudaSuccess) return false;
             cap = v.size();
         }
@@ -209,6 +211,10 @@ bool muse_promote_paged_kv_and_feat_cuda(
     const bool ok = (cudaGetLastError() == cudaSuccess);
     restore();
     return ok;
+}
+
+void muse_compact_release_device_state() {
+    g_state.reset();
 }
 
 }  // namespace luce::common

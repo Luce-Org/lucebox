@@ -5,6 +5,7 @@
 #include "ggml-cuda.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -480,6 +481,108 @@ TEST_CASE(CudaCopyBatchFixture, split_graph_tail_copies) {
     } else {
         REQUIRE(on.tails == 0);
     }
+}
+
+// Train an immediate hop on the very same producer, then put independent
+// compute before its join. An early replay must neither write the old peer
+// address nor attach the new descriptor before the join owns its destination.
+TEST_CASE(CudaCopyBatchFixture, late_join_clears_previous_tail) {
+    if (ggml_backend_cuda_get_device_count() < 2 || hop_copy_kernel_off_by_env()) {
+        SKIP("requires batched peer copies on two devices");
+    }
+    ggml_backend_t gpu = ggml_backend_cuda_init(0);
+    ggml_backend_t peer = ggml_backend_cuda_init(1);
+    REQUIRE(gpu && peer);
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
+    using compute_fn = ggml_status (*)(ggml_backend_t, ggml_cgraph *);
+    const auto early = reg ? (compute_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_compute_early") : nullptr;
+    if (!early) {
+        ggml_backend_free(peer);
+        ggml_backend_free(gpu);
+        SKIP("requires HIP graph support");
+    }
+    const auto profile = ggml_backend_cuda_set_qwen4exp_profile(GGML_CUDA_QWEN4EXP_DEFAULT);
+    ggml_backend_cuda_set_copy_tail(gpu, true);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    REQUIRE(cpu);
+    ggml_backend_t backends[] = {gpu, peer, cpu};
+    auto sched = ggml_backend_sched_new(backends, nullptr, 3, 64, true, false);
+    ggml_backend_sched_set_late_cross_input_split(sched, true);
+    constexpr int n = 1536;
+    ggml_init_params ip{16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead(), nullptr, true};
+    auto * ctx = ggml_init(ip);
+    auto * other = ggml_init(ip);
+    auto * old_dst = ggml_new_tensor_1d(other, GGML_TYPE_F32, n);
+    auto buf = ggml_backend_alloc_ctx_tensors(other, peer);
+    REQUIRE(buf);
+    auto * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    auto * y = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    ggml_set_input(x);
+    ggml_set_input(y);
+    auto * producer = ggml_scale(ctx, x, 2.0f);
+    auto * independent = ggml_scale(ctx, y, 3.0f);
+    auto * join = ggml_add(ctx, independent, producer);
+    auto * prefix = ggml_new_graph(ctx);
+    ggml_build_forward_expand(prefix, producer);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, producer);
+    ggml_build_forward_expand(graph, join);
+    for (auto * t : {x, producer}) ggml_backend_sched_set_tensor_backend(sched, t, gpu);
+    for (auto * t : {y, independent, join}) ggml_backend_sched_set_tensor_backend(sched, t, peer);
+    REQUIRE(ggml_backend_sched_alloc_graph(sched, graph));
+    REQUIRE(ggml_backend_sched_get_n_splits(sched) == 3);
+
+    std::vector<float> input(n, 1.0f), sentinel(n, -1.0f), got(n);
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    const size_t before = ggml_backend_cuda_get_copy_tail_count();
+    for (int step = 0; step < 12; ++step) {
+        REQUIRE(ggml_backend_graph_compute_async(gpu, prefix) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_copy_async(gpu, peer, producer, old_dst);
+        ggml_backend_synchronize(peer);
+        ggml_backend_synchronize(gpu);
+    }
+    const size_t warmed = ggml_backend_cuda_get_copy_tail_count();
+    REQUIRE(warmed > before);
+    const size_t launches = ggml_backend_cuda_get_graph_launch_count();
+    ggml_backend_tensor_set(old_dst, sentinel.data(), 0, ggml_nbytes(old_dst));
+    for (int step = 1; step <= 12; ++step) {
+        std::fill(input.begin(), input.end(), (float) step);
+        ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(y, input.data(), 0, ggml_nbytes(y));
+        REQUIRE(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(join, got.data(), 0, ggml_nbytes(join));
+        REQUIRE(got == std::vector<float>(n, 5.0f * step));
+        ggml_backend_tensor_get(old_dst, got.data(), 0, ggml_nbytes(old_dst));
+        REQUIRE(got == sentinel);
+    }
+    REQUIRE(ggml_backend_cuda_get_copy_tail_count() == warmed);
+    REQUIRE(ggml_backend_cuda_get_graph_launch_count() - launches >= 10);
+
+    // Check submission itself before any other backend call can realize
+    // a deferred launch. The scheduler used this exact graph key above.
+    const size_t submitted = ggml_backend_cuda_get_graph_launch_count();
+    REQUIRE(early(gpu, prefix) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_cuda_get_graph_launch_count() == submitted + 1);
+    ggml_backend_synchronize(gpu);
+
+    // Reverting to an immediate hop must re-establish the patchable tail.
+    for (int step = 0; step < 4; ++step) {
+        REQUIRE(ggml_backend_graph_compute_async(gpu, prefix) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_copy_async(gpu, peer, producer, old_dst);
+        ggml_backend_synchronize(peer);
+        ggml_backend_synchronize(gpu);
+    }
+    REQUIRE(ggml_backend_cuda_get_copy_tail_count() > warmed);
+    ggml_backend_tensor_get(old_dst, got.data(), 0, ggml_nbytes(old_dst));
+    REQUIRE(got == std::vector<float>(n, 24.0f));
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(other);
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(peer);
+    ggml_backend_free(gpu);
+    ggml_backend_cuda_set_qwen4exp_profile(profile);
 }
 
 // A hop copy collected for a later flush (batched kernel copies, as under the Qwen3.8 split profile) is published by

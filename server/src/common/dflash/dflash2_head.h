@@ -13,6 +13,7 @@ namespace luce::common {
 // MUST be called whenever draft weights are freed (park); the batched selector
 // path uses an engine-owned DFlash2BatchSelectorCache instead of TLS state.
 void dflash2_selector_graph_invalidate();
+void dflash2_selector_graph_release(ggml_backend_t live_backend = nullptr);
 uint64_t dflash2_selector_graph_generation();
 
 // Engine-owned cache of batched DFlash2 projection/selector GPU graphs and

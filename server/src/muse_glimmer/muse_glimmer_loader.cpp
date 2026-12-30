@@ -26,6 +26,7 @@
 #include "common/backend_precision.h"
 #include "common/gguf_inspect.h"
 #include "common/gguf_mmap.h"
+#include "common/parallel_upload.h"
 #include "internal.h"
 
 #include <cstdio>
@@ -38,7 +39,8 @@ namespace {
 
 bool copy_tensor_from_file(gguf_context * gctx, const char * name,
                            const void * mmap_base, size_t data_offset,
-                           ggml_tensor * dst) {
+                           ggml_tensor * dst,
+                           std::vector<UploadPiece> & pieces) {
     int idx = gguf_find_tensor(gctx, name);
     if (idx < 0) {
         std::fprintf(stderr, "[muse-glimmer] missing tensor: %s\n", name);
@@ -57,7 +59,7 @@ bool copy_tensor_from_file(gguf_context * gctx, const char * name,
     }
 
     if (src_type == dst_type) {
-        ggml_backend_tensor_set(dst, src, 0, ggml_nbytes(dst));
+        append_upload_pieces(pieces, dst, src, ggml_nbytes(dst));
         return true;
     }
 
@@ -331,7 +333,7 @@ bool load_muse_glimmer_model_sharded(const std::string & path,
             L.is_swa = (il % out.swa_pattern) != (out.swa_pattern - 1);
         }
 
-        out.shard_bufs[si] = ggml_backend_alloc_ctx_tensors(sctx, shards[si].backend);
+        out.shard_bufs[si] = alloc_ctx_tensors_with_kfd_retry(sctx, shards[si].backend);
         if (!out.shard_bufs[si]) {
             set_last_error("ggml_backend_alloc_ctx_tensors failed for Muse Glimmer shard");
             gguf_free(gctx);
@@ -377,26 +379,49 @@ bool load_muse_glimmer_model_sharded(const std::string & path,
     }
 
     bool ok = true;
-    ok &= copy_tensor_from_file(gctx, "output_norm.weight", mm, data_off, out.out_norm);
-    ok &= copy_tensor_from_file(gctx, "output.weight", mm, data_off, out.output);
+    std::vector<UploadPiece> pieces;
+    pieces.reserve((size_t)n_layer * 14 + 4);
+    ok &= copy_tensor_from_file(gctx, "output_norm.weight", mm, data_off, out.out_norm, pieces);
+    ok &= copy_tensor_from_file(gctx, "output.weight", mm, data_off, out.output, pieces);
 
     char nm[128];
     for (int il = 0; il < n_layer; ++il) {
         const auto & L = out.layers[il];
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight",      il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.attn_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.post_attention_norm.weight", il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.attn_post_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wq);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wk);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wv);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wo);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight",      il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wqkv_gate);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.q_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.k_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.post_ffw_norm.weight",  il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_post_norm);
-        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_gate);
-        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_up);
-        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_down);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight",      il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.attn_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.post_attention_norm.weight", il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.attn_post_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wq, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wk, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wv, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wo, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight",      il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.wqkv_gate, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.q_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight",    il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.k_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.post_ffw_norm.weight",  il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_post_norm, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_gate, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight",         il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_up, pieces);
+        std::snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight",       il); ok &= copy_tensor_from_file(gctx, nm, mm, data_off, L.ffn_down, pieces);
+    }
+    if (ok && !pieces.empty()) {
+        bool upload_ok = true;
+        bool err_set = false;
+        try {
+            upload_pieces(pieces, 0, &upload_ok);
+        } catch (const std::exception & e) {
+            set_last_error(std::string("Muse Glimmer weight upload failed: ") + e.what());
+            upload_ok = false;
+            err_set = true;
+        } catch (...) {
+            set_last_error("Muse Glimmer weight upload failed");
+            upload_ok = false;
+            err_set = true;
+        }
+        if (!upload_ok) {
+            if (!err_set) set_last_error("Muse Glimmer weight upload failed");
+            gguf_free(gctx);
+            cleanup_allocs();
+            return false;
+        }
     }
     // CPU embedder: token_embd stays in the mmap (get_rows lacks q4_K).
     {

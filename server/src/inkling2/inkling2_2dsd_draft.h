@@ -7,6 +7,7 @@
 #pragma once
 
 #include "inkling2_cache.h"
+#include "inkling2_shortlist.h"
 #include "inkling2_internal.h"
 
 #include <cstdint>
@@ -56,6 +57,7 @@ bool inkling2_2dsd_draft_batch(
     const Inkling2Weights & w,
     Inkling2Cache & cache,
     const std::vector<Inkling2TwoDSDDraftReq> & requests,
-    std::vector<Inkling2TwoDSDDraftOut> & out);
+    std::vector<Inkling2TwoDSDDraftOut> & out,
+    Inkling2DraftShortlist * shortlist = nullptr);
 
 } // namespace luce::common

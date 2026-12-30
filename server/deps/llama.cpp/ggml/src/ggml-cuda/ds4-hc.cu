@@ -1132,6 +1132,31 @@ static int ds4_hc_split_resident_blocks(int device, int mmv_block, size_t shmem)
     return e.blocks;
 }
 
+static int ds4_hc_boundary_resident_blocks(int device, int mmv_block, size_t shmem) {
+    struct Entry { size_t shmem; int blocks; };
+    static Entry cache[GGML_CUDA_MAX_DEVICES][3] = {};
+    const int b = mmv_block == 64 ? 0 : mmv_block == 128 ? 1 : 2;
+    Entry & e = cache[device][b];
+    if (e.shmem != shmem) {
+        int per_cu = 0;
+        cudaError_t err;
+        switch (b) {
+            case 0:  err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                         &per_cu, ds4_hc_boundary_kernel<4, 64>, 1024, shmem); break;
+            case 1:  err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                         &per_cu, ds4_hc_boundary_kernel<4, 128>, 1024, shmem); break;
+            default: err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                         &per_cu, ds4_hc_boundary_kernel<4, 256>, 1024, shmem); break;
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            per_cu = 0;
+        }
+        e = { shmem, per_cu * ggml_cuda_info().devices[device].nsm };
+    }
+    return e.blocks;
+}
+
 bool ggml_cuda_ds4_hc_boundary_supported(int n_hc, int n_embd, int mmv_block) {
     // n_embd % 1024: every warp's columns are one whole q8_1 block of out.
     return n_hc == 4 && n_embd >= 1024 && n_embd % 1024 == 0 &&
@@ -1139,6 +1164,21 @@ bool ggml_cuda_ds4_hc_boundary_supported(int n_hc, int n_embd, int mmv_block) {
            (n_embd * n_hc) % 2 == 0 &&
            (size_t) n_embd * n_hc / 2 * sizeof(half2) <= 48u * 1024u &&
            (mmv_block == 64 || mmv_block == 128 || mmv_block == 256);
+}
+
+int ggml_cuda_ds4_hc_boundary_max_tokens(int device, int n_hc, int n_embd, int mmv_block) {
+    if (!ggml_cuda_ds4_hc_boundary_supported(n_hc, n_embd, mmv_block)) {
+        return 0;
+    }
+    const size_t shmem = (size_t) n_embd * n_hc / 2 * sizeof(half2);
+    const int resident = ds4_hc_boundary_resident_blocks(device, mmv_block, shmem);
+    if (resident <= 0) {
+        return 0;
+    }
+    // Keep 25% CU headroom so ds4_hc_grid_barrier never risks starving concurrent work,
+    // while always permitting up to 8 tokens whenever resident >= 8 (matching prior behavior).
+    const int safe = (resident >= 8) ? std::max(8, (resident * 3) / 4) : resident;
+    return std::min(64, safe);
 }
 
 void ggml_cuda_ds4_hc_boundary(

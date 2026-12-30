@@ -1274,7 +1274,8 @@ static void build_compressor_step(
         const DeepSeek4Layer * latent_index = nullptr,   // index keys from the pre-RoPE latent (V4.1)
         ggml_tensor * index_cache = nullptr,             // ... written here, one row per compressed row
         ggml_tensor ** index_cache_source_out = nullptr,
-        const LoraWeights * lora = nullptr) {
+        const LoraWeights * lora = nullptr,
+        bool force_pool = false) {
     if (!gf || !cur_last || !kv_proj || !norm_weight || !comp_cache || ratio <= 0) {
         return;
     }
@@ -1290,7 +1291,9 @@ static void build_compressor_step(
         // index key is taken from the latent before RoPE (Indexer.forward).
         const bool multi = cur_all != nullptr && n_tokens_all > 1 && kv_start_all >= 0;
         const int n_emit = multi ? n_tokens_all : 1;
-        ggml_tensor * latent = lora_mul_mat(ctx, lora, kv_proj, multi ? cur_all : cur_last);   // [head_dim, n_emit]
+        ggml_tensor * latent = (!multi && prepared_kv)
+            ? prepared_kv
+            : lora_mul_mat(ctx, lora, kv_proj, multi ? cur_all : cur_last);   // [head_dim, n_emit]
         latent = build_rms_norm(ctx, latent, norm_weight, rms_eps);
         ggml_tensor * pos = comp_pos_inp;
         if (pos && ggml_nelements(pos) > n_emit) pos = ggml_view_1d(ctx, pos, n_emit, 0);
@@ -1481,7 +1484,7 @@ static void build_compressor_step(
         // State rows were written, but this batch did not complete a window.
         return;
     }
-    if (!batched_rows && ((token_pos + 1) % ratio) != 0) {
+    if (!force_pool && !batched_rows && ((token_pos + 1) % ratio) != 0) {
         // Per-layer graphs only pool at flush boundaries.
         return;
     }
@@ -1978,7 +1981,7 @@ static int ds4_padded_comp_rows(int n_comp, int cap) {
 
 static int ds4_padded_gathered_raw_rows(int n_raw) {
     if (n_raw <= 0) return 0;
-    return n_raw <= 64 ? 64 : ((int) DS4_PAGE_TOKENS - 1);
+    return (int) DS4_PAGE_TOKENS - 1;
 }
 
 ggml_tensor * deepseek4_indexer_visibility_suffix(
@@ -2492,6 +2495,8 @@ static DeepSeek4PreparedProjectedLane ds4_slice_projected_lane(
         out.compressor_kv = ggml_view_2d(ctx, batched.compressor_kv,
             batched.compressor_kv->ne[0], 1, batched.compressor_kv->nb[1],
             (size_t) lane * batched.compressor_kv->nb[1]);
+    }
+    if (batched.compressor_score) {
         out.compressor_score = ggml_view_2d(ctx, batched.compressor_score,
             batched.compressor_score->ne[0], 1, batched.compressor_score->nb[1],
             (size_t) lane * batched.compressor_score->nb[1]);
@@ -6784,6 +6789,10 @@ struct DeepSeek4FusedDecodeGraph {
     // still match.
     size_t sched_capacity = 0;
     std::array<ggml_backend_t, 3> sched_backends{};
+    // Tiny per-slot buffers holding static MoE LUT tensors (~120 KiB/GPU) when
+    // the scheduler uses a cache-wide shared scratch buffer across slots.
+    ggml_backend_buffer_t lut_main_buf = nullptr;
+    ggml_backend_buffer_t lut_peer_buf = nullptr;
 
     bool sched_reusable(const std::array<ggml_backend_t, 3> & backends,
                         size_t capacity) const {
@@ -6839,6 +6848,8 @@ struct DeepSeek4FusedDecodeGraph {
         if (sched) {
             ggml_backend_sched_reset(sched);
         }
+        if (lut_main_buf) { ggml_backend_buffer_free(lut_main_buf); lut_main_buf = nullptr; }
+        if (lut_peer_buf) { ggml_backend_buffer_free(lut_peer_buf); lut_peer_buf = nullptr; }
         step_graph_free(sg);
         reset_nodes();
     }
@@ -6853,6 +6864,8 @@ struct DeepSeek4FusedDecodeGraph {
             ggml_backend_sched_free(sched);
             sched = nullptr;
         }
+        if (lut_main_buf) { ggml_backend_buffer_free(lut_main_buf); lut_main_buf = nullptr; }
+        if (lut_peer_buf) { ggml_backend_buffer_free(lut_peer_buf); lut_peer_buf = nullptr; }
         sched_capacity = 0;
         sched_backends = {};
         step_graph_destroy(sg);
@@ -6912,37 +6925,53 @@ struct DeepSeek4FusedDecodeCache {
 // the launch and layer 0.
 class Ds4EngramAsync {
 public:
-    Ds4EngramAsync() = default;
+    static constexpr int kMaxLayers = 8;
+    struct LayerHandle {
+        Ds4EngramAsync * self = nullptr;
+        int layer = 0;
+    };
+
+    Ds4EngramAsync() {
+        for (int l = 0; l < kMaxLayers; ++l) {
+            layer_handles_[l] = {this, l};
+        }
+    }
     Ds4EngramAsync(const Ds4EngramAsync &) = delete;
     Ds4EngramAsync & operator=(const Ds4EngramAsync &) = delete;
     ~Ds4EngramAsync() { stop(); }
+
+    void * layer_handle(int layer) {
+        return (layer >= 0 && layer < kMaxLayers) ? static_cast<void *>(&layer_handles_[layer]) : nullptr;
+    }
 
     // Starts the read of `count` tokens at `first_pos` into the pinned keys
     // (`floats` floats). False: the async path is unavailable, read in line.
     bool start(ggml_backend_t backend, const DeepSeek4Weights & w, DeepSeek4EngramTokens & ctx,
                const int32_t * tokens, int first_pos, int count, size_t floats) {
-        if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_get_stream(backend)) return false;
-        if (!flag_.ready() && !flag_.init()) return false;
-        if (!keys_.reserve(backend, floats * sizeof(float))) return false;
-        keys_.reset();
-        float * dst = static_cast<float *>(keys_.take(floats * sizeof(float)));
-        if (!dst) return false;
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            job_w_ = &w;
+        return launch_job(backend, w, floats, [&](int /*n_layers*/) {
+            job_paged_ = false;
             job_ctx_ = &ctx;
             job_tokens_.assign(tokens, tokens + count);
             job_first_ = first_pos;
             job_count_ = count;
-            job_dst_ = dst;
-            job_floats_ = floats;
-            ++seq_;
-            pending_ = true;
-            done_ = false;
-        }
-        cv_.notify_all();
-        return true;
+        });
+    }
+
+    // Paged multi-slot async Engram read: reads all active lanes' Engram keys
+    // into the pinned buffer while the host packs graph inputs and Layer 0 runs.
+    bool start_paged(ggml_backend_t backend, const DeepSeek4Weights & w,
+                     std::vector<DeepSeek4EngramTokens> & slot_ctxs,
+                     const int32_t * slots, const int64_t * positions,
+                     const int32_t * token_ids, uint32_t lanes, size_t floats) {
+        return launch_job(backend, w, floats, [&](int /*n_layers*/) {
+            job_paged_ = true;
+            job_slot_ctxs_ = &slot_ctxs;
+            job_paged_slots_.assign(slots, slots + lanes);
+            job_paged_positions_.assign(positions, positions + lanes);
+            if (token_ids) job_tokens_.assign(token_ids, token_ids + lanes);
+            else job_tokens_.clear();
+            job_count_ = (int) lanes;
+        });
     }
 
     // Queues the keys upload on `backend`'s stream behind the worker's word.
@@ -6961,12 +6990,30 @@ public:
                HostStreamFlag::copy_to_device(stream, dst, job_dst_, bytes);
     }
 
+    // Per-Engram-layer upload: waits only for layer `l`'s SSD rows so Layer 1
+    // never blocks waiting for later Engram layers (e.g. Layer 14).
+    bool enqueue_raw_layer(int l, void * stream, void * dst, size_t bytes) {
+        if (!stream || !dst || l < 0 || l >= kMaxLayers || l >= job_n_layers_) return false;
+        if (bytes > job_layer_floats_ * sizeof(float)) return false;
+        return layer_flags_[l].enqueue_wait(stream, seq_) &&
+               HostStreamFlag::copy_to_device(
+                   stream, dst, job_dst_ + (size_t) l * job_layer_floats_, bytes);
+    }
+
     // The in-graph upload: a ggml_cluster_allreduce_inplace callback over the
-    // keys input. Armed for a launch, it queues that launch's upload where the
-    // node sits in the stream; unarmed, the keys the host set stay.
-    void arm_upload() {
-        upload_armed_ = true;
+    // keys input (or each per-layer slice). Armed for a launch, it queues that
+    // launch's upload where the node sits in the stream; unarmed, host keys stay.
+    void arm_upload(int n_layers = 0) {
         upload_failed_ = false;
+        if (n_layers > 0 && n_layers <= kMaxLayers) {
+            upload_armed_ = false;
+            armed_layers_ = n_layers;
+            for (int l = 0; l < kMaxLayers; ++l) layer_armed_[l] = (l < n_layers);
+        } else {
+            upload_armed_ = true;
+            armed_layers_ = 0;
+            for (int l = 0; l < kMaxLayers; ++l) layer_armed_[l] = false;
+        }
     }
     static void upload_node(void * user, void * data, size_t n, void * stream) {
         Ds4EngramAsync * self = static_cast<Ds4EngramAsync *>(user);
@@ -6974,16 +7021,30 @@ public:
         self->upload_armed_ = false;
         if (!self->enqueue_raw(stream, data, n * sizeof(float))) self->upload_failed_ = true;
     }
-    // True when the armed upload failed or never ran (the step's keys are
+    static void upload_layer_node(void * user, void * data, size_t n, void * stream) {
+        LayerHandle * h = static_cast<LayerHandle *>(user);
+        Ds4EngramAsync * self = h ? h->self : nullptr;
+        const int l = h ? h->layer : -1;
+        if (!self || l < 0 || l >= kMaxLayers || !self->layer_armed_[l]) return;
+        self->layer_armed_[l] = false;
+        if (!self->enqueue_raw_layer(l, stream, data, n * sizeof(float))) self->upload_failed_ = true;
+    }
+    // True when any armed upload failed or never ran (the step's keys are
     // then invalid); disarms.
     bool take_upload_failure() {
-        const bool failed = upload_armed_ || upload_failed_;
+        bool missed = upload_armed_;
+        for (int l = 0; l < armed_layers_; ++l) {
+            missed = missed || layer_armed_[l];
+            layer_armed_[l] = false;
+        }
+        const bool failed = missed || upload_failed_;
         upload_armed_ = false;
+        armed_layers_ = 0;
         upload_failed_ = false;
         return failed;
     }
 
-    // Waits for the worker. False when the table read failed (the word was
+    // Waits for the worker. False when the table read failed (the words were
     // raised anyway so the stream never hangs, but the step is invalid).
     bool finish(uint64_t * read_us) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -6994,6 +7055,35 @@ public:
     }
 
 private:
+    template <typename FillFn>
+    bool launch_job(ggml_backend_t backend, const DeepSeek4Weights & w, size_t floats, FillFn && fill) {
+        if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_get_stream(backend)) return false;
+        if (!flag_.ready() && !flag_.init()) return false;
+        const int n_layers = w.engram_runtime ? w.engram_runtime->n_layers() : 0;
+        for (int l = 0; l < n_layers && l < kMaxLayers; ++l) {
+            if (!layer_flags_[l].ready() && !layer_flags_[l].init()) return false;
+        }
+        if (!keys_.reserve(backend, floats * sizeof(float))) return false;
+        keys_.reset();
+        float * dst = static_cast<float *>(keys_.take(floats * sizeof(float)));
+        if (!dst) return false;
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job_w_ = &w;
+            fill(n_layers);
+            job_dst_ = dst;
+            job_floats_ = floats;
+            job_n_layers_ = n_layers;
+            job_layer_floats_ = n_layers > 0 ? (floats / (size_t) n_layers) : 0;
+            ++seq_;
+            pending_ = true;
+            done_ = false;
+        }
+        cv_.notify_all();
+        return true;
+    }
+
     void run() {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
@@ -7001,14 +7091,44 @@ private:
             if (stopping_) return;
             pending_ = false;
             const uint32_t seq = seq_;
+            const int n_layers = job_n_layers_;
             lock.unlock();
             const auto t0 = std::chrono::steady_clock::now();
             std::string err;
             const DeepSeek4EngramRuntime * engram = job_w_->engram_runtime.get();
-            const bool ok = engram && engram->prepare(*job_ctx_, job_tokens_.data(), job_first_,
-                                                      (size_t) job_count_, job_dst_, &err);
+            struct ReadyCtx {
+                Ds4EngramAsync * self;
+                uint32_t seq;
+                uint32_t signaled_mask;
+            } rctx{this, seq, 0u};
+            auto on_layer_ready = [](void * u, int l) {
+                auto * rc = static_cast<ReadyCtx *>(u);
+                if (l >= 0 && l < kMaxLayers) {
+                    rc->self->layer_flags_[l].signal(rc->seq);
+                    rc->signaled_mask |= (1u << l);
+                }
+            };
+            bool ok = false;
+            if (!engram) {
+                err = "no Engram runtime";
+            } else if (!job_paged_) {
+                ok = engram->prepare(*job_ctx_, job_tokens_.data(), job_first_,
+                                     (size_t) job_count_, job_dst_, &err,
+                                     on_layer_ready, &rctx);
+            } else {
+                ok = engram->prepare_paged(
+                    *job_slot_ctxs_, job_paged_slots_.data(), job_paged_positions_.data(),
+                    job_tokens_.empty() ? nullptr : job_tokens_.data(),
+                    (size_t) job_count_, job_dst_, &err,
+                    on_layer_ready, &rctx);
+            }
             const uint64_t us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count();
+            for (int l = 0; l < n_layers && l < kMaxLayers; ++l) {
+                if ((rctx.signaled_mask & (1u << l)) == 0u) {
+                    layer_flags_[l].signal(seq);
+                }
+            }
             flag_.signal(seq);
             lock.lock();
             ok_ = ok;
@@ -7030,6 +7150,8 @@ private:
     }
 
     HostStreamFlag flag_;
+    HostStreamFlag layer_flags_[kMaxLayers];
+    LayerHandle layer_handles_[kMaxLayers];
     PinnedStage keys_;
     std::thread thread_;
     std::mutex mutex_;
@@ -7039,26 +7161,33 @@ private:
     bool stopping_ = false;
     bool ok_ = true;
     bool upload_armed_ = false;
+    bool layer_armed_[kMaxLayers] = {};
+    int armed_layers_ = 0;
     bool upload_failed_ = false;
     std::string err_;
     uint64_t read_us_ = 0;
     uint32_t seq_ = 0;
     const DeepSeek4Weights * job_w_ = nullptr;
     DeepSeek4EngramTokens * job_ctx_ = nullptr;
+    std::vector<DeepSeek4EngramTokens> * job_slot_ctxs_ = nullptr;
+    bool job_paged_ = false;
+    std::vector<int32_t> job_paged_slots_;
+    std::vector<int64_t> job_paged_positions_;
+    std::vector<float> job_lane_scratch_;
     std::vector<int32_t> job_tokens_;
     int job_first_ = 0;
     int job_count_ = 0;
+    int job_n_layers_ = 0;
     float * job_dst_ = nullptr;
     size_t job_floats_ = 0;
+    size_t job_layer_floats_ = 0;
 };
 
 struct Ds4FusedVerifyCache {
-    // Resident verifier shapes for the adaptive-width profile: four widths
-    // (q2..q5) across the four ratio-4 phases plus the q5 two-boundary and
-    // ratio-128 boundary variants, so the default gfx1151 path never rebuilds
-    // a warm graph. ds4_fused_verify_hybrid_slot_limit() derives its q5
-    // default from this constant.
-    static constexpr size_t kSlotCount = 24;
+    // Resident verifier/paged shapes: covers concurrent C=1..4 paged parity
+    // bitmasks (up to 2^4 = 16 per concurrency) plus adaptive speculative widths
+    // so warm HIP graphs stay resident without eviction thrashing.
+    static constexpr size_t kSlotCount = 64;
 
     const ggml_context * owner_ctx = nullptr;
     ggml_backend_t backend = nullptr;
@@ -7095,8 +7224,10 @@ struct Ds4FusedVerifyCache {
         ggml_tensor * pos_q = nullptr;    // i32 [q]
         ggml_tensor * neg_q = nullptr;    // i32 [q]
         ggml_tensor * engram_keys = nullptr; // f32 [cols*key_len, q, n_engram_layers]
-        bool engram_upload = false;          // the keys arrive through Ds4EngramAsync::upload_node
+        bool engram_upload = false;          // the keys arrive through Ds4EngramAsync upload nodes
+        int engram_upload_layers = 0;        // >0: per-layer upload_layer_node, 0: legacy single upload_node
         ggml_tensor * rawrows = nullptr;  // i64 [1,q]
+        ggml_tensor * flat_rawrows = nullptr; // i64 [q], slot * DS4_PAGE_TOKENS + ring_row
         ggml_tensor * saved_rawrows = nullptr; // i32 [q], gather before ring writes
         ggml_tensor * pos_rows = nullptr;      // i64 [q], kv_start + i: a ratio-1 lane batch's rows
         // Per distinct compress ratio: each token's APE row (i32 [q]) and
@@ -7131,6 +7262,35 @@ struct Ds4FusedVerifyCache {
         std::vector<int64_t> bundle_i64;
         std::vector<int32_t> bundle_gather;
         std::vector<PagedLane> paged;     // [layer*q], paged mode only
+        struct PagedSlotGroup {
+            int start = 0;
+            int len = 0;
+            int slot = -1;
+        };
+        struct PagedBatchLayer {
+            bool active = false;
+            bool is_kv_src = false;
+            int ratio = 0;
+            struct Group {
+                int start = 0;
+                int len = 0;
+                int slot = -1;
+                int64_t comp_base_n = 0;
+                int64_t comp_n = 0;
+                int n_emit = 0;
+                int64_t comp_gather_off = -1;
+                int64_t mask_off = -1;
+                int64_t n_attn = 0;
+            };
+            std::vector<Group> groups;
+            int64_t comp2_pos_off = -1;
+            int64_t comp2_meta_off = -1;
+            int64_t mla_meta_off = -1;
+            std::vector<int32_t> mla_meta;
+        };
+        std::vector<PagedBatchLayer> paged_batch_layers; // [n_layer], paged mode only
+        int64_t raw_group_meta_off = -1;
+        std::vector<int32_t> raw_group_meta;
         ggml_tensor * paged_i32 = nullptr;
         ggml_tensor * paged_i64 = nullptr;
         ggml_tensor * paged_gather = nullptr;
@@ -7148,10 +7308,21 @@ struct Ds4FusedVerifyCache {
     // reader (both shared by the slots: one step runs at a time).
     PinnedStage stage;
     std::unique_ptr<Ds4EngramAsync> engram_async;
+    // Shared GPU scratch buffers reused across all cached paged hybrid slots
+    // (one graph executes at a time; each slot keeps permanent offsets inside
+    // these buffers so all 64 slots stay HIP-graph-replayable in ~1x VRAM).
+    ggml_backend_buffer_t shared_main_buf = nullptr;
+    ggml_backend_buffer_t shared_peer_buf = nullptr;
+    size_t shared_main_bytes = 0;
+    size_t shared_peer_bytes = 0;
 
     void destroy() {
         for (auto & slot : slots) slot.destroy(backend, peer_backend);
         for (auto & value : extra) value.reset();
+        if (shared_main_buf) { ggml_backend_buffer_free(shared_main_buf); shared_main_buf = nullptr; }
+        if (shared_peer_buf) { ggml_backend_buffer_free(shared_peer_buf); shared_peer_buf = nullptr; }
+        shared_main_bytes = 0;
+        shared_peer_bytes = 0;
         stage.release();
         owner_ctx = nullptr;
         backend = nullptr;
@@ -7688,8 +7859,13 @@ static bool build_prefill_hc_pre_graph(
             ggml_backend_get_default_buffer_type(backend));
     }
     if (!out.sg.alloc || !ggml_gallocr_alloc_graph(out.sg.alloc, out.sg.gf)) {
-        out.free();
-        return false;
+        if (out.sg.alloc && ggml_backend_is_cuda(backend)) {
+            ggml_backend_cuda_trim_pool(backend);
+        }
+        if (!out.sg.alloc || !ggml_gallocr_alloc_graph(out.sg.alloc, out.sg.gf)) {
+            out.free();
+            return false;
+        }
     }
 
     out.owner_ctx = w.ctx;
@@ -7769,8 +7945,13 @@ static bool build_prefill_hc_post_graph(
     out.sg.alloc = ggml_gallocr_new(
         ggml_backend_get_default_buffer_type(backend));
     if (!out.sg.alloc || !ggml_gallocr_alloc_graph(out.sg.alloc, out.sg.gf)) {
-        out.free();
-        return false;
+        if (out.sg.alloc && ggml_backend_is_cuda(backend)) {
+            ggml_backend_cuda_trim_pool(backend);
+        }
+        if (!out.sg.alloc || !ggml_gallocr_alloc_graph(out.sg.alloc, out.sg.gf)) {
+            out.free();
+            return false;
+        }
     }
 
     out.owner_ctx = w.ctx;
@@ -10311,7 +10492,7 @@ struct Ds4PagedGatheredRuntime {
 static size_t ds4_paged_graph_cache_budget() {
     static const size_t budget = [] {
         const char * raw = std::getenv("LUCE_DS4_PAGED_GRAPH_CACHE_MB");
-        const long mb = raw && *raw ? std::strtol(raw, nullptr, 10) : 1024L;
+        const long mb = raw && *raw ? std::strtol(raw, nullptr, 10) : 1280L;
         return (size_t) std::max(1L, mb) << 20;
     }();
     return budget;
@@ -10329,6 +10510,7 @@ static size_t ds4_fused_slot_bytes(const DeepSeek4FusedDecodeGraph & slot, ggml_
 
 static void ds4_paged_graph_cache_trim(Ds4FusedVerifyCache & vc, size_t slot_limit,
                                        ggml_backend_t backend) {
+    if (vc.shared_main_buf != nullptr) return;
     const size_t budget = ds4_paged_graph_cache_budget();
     for (;;) {
         size_t built = 0, bytes = 0, largest = 0, lru = slot_limit;
@@ -10341,6 +10523,13 @@ static void ds4_paged_graph_cache_trim(Ds4FusedVerifyCache & vc, size_t slot_lim
             if (lru == slot_limit || vc.slots[i].last_use < vc.slots[lru].last_use) lru = i;
         }
         if (built <= 2 || bytes + largest <= budget) return;
+        if (ds4_env_flag("LUCE_DS4_TIMING")) {
+            std::fprintf(stderr,
+                "[ds4-paged-cache] trim lru=%zu slot=%.1f MiB built=%zu total=%.1f MiB largest=%.1f MiB budget=%.1f MiB\n",
+                lru, (double) ds4_fused_slot_bytes(vc.slots[lru], backend) / (1024.0 * 1024.0),
+                built, (double) bytes / (1024.0 * 1024.0),
+                (double) largest / (1024.0 * 1024.0), (double) budget / (1024.0 * 1024.0));
+        }
         vc.slots[lru].destroy(vc.backend, vc.peer_backend);
         vc.extra[lru].reset();
     }
@@ -10359,6 +10548,7 @@ void deepseek4_release_paged_gathered_graphs(DeepSeek4PagedCache & cache) {
     if (vc.peer_backend && vc.peer_backend != vc.backend) ggml_backend_synchronize(vc.peer_backend);
     // The next step rebuilds its shape (and re-binds the cache to its backends).
     vc.destroy();
+    rt->model.fused_decode_graph_cache.destroy();
 }
 
 bool deepseek4_paged_gathered_step(
@@ -10371,13 +10561,15 @@ bool deepseek4_paged_gathered_step(
         std::vector<float> & out_logits, std::vector<int32_t> & out_argmax,
         MoeHybridStorage * hybrid,
         MoeHybridRoutingStats * routing_stats,
-        DeepSeek4StepTelemetry * telemetry) {
+        DeepSeek4StepTelemetry * telemetry,
+        Ds4PagedSpecHooks * spec_hooks) {
     const auto step_t0 = Ds4TimingClock::now();
     if (!backend || !embeddings || !positions || !slots || !block_tables ||
         !logit_lanes ||
         lanes < 1 || lanes > (uint32_t) DEEPSEEK4_MAX_GATHERED_ROWS ||
         cache.layers.size() != (size_t) w.n_layer ||
         block_table_stride < cache.plan.max_blocks_per_sequence) return false;
+    bool has_multi_row = false;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] < 0) continue;
         if ((uint32_t) slots[lane] >= cache.plan.slots || positions[lane] < 0 ||
@@ -10387,13 +10579,15 @@ bool deepseek4_paged_gathered_step(
         for (uint32_t prior = 0; prior < lane; ++prior) {
             if (slots[prior] != slots[lane]) continue;
             previous_position = positions[prior];
+            has_multi_row = true;
             for (uint32_t logical = 0; logical < block_table_stride; ++logical) {
                 if (block_tables[(size_t)prior * block_table_stride + logical] !=
                     block_tables[(size_t)lane * block_table_stride + logical]) return false;
             }
         }
-        if (previous_position >= 0 && (hybrid || bucket_history ||
-                         positions[lane] != previous_position + 1)) return false;
+        if (previous_position >= 0 &&
+            (positions[lane] != previous_position + 1 ||
+             (!w.hc_staggered_pre && (hybrid || bucket_history)))) return false;
     }
     auto * rt = static_cast<Ds4PagedGatheredRuntime *>(cache.gathered_runtime);
     if (!rt) {
@@ -10401,23 +10595,43 @@ bool deepseek4_paged_gathered_step(
         if (!rt) return false;
         cache.gathered_runtime = rt;
     }
-    // Active logical pages must have valid, exclusive physical ownership.
-    // Aliasing would make one lane's compressor write mutate another lane's
-    // chronological history and is therefore malformed addressing.
+    // Sealed prefix blocks (logical < last_block) may be shared read-only
+    // across distinct slots, while every lane's active write target
+    // (logical == last_block) must be write-exclusive: no two distinct slots
+    // may write the same physical block, no slot may alias its write target to
+    // an earlier logical block of its own, and no other slot may reference a
+    // physical block that another slot writes. Same-slot multi-lane gathered
+    // steps crossing a page boundary remain allowed because both lanes share
+    // the same slot and logical block mapping.
     rt->physical_owner.assign(cache.plan.physical_blocks, -1);
     rt->physical_logical.assign(cache.plan.physical_blocks, -1);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] < 0) continue;
         const uint64_t last_block = (uint64_t) positions[lane] / DS4_PAGE_TOKENS;
         if (last_block >= block_table_stride) return false;
+        const int32_t write_phys = block_tables[(size_t) lane * block_table_stride + last_block];
+        if (write_phys < 0 || (uint32_t) write_phys >= cache.plan.physical_blocks) return false;
+        const int32_t prev_owner = rt->physical_owner[(size_t) write_phys];
+        const int64_t prev_logical = rt->physical_logical[(size_t) write_phys];
+        if (prev_owner >= 0 &&
+            (prev_owner != slots[lane] || prev_logical != (int64_t) last_block)) {
+            return false;
+        }
+        rt->physical_owner[(size_t) write_phys] = slots[lane];
+        rt->physical_logical[(size_t) write_phys] = (int64_t) last_block;
+    }
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        if (slots[lane] < 0) continue;
+        const uint64_t last_block = (uint64_t) positions[lane] / DS4_PAGE_TOKENS;
         for (uint64_t logical = 0; logical <= last_block; ++logical) {
             const int32_t physical = block_tables[(size_t) lane * block_table_stride + logical];
-            if (physical < 0 || (uint32_t) physical >= cache.plan.physical_blocks ||
-                (rt->physical_owner[(size_t)physical] >= 0 &&
-                 (rt->physical_owner[(size_t)physical] != slots[lane] ||
-                  rt->physical_logical[(size_t)physical] != (int64_t)logical))) return false;
-            rt->physical_owner[(size_t)physical] = slots[lane];
-            rt->physical_logical[(size_t)physical] = (int64_t)logical;
+            if (physical < 0 || (uint32_t) physical >= cache.plan.physical_blocks) return false;
+            const int32_t owner = rt->physical_owner[(size_t) physical];
+            if (owner >= 0 &&
+                (owner != slots[lane] ||
+                 rt->physical_logical[(size_t) physical] != (int64_t) logical)) {
+                return false;
+            }
         }
     }
     const auto build_t0 = Ds4TimingClock::now();
@@ -10441,15 +10655,57 @@ bool deepseek4_paged_gathered_step(
         return false;
     }
 
+    const std::vector<int> empty_capture_ids;
+    const std::vector<int> & capture_ids =
+        (spec_hooks && spec_hooks->capture_layer_ids)
+            ? *spec_hooks->capture_layer_ids
+            : empty_capture_ids;
+    const bool want_window_rows = has_multi_row && spec_hooks && spec_hooks->window_rows != nullptr;
+    static const bool paged_async_engram_enabled = [] {
+        const char * v = std::getenv("LUCE_DS4_PAGED_ASYNC_ENGRAM");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+
     std::vector<int64_t> & key = rt->shape_key;
     key.clear();
-    key.reserve(5 + (size_t) lanes + (size_t) w.n_layer * lanes * 3);
+    key.reserve(8 + capture_ids.size() + (size_t) lanes + (size_t) w.n_layer * lanes * 3);
     key.push_back(0x5041474544LL);
     key.push_back((int64_t) lanes);
     key.push_back(token_ids ? 1 : 0);
     key.push_back(hybrid ? 1 : 0);
     key.push_back(bucket_history ? 1 : 0);
+    key.push_back((int64_t) capture_ids.size());
+    for (int cid : capture_ids) key.push_back(cid);
+    key.push_back(want_window_rows ? 1 : 0);
     for (uint32_t lane = 0; lane < lanes; ++lane) key.push_back(slots[lane]);
+    // Check whether all lanes form contiguous per-slot runs (1..16) eligible for
+    // parity-invariant per-slot lane-batch attention on ratio>0 layers.
+    bool paged_slot_batch_eligible = false;
+    if (bucket_history && has_multi_row && w.shared_index_topk &&
+        w.head_dim == 512 && w.n_rot == 64 &&
+        ds4_lane_batch_enabled() && ds4_segmented_kv_enabled(w) &&
+        !ds4_env_flag("GGML_CUDA_MLA_NO_SPLIT_KV") &&
+        !ds4_env_flag("GGML_DS4_FA_NO_SPLIT_KV")) {
+        paged_slot_batch_eligible = true;
+        uint32_t t = 0;
+        bool any_multi = false;
+        while (t < lanes) {
+            if (slots[t] < 0) { paged_slot_batch_eligible = false; break; }
+            uint32_t len = 1;
+            while (t + len < lanes && len < 16 &&
+                   slots[t + len] == slots[t] &&
+                   positions[t + len] == positions[t] + (int64_t) len) {
+                ++len;
+            }
+            for (uint32_t u = t + len; u < lanes; ++u) {
+                if (slots[u] == slots[t]) { paged_slot_batch_eligible = false; break; }
+            }
+            if (!paged_slot_batch_eligible) break;
+            if (len >= 2) any_multi = true;
+            t += len;
+        }
+        if (!any_multi) paged_slot_batch_eligible = false;
+    }
     // The gathered lane rows depend on a layer only through its compress ratio
     // and (when bucketed) its compressed source's physical row cap. Prepare and
     // pad each distinct variant once per round and index layers into them
@@ -10493,21 +10749,49 @@ bool deepseek4_paged_gathered_step(
                             0);
                     }
                 }
+                // Keep all chronological lanes of the same slot (and across
+                // concurrent slots within 2x or <= top_k) on one uniform
+                // compressed-history bucket so crossing pad-stride boundaries
+                // does not explode into 2^C transient mixed-bucket graph shapes.
+                if (ratio > 0 && has_multi_row) {
+                    size_t global_min_c = SIZE_MAX, global_max_c = 0;
+                    for (size_t i = 0; i < var.rows.size(); ++i) {
+                        if (var.rows[i].slot < 0) continue;
+                        size_t max_c = var.rows[i].compressed_history.size();
+                        for (size_t j = 0; j < var.rows.size(); ++j) {
+                            if (var.rows[j].slot == var.rows[i].slot) {
+                                max_c = std::max(max_c, var.rows[j].compressed_history.size());
+                            }
+                        }
+                        if (var.rows[i].compressed_history.size() < max_c) {
+                            var.rows[i].compressed_history.resize(max_c, 0);
+                        }
+                        global_min_c = std::min(global_min_c, var.rows[i].compressed_history.size());
+                        global_max_c = std::max(global_max_c, var.rows[i].compressed_history.size());
+                    }
+                    if (global_max_c > 0 && global_min_c < global_max_c &&
+                        (global_max_c <= (size_t) w.n_indexer_top_k ||
+                         global_max_c <= 2u * std::max<size_t>(global_min_c, 1u))) {
+                        for (auto & row : var.rows) {
+                            if (row.slot >= 0 && row.compressed_history.size() < global_max_c) {
+                                row.compressed_history.resize(global_max_c, 0);
+                            }
+                        }
+                    }
+                }
             }
         }
         rt->layer_variant_idx[(size_t) il] = v_idx;
+        const bool parity_invariant_layer = paged_slot_batch_eligible && ratio > 0 &&
+            (ratio == 1 || ratio == 2);
         for (const auto & row : rt->rows_by_variant[v_idx].rows) {
             key.push_back((int64_t) row.raw_history.size());
             key.push_back((int64_t) row.compressed_history.size());
-            // The gathered graph's topology depends on the lane's position only
-            // through whether this round emits a compressed row: the state
-            // row, the APE row, the compressed write row, the ring scatter row,
-            // and the gather lists are all device inputs uploaded every round.
-            // Keying on the emit flag (as the bucketed path already does) lets
-            // the exact path reuse its graph on rounds whose history sizes
-            // repeat, which is every non-emit round once the raw window is
-            // full, instead of rebuilding every round.
+            // When parity-invariant slot-batching is active on V4.1 ratio 1/2
+            // layers, all lanes share one fixed compressor+mask topology so
+            // even/odd parity changes never trigger a graph rebuild.
             key.push_back(row.slot < 0 ? -1
+                : parity_invariant_layer ? 2
                 : (ratio > 0 && row.compressed_emitted ? 1 : 0));
         }
     }
@@ -10525,6 +10809,11 @@ bool deepseek4_paged_gathered_step(
     if (!ds4_fused_ensure_fn_mirrors(mc, backend, w,
             rt->model.hc_layer_weights, rt->model.hc_output_weights)) return false;
     vc.counter++;
+    Ds4EngramAsync * paged_engram_upload = nullptr;
+    if (hybrid && paged_async_engram_enabled && w.engram_runtime) {
+        if (!vc.engram_async) vc.engram_async = std::make_unique<Ds4EngramAsync>();
+        paged_engram_upload = vc.engram_async.get();
+    }
     DeepSeek4FusedDecodeGraph * fg = nullptr;
     Ds4FusedVerifyCache::Extra * ex = nullptr;
     const size_t slot_limit = hybrid ? ds4_fused_verify_hybrid_slot_limit()
@@ -10554,14 +10843,33 @@ bool deepseek4_paged_gathered_step(
                 mc, *fg, *ex, backend, w, nullptr,
                 rt->model.hc_layer_weights, rt->model.hc_output_weights,
                 rt->model.hash_routing_tables, 0, (int) lanes,
-                token_ids != nullptr, {}, hybrid, /*vocab_split=*/false, std::move(owned_key),
-                &cache, &prepared, bucket_history, /*engram_upload=*/nullptr, &vc.stage)) {
+                token_ids != nullptr, capture_ids, hybrid, /*vocab_split=*/false, std::move(owned_key),
+                &cache, &prepared, bucket_history, paged_engram_upload, &vc.stage,
+                hybrid ? &vc : nullptr)) {
             std::fprintf(stderr,
                 "[deepseek4-paged] failed to build gathered graph "
                 "(lanes=%u)\n", lanes);
             fg->destroy(vc.backend, vc.peer_backend);
             ex->reset();
             return false;
+        }
+        if (ds4_env_flag("LUCE_DS4_TIMING")) {
+            size_t built_n = 0, total_b = 0;
+            for (size_t i = 0; i < slot_limit; ++i) {
+                if (!vc.slots[i].built()) continue;
+                ++built_n;
+                if (!vc.shared_main_buf) total_b += ds4_fused_slot_bytes(vc.slots[i], backend);
+            }
+            if (vc.shared_main_buf) total_b = vc.shared_main_bytes;
+            int batch_layers = 0;
+            for (const auto & pbl : ex->paged_batch_layers) if (pbl.active) ++batch_layers;
+            const size_t req_m = fg->sched ? ggml_backend_sched_get_required_buffer_size(fg->sched, backend) : ds4_fused_slot_bytes(*fg, backend);
+            const size_t req_p = (fg->sched && vc.peer_backend) ? ggml_backend_sched_get_required_buffer_size(fg->sched, vc.peer_backend) : 0;
+            std::fprintf(stderr,
+                "[ds4-paged-cache] built pick=%zu lanes=%u req=%.1fMiB peer=%.1fMiB shared=%.1fMiB built=%zu/%zu total=%.1fMiB batch_layers=%d\n",
+                pick, lanes, (double) req_m / (1024.0 * 1024.0), (double) req_p / (1024.0 * 1024.0),
+                (double) vc.shared_main_bytes / (1024.0 * 1024.0),
+                built_n, slot_limit, (double) total_b / (1024.0 * 1024.0), batch_layers);
         }
     }
     if (telemetry) telemetry->full_graph_build_us += ds4_elapsed_us(build_t0, Ds4TimingClock::now());
@@ -10572,9 +10880,12 @@ bool deepseek4_paged_gathered_step(
         if (t && t->buffer) paged_stage_bytes += ggml_nbytes(t) + 64;
     };
     add_stage(fg->inp_embed);
-    add_stage(ex->engram_keys);
+    if (!ex->engram_upload) add_stage(ex->engram_keys);
     add_stage(ex->pos_q);
     add_stage(ex->neg_q);
+    add_stage(ex->rawrows);
+    add_stage(ex->flat_rawrows);
+    add_stage(ex->saved_rawrows);
     add_stage(ex->paged_i32);
     add_stage(ex->paged_i64);
     add_stage(ex->paged_gather);
@@ -10589,44 +10900,94 @@ bool deepseek4_paged_gathered_step(
         if (pinned_paged_io && t && t->buffer) vc.stage.set(backend, t, data, 0, bytes);
         else ds4_fv_set(t, data, bytes);
     };
-    set_paged_input(fg->inp_embed, embeddings,
-                    sizeof(float) * (size_t) w.n_embd * lanes);
-    // Engram keys, lane by lane from each sequence's n-gram context. Rows of
-    // one slot come in position order, so each sees the tokens before it.
+    // Kick off async Engram SSD reads FIRST so they overlap both host bundle
+    // packing and GPU Layer 0 compute.
+    bool engram_async = false;
     if (ex->engram_keys) {
         const DeepSeek4EngramRuntime & engram = *w.engram_runtime;
         const size_t width = engram.key_floats();
         if (cache.engram_tokens.size() < cache.plan.slots) cache.engram_tokens.resize(cache.plan.slots);
-        rt->engram_keys.assign((size_t) engram.n_layers() * lanes * width, 0.0f);
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-            if (slots[lane] < 0) continue;
-            if (!ds4_engram_read_keys(w, cache.engram_tokens[(size_t) slots[lane]], token_ids ? token_ids + lane : nullptr,
-                                      (int) positions[lane], 1, rt->engram_lane_keys, telemetry)) {
+        if (ex->engram_upload && vc.engram_async && ex->engram_keys->buffer) {
+            engram_async = vc.engram_async->start_paged(
+                backend, w, cache.engram_tokens, slots, positions, token_ids, lanes,
+                (size_t) engram.n_layers() * lanes * width);
+        }
+        if (!engram_async) {
+            rt->engram_keys.resize((size_t) engram.n_layers() * lanes * width);
+            const auto t_eng0 = Ds4TimingClock::now();
+            std::string eng_err;
+            if (!engram.prepare_paged(cache.engram_tokens, slots, positions, token_ids,
+                                      lanes, rt->engram_keys.data(), &eng_err)) {
+                std::fprintf(stderr, "[ds4-paged] engram prepare_paged failed: %s\n", eng_err.c_str());
                 return false;
             }
-            for (int e = 0; e < engram.n_layers(); ++e) {
-                std::memcpy(rt->engram_keys.data() + ((size_t) e * lanes + lane) * width,
-                            rt->engram_lane_keys.data() + (size_t) e * width, width * sizeof(float));
-            }
+            if (telemetry) telemetry->engram_read_us += ds4_elapsed_us(t_eng0, Ds4TimingClock::now());
+            set_paged_input(ex->engram_keys, rt->engram_keys.data(), sizeof(float) * rt->engram_keys.size());
         }
-        set_paged_input(ex->engram_keys, rt->engram_keys.data(), sizeof(float) * rt->engram_keys.size());
     }
+    struct PagedEngramJoin {
+        Ds4EngramAsync * reader;
+        DeepSeek4StepTelemetry * telemetry;
+        bool ok = true;
+        bool finish() {
+            if (!reader) return ok;
+            uint64_t us = 0;
+            ok = reader->finish(&us);
+            if (telemetry) telemetry->engram_read_us += us;
+            reader = nullptr;
+            return ok;
+        }
+        ~PagedEngramJoin() { finish(); }
+    } engram_join{engram_async ? vc.engram_async.get() : nullptr, telemetry};
+    set_paged_input(fg->inp_embed, embeddings,
+                    sizeof(float) * (size_t) w.n_embd * lanes);
     // The shared Q/KV prologue rotates all gathered lanes at once. Padding
     // lanes use position zero, matching their passive prepared row record.
     {
         rt->pos_batch.assign(lanes, 0);
         rt->neg_batch.assign(lanes, 0);
+        static thread_local std::vector<int32_t> ring_i32;
+        static thread_local std::vector<int64_t> ring_i64;
+        static thread_local std::vector<int64_t> flat_ring_i64;
+        ring_i32.assign(lanes, 0);
+        ring_i64.assign(lanes, 0);
+        flat_ring_i64.assign(lanes, 0);
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             if (slots[lane] < 0) continue;
             rt->pos_batch[lane] = (int32_t) positions[lane];
             rt->neg_batch[lane] = -(int32_t) positions[lane];
+            const int32_t r = (int32_t) (positions[lane] % DS4_PAGE_TOKENS);
+            ring_i32[lane] = r;
+            ring_i64[lane] = (int64_t) r;
+            flat_ring_i64[lane] = (int64_t) slots[lane] * DS4_PAGE_TOKENS + (int64_t) r;
         }
         set_paged_input(ex->pos_q, rt->pos_batch.data(), sizeof(int32_t) * lanes);
         set_paged_input(ex->neg_q, rt->neg_batch.data(), sizeof(int32_t) * lanes);
+        if (ex->saved_rawrows && ex->saved_rawrows->buffer) {
+            set_paged_input(ex->saved_rawrows, ring_i32.data(), sizeof(int32_t) * lanes);
+        }
+        if (ex->rawrows && ex->rawrows->buffer) {
+            set_paged_input(ex->rawrows, ring_i64.data(), sizeof(int64_t) * lanes);
+        }
+        if (ex->flat_rawrows && ex->flat_rawrows->buffer) {
+            set_paged_input(ex->flat_rawrows, flat_ring_i64.data(), sizeof(int64_t) * lanes);
+        }
     }
 
     auto & bundle_i32 = ex->bundle_i32;
     bundle_i32.resize((size_t) std::max<int64_t>(ex->paged_i32_n, 0), 0);
+    if (ex->raw_group_meta_off >= 0 && !ex->raw_group_meta.empty()) {
+        std::memcpy(bundle_i32.data() + (size_t) ex->raw_group_meta_off,
+                    ex->raw_group_meta.data(),
+                    ex->raw_group_meta.size() * sizeof(int32_t));
+    }
+    for (const auto & pbl : ex->paged_batch_layers) {
+        if (pbl.mla_meta_off >= 0 && !pbl.mla_meta.empty()) {
+            std::memcpy(bundle_i32.data() + (size_t) pbl.mla_meta_off,
+                        pbl.mla_meta.data(),
+                        pbl.mla_meta.size() * sizeof(int32_t));
+        }
+    }
     auto & bundle_i64 = ex->bundle_i64;
     bundle_i64.resize((size_t) std::max<int64_t>(ex->paged_i64_n, 0), 0);
     auto & bundle_gather = ex->bundle_gather;
@@ -10643,6 +11004,104 @@ bool deepseek4_paged_gathered_step(
     for (int il = 0; il < w.n_layer; ++il) {
         const int ratio = (int) cache.layers[(size_t) il].ratio;
         const auto & layer_rows = rt->rows_by_variant[rt->layer_variant_idx[(size_t) il]].rows;
+        if ((size_t) il < ex->paged_batch_layers.size() &&
+            ex->paged_batch_layers[(size_t) il].active) {
+            const auto & pbl = ex->paged_batch_layers[(size_t) il];
+            auto lane_comp_scatter = [&](uint32_t lane) -> int64_t {
+                const auto & row = layer_rows[lane];
+                if (row.compressed_emitted && row.compressed_scatter >= 0) {
+                    return row.compressed_scatter;
+                }
+                // Parity-invariant ratio=2 throwaway write lands in this slot's
+                // already-allocated unpublished physical row for (pos/ratio),
+                // which is masked -inf for all queries and overwritten when the
+                // pair completes.
+                const uint64_t pos = (uint64_t) std::max<int64_t>(row.position, 0);
+                const uint64_t lb = pos / DS4_PAGE_TOKENS;
+                const int32_t phys = block_tables[(size_t) lane * block_table_stride + lb];
+                return (int64_t) phys * (int64_t) (DS4_PAGE_TOKENS / ratio) +
+                       (int64_t) ((pos % DS4_PAGE_TOKENS) / (uint64_t) ratio);
+            };
+            auto fill_group_mask = [&](const auto & g, bool include_comp) -> bool {
+                if (g.mask_off < 0 || g.mask_off + g.n_attn * g.len > (int64_t) mask_values.size()) {
+                    return false;
+                }
+                const int64_t base_valid = (int64_t) layer_rows[(size_t) g.start].compressed_history_valid;
+                for (int k = 0; k < g.len; ++k) {
+                    const int64_t pos_k = layer_rows[(size_t) (g.start + k)].position;
+                    float * col = mask_values.data() + (size_t) (g.mask_off + (int64_t) k * g.n_attn);
+                    if (pos_k < (int64_t) w.n_swa) {
+                        std::fill(col + pos_k + 1, col + w.n_swa, -1.0e30f);
+                    }
+                    if (!include_comp) continue;
+                    if (base_valid < g.comp_base_n) {
+                        std::fill(col + w.n_swa + base_valid, col + w.n_swa + g.comp_base_n, -1.0e30f);
+                    }
+                    for (int j = 0; j < g.len; ++j) {
+                        if (!layer_rows[(size_t) (g.start + j)].compressed_emitted || j > k) {
+                            col[w.n_swa + g.comp_base_n + j] = -1.0e30f;
+                        }
+                    }
+                }
+                return true;
+            };
+            if (pbl.is_kv_src && pbl.ratio == 0) {
+                for (const auto & g : pbl.groups) {
+                    if (!fill_group_mask(g, /*include_comp=*/false)) return false;
+                }
+            } else if (pbl.is_kv_src) {
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    const auto & row = layer_rows[lane];
+                    const auto & px = ex->paged[(size_t) il * lanes + lane];
+                    const int32_t pos = (int32_t) row.position;
+                    const int64_t cw = std::max<int64_t>(lane_comp_scatter(lane), 0);
+                    const int32_t ape = pos % ratio;
+                    bundle_i32[(size_t) px.i32_base + 0] = pos;
+                    bundle_i32[(size_t) px.i32_base + 1] = -pos;
+                    bundle_i32[(size_t) px.i32_base + 2] = (int32_t) cw;
+                    bundle_i32[(size_t) px.i32_base + 3] = ape;
+                    bundle_i32[(size_t) px.i32_base + 4] = std::max<int32_t>(0, pos + 1 - ratio);
+                    bundle_i64[(size_t) px.i64_base + 1] = cw;
+                    bundle_i64[(size_t) px.i64_base + 2] = ratio == 4 ? 4 + ape : ape;
+                    if (ratio == 1 || pbl.comp2_pos_off >= 0) {
+                        bundle_i64[(size_t) (7 * w.n_layer * lanes + il * lanes + lane)] = cw;
+                    }
+                    if (pbl.comp2_pos_off >= 0) {
+                        bundle_i32[(size_t) (pbl.comp2_pos_off + lane)] = std::max<int32_t>(0, pos + 1 - ratio);
+                    }
+                    if (pbl.comp2_meta_off >= 0) {
+                        bundle_i32[(size_t) (pbl.comp2_meta_off + lane)] = ape;
+                    }
+                }
+                if (pbl.comp2_meta_off >= 0) {
+                    for (size_t gi = 0; gi < pbl.groups.size(); ++gi) {
+                        const auto & g = pbl.groups[gi];
+                        const size_t base = (size_t) (pbl.comp2_meta_off + lanes + (int64_t) gi * 3);
+                        bundle_i32[base + 0] = g.start;
+                        bundle_i32[base + 1] = g.len;
+                        bundle_i32[base + 2] = g.slot;
+                    }
+                }
+                for (const auto & g : pbl.groups) {
+                    if (g.comp_gather_off < 0 ||
+                        g.comp_gather_off + g.comp_n > ex->paged_gather_n) {
+                        return false;
+                    }
+                    const auto & row0 = layer_rows[(size_t) g.start];
+                    for (int64_t c = 0; c < g.comp_base_n; ++c) {
+                        bundle_gather[(size_t) (g.comp_gather_off + c)] =
+                            (int32_t) row0.compressed_history[(size_t) c];
+                    }
+                    for (int k = 0; k < g.len; ++k) {
+                        bundle_gather[(size_t) (g.comp_gather_off + g.comp_base_n + k)] =
+                            (int32_t) std::max<int64_t>(lane_comp_scatter((uint32_t) (g.start + k)), 0);
+                    }
+                    if (!fill_group_mask(g, /*include_comp=*/true)) return false;
+                }
+            }
+            pi += lanes;
+            continue;
+        }
         for (uint32_t lane = 0; lane < lanes; ++lane, ++pi) {
             const auto & row = layer_rows[lane];
             const auto & px = ex->paged[pi];
@@ -10739,26 +11198,39 @@ bool deepseek4_paged_gathered_step(
             set_paged_input(ids, rt->hash_values.data(), rt->hash_values.size() * sizeof(int32_t));
         }
     }
-    // Monolithic exact serving reuses a gathered graph for only a few rounds
-    // (history sizes change at every compressed-row emit), so a HIP graph
-    // capture of this node count (about 12 ms on gfx1151) never amortizes:
-    // replay saves only about 0.2 us per launch. Keep the ggml graph reuse
-    // and execute eagerly; this also skips the per-round node-property scan.
-    // The heterogeneous path keeps its long-lived bucketed graphs and replay.
+    // All paged-verify staged inputs are pinned to `backend` and enqueued on
+    // `backend`'s default stream (strictly ordered ahead of Split 0 on `backend`),
+    // so no host-side drain is needed unless hash-routing inputs are present.
+    if (pinned_paged_io && hybrid && token_ids && !fg->hash_ids.empty()) {
+        bool any_hash = false;
+        for (const ggml_tensor * ids : fg->hash_ids) { if (ids) { any_hash = true; break; } }
+        if (any_hash) ggml_backend_synchronize(backend);
+    }
+    if (engram_async && ex->engram_upload) vc.engram_async->arm_upload(ex->engram_upload_layers);
     if (telemetry) telemetry->full_graph_set_us += ds4_elapsed_us(set_t0, Ds4TimingClock::now());
     const auto compute_t0 = Ds4TimingClock::now();
     // Keep bounded paged rows on the same registry-aware mixed FP2/FP3
-    // vector arithmetic. The default five-row cutoff sends eight-row prefill
-    // parts to activation-quantized MMQ while four-client decode uses MMV,
-    // which can change the next token for an identical prefix.
-    // V4.1 gathers under batch-invariant products, so a sequence decodes
-    // exactly as it does alone.
+    // vector arithmetic. For RDNA4 Q8_0 dense projections at lanes <= 8,
+    // batch-invariant MMVQ reads weights once with 0-ULP invariance; for
+    // wide speculative batches (lanes > 8), single-pass MMQ avoids the 2x
+    // weight-read cliff of chunked 8-column MMVQ unless explicitly forced.
+    static const bool paged_wide_invariant = ds4_env_flag("LUCE_DS4_PAGED_WIDE_INVARIANT");
+    const bool use_batch_invariant = w.hc_staggered_pre && (lanes <= 8 || paged_wide_invariant);
+    const bool force_paged_graph_replay = hybrid && lanes > 1 &&
+        ds4_env_flag("LUCE_DS4_VERIFY_FORCE_GRAPH_REPLAY");
     ScopedCudaGraphOverrides monolithic_eager_scope(
-        !hybrid, 0, false,
+        !hybrid, 0, force_paged_graph_replay,
         !hybrid ? GGML_CUDA_DS4_MIX_MMV_PAGED_MAX_TOKENS : 0,
-        /*mmvq_batch_invariant=*/w.hc_staggered_pre);
+        /*mmvq_batch_invariant=*/use_batch_invariant);
     const enum ggml_status status =
         ds4_fused_graph_compute(w, *fg, backend, hybrid, "deepseek4-paged");
+    const bool engram_upload_failed =
+        engram_async && ex->engram_upload && vc.engram_async->take_upload_failure();
+    if (!engram_join.finish()) return false;
+    if (engram_upload_failed) {
+        std::fprintf(stderr, "[deepseek4-paged] in-graph engram upload failed\n");
+        return false;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         std::fprintf(stderr,
             "[deepseek4-paged] gathered graph compute failed: status=%d\n",
@@ -10771,6 +11243,14 @@ bool deepseek4_paged_gathered_step(
     out_argmax.resize(lanes);
     rt->readback_batch.clear();
     rt->readback_batch.add(ex->argmax, 0, out_argmax.size() * sizeof(int32_t), out_argmax.data());
+    const bool want_capture = spec_hooks && spec_hooks->capture_out && ex->capture && !capture_ids.empty();
+    if (want_capture) {
+        spec_hooks->capture_out->resize(capture_ids.size() * (size_t) w.n_embd * lanes);
+        rt->readback_batch.add(
+            ex->capture, 0,
+            sizeof(float) * spec_hooks->capture_out->size(),
+            spec_hooks->capture_out->data());
+    }
 
     const uint32_t requested_logits = static_cast<uint32_t>(std::count_if(
         logit_lanes, logit_lanes + lanes,
@@ -10797,6 +11277,24 @@ bool deepseek4_paged_gathered_step(
     // ds4_fused_graph_compute already synchronized compute, so vc.stage has no
     // uploads in flight and can coalesce all D2H readbacks into one sync.
     rt->readback_batch.execute(backend, vc.stage, nullptr, /*already_synced_compute=*/true);
+    if (want_window_rows && !ex->window_layers.empty() &&
+        !ex->window_kv_rows.empty() &&
+        ex->window_kv_rows.size() == ex->window_score_rows.size() &&
+        ex->window_kv_rows.size() % ex->window_layers.size() == 0) {
+        Ds4VerifyWindowRows & wrows = *spec_hooks->window_rows;
+        wrows.kv.assign((size_t) w.n_layer, {});
+        wrows.score.assign((size_t) w.n_layer, {});
+        wrows.kv_dev.assign((size_t) w.n_layer, {});
+        wrows.score_dev.assign((size_t) w.n_layer, {});
+        const size_t per_layer = ex->window_kv_rows.size() / ex->window_layers.size();
+        for (size_t i = 0; i < ex->window_layers.size(); ++i) {
+            const size_t il = (size_t) ex->window_layers[i];
+            wrows.kv_dev[il].assign(ex->window_kv_rows.begin() + i * per_layer,
+                                    ex->window_kv_rows.begin() + (i + 1) * per_layer);
+            wrows.score_dev[il].assign(ex->window_score_rows.begin() + i * per_layer,
+                                       ex->window_score_rows.begin() + (i + 1) * per_layer);
+        }
+    }
     for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (slots[lane] >= 0) continue;
         if (!out_logits.empty()) {
@@ -11209,12 +11707,17 @@ bool deepseek4_step_layer_range(
     const bool dense_split = cluster_mode && ds4_cluster_dense_mode(*cache.cluster_rt);
     const bool cluster_fused_ok =
         !cluster_mode || ds4_cluster_fused_graph_available(cache.cluster_rt);
+    const bool single_gpu_cluster_hybrid =
+        moe_hybrid && !expert_runtime && cluster_mode &&
+        moe_hybrid->cold_backend_kind == MoeHybridColdBackend::None &&
+        !moe_hybrid->cold_backend && cluster_fused_ok;
     const bool fused_hybrid_ready =
-        moe_hybrid && !expert_runtime &&
-        moe_hybrid->materialized_cold_experts &&
-        moe_hybrid->cold_backend_kind == MoeHybridColdBackend::Gpu &&
-        moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend &&
-        cluster_fused_ok;
+        single_gpu_cluster_hybrid ||
+        (moe_hybrid && !expert_runtime &&
+         moe_hybrid->materialized_cold_experts &&
+         moe_hybrid->cold_backend_kind == MoeHybridColdBackend::Gpu &&
+         moe_hybrid->cold_backend && moe_hybrid->cold_backend != backend &&
+         cluster_fused_ok);
     const bool wide_verify_candidate =
         n_tokens == DS4_Q5_VERIFY_TOKENS &&
         ds4_env_flag("LUCE_DS4_Q5_VERIFY");
@@ -13579,6 +14082,20 @@ void free_deepseek4_cache(DeepSeek4Cache & c) {
     c.hc_state = nullptr;
 }
 
+uint64_t deepseek4_cache_index_selection_bytes(const DeepSeek4Cache & c) {
+    uint64_t total = 0;
+    if (c.layer_range_cache && c.layer_range_cache->index_selection.buf) {
+        total += static_cast<uint64_t>(
+            ggml_backend_buffer_get_size(c.layer_range_cache->index_selection.buf));
+    }
+    if (c.ctx && ds4_hybrid_runtime.owner_ctx == c.ctx &&
+        ds4_hybrid_runtime.index_selection.buf) {
+        total += static_cast<uint64_t>(
+            ggml_backend_buffer_get_size(ds4_hybrid_runtime.index_selection.buf));
+    }
+    return total;
+}
+
 void reset_deepseek4_cache(DeepSeek4Cache & c) {
     c.cur_pos = 0;
     c.engram_tokens.reset();
@@ -13946,7 +14463,7 @@ struct DsparkContextKvProjector {
     // to step: one graph per count (slot = n_cols for 1..7, slot 0 for larger
     // counts such as the first full-window projection) instead of rebuilding
     // and re-planning one graph whenever the count differs from the last.
-    static constexpr int kGraphSlots = 8;
+    static constexpr int kGraphSlots = 24;
     DsparkContextKvGraph graphs[kGraphSlots];
 
     int end_pos = -1;
@@ -13974,13 +14491,17 @@ thread_local DsparkContextKvProjector g_dspark_ctx_kv;
 
 // Projects n_cols new feature columns to the drafter's per-layer context K/V,
 // [head_dim, n_cols, n_layer] in *dev_out, queued on backend's stream.
+// When `positions_override` is non-null, it supplies each column's exact
+// absolute position (used by multi-slot batched context updates); otherwise
+// positions are `first_pos .. first_pos + n_cols - 1`.
 static bool dspark_project_context_columns(
         ggml_backend_t backend,
         const DSparkDrafter & d,
         const float * features,
         int n_cols,
         int first_pos,
-        ggml_tensor ** dev_out) {
+        ggml_tensor ** dev_out,
+        const int32_t * positions_override = nullptr) {
     if (!backend || !features || n_cols <= 0) return false;
     const DeepSeek4Weights & w = d.core;
     const int n_embd = w.n_embd;
@@ -14046,10 +14567,15 @@ static bool dspark_project_context_columns(
     const size_t in_bytes = sizeof(float) * (size_t) fc_in * n_cols;
     P.stage.reserve(backend, in_bytes + sizeof(int32_t) * (size_t) n_cols + 4096);
     P.stage.reset();
-    std::vector<int32_t> pos((size_t) n_cols);
-    for (int i = 0; i < n_cols; ++i) pos[(size_t) i] = first_pos + i;
+    std::vector<int32_t> pos;
+    const int32_t * pos_ptr = positions_override;
+    if (!pos_ptr) {
+        pos.resize((size_t) n_cols);
+        for (int i = 0; i < n_cols; ++i) pos[(size_t) i] = first_pos + i;
+        pos_ptr = pos.data();
+    }
     P.stage.set(backend, G.inp_features, features, 0, in_bytes);
-    P.stage.set(backend, G.positions, pos.data(), 0, sizeof(int32_t) * pos.size());
+    P.stage.set(backend, G.positions, pos_ptr, 0, sizeof(int32_t) * (size_t) n_cols);
     if (ggml_backend_graph_compute_async(backend, G.gf) != GGML_STATUS_SUCCESS) {
         ggml_backend_synchronize(backend);
         return false;
@@ -14184,6 +14710,8 @@ struct DsparkDraftCache {
 
 thread_local DsparkDraftCache g_dspark_draft_cache;
 
+void reset_dspark_batched_caches();
+
 }  // namespace
 
 void reset_deepseek4_dspark_runtime_cache() {
@@ -14199,6 +14727,7 @@ void reset_deepseek4_dspark_runtime_cache() {
     cache = DsparkDraftCache{};
 
     g_dspark_ctx_kv.release();
+    reset_dspark_batched_caches();
 }
 
 static bool deepseek4_dspark_draft_forward_impl(
@@ -14717,6 +15246,599 @@ bool deepseek4_dspark_draft_read_async_output(
 
 void deepseek4_dspark_draft_wait(ggml_backend_t backend) {
     ggml_backend_synchronize(backend);
+}
+
+namespace {
+
+// Per-slot persistent device context-KV windows for batched paged DSpark
+// drafting. Each paged slot owns a small double-buffered [head_dim, n_swa, n_layer]
+// F32 window (~1.5 MiB/slot) updated incrementally via ONE batched call to
+// dspark_project_context_columns across all active slots.
+struct DsparkBatchedSlotKv {
+    ggml_context * win_ctx = nullptr;
+    ggml_backend_buffer_t win_buf = nullptr;
+    ggml_tensor * win[2] = {nullptr, nullptr};
+    int win_cur = 0;
+    int end_pos = -1;
+    int valid = 0;
+
+    void release() {
+        if (win_buf) ggml_backend_buffer_free(win_buf);
+        if (win_ctx) ggml_free(win_ctx);
+        *this = DsparkBatchedSlotKv{};
+    }
+};
+
+struct DsparkBatchedContextKvState {
+    const void * drafter = nullptr;
+    ggml_backend_t backend = nullptr;
+    std::array<DsparkBatchedSlotKv, DEEPSEEK4_MAX_PAGED_SEQUENCES> slots;
+    std::vector<float> new_feat_buf;
+    std::vector<int32_t> new_pos_buf;
+
+    void release() {
+        for (auto & s : slots) s.release();
+        drafter = nullptr;
+        backend = nullptr;
+    }
+};
+
+struct DsparkBatchedDraftEntry {
+    int n_slots = -1;
+    int ctx_len = -1;
+    int block = -1;
+    const void * drafter = nullptr;
+    ggml_backend_t backend = nullptr;
+    uint64_t last_use = 0;
+    std::vector<uint8_t> arena;
+    ggml_context * ctx = nullptr;
+    ggml_gallocr_t alloc = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_tensor * inp_noise = nullptr;    // F32 [n_embd, block * n_slots]
+    ggml_tensor * inp_ctx_kv = nullptr;   // F32 [head_dim, ctx_len, n_slots, n_layer]
+    ggml_tensor * pos_block = nullptr;    // I32 [block * n_slots]
+    ggml_tensor * neg_block = nullptr;    // I32 [block * n_slots]
+    ggml_tensor * attn_mask = nullptr;    // F32 [ctx_len + block, n_slots]
+    ggml_tensor * out = nullptr;          // F32 [n_embd, block * n_slots]
+    ggml_tensor * confidence_out = nullptr;
+    PinnedStage stage;
+    std::vector<std::array<float, 3>> s_attn, s_ffn;
+    float s_out = 0.0f;
+
+    void release_graph() {
+        if (ctx) ggml_free(ctx);
+        ctx = nullptr;
+        gf = nullptr;
+        inp_noise = inp_ctx_kv = pos_block = neg_block = attn_mask = nullptr;
+        out = confidence_out = nullptr;
+        n_slots = ctx_len = block = -1;
+    }
+
+    void release_all() {
+        release_graph();
+        if (alloc) ggml_gallocr_free(alloc);
+        alloc = nullptr;
+        drafter = nullptr;
+        backend = nullptr;
+    }
+};
+
+static constexpr size_t kDsparkBatchedDraftCaches = 8;
+thread_local DsparkBatchedContextKvState g_dspark_batched_ctx_kv;
+thread_local std::array<DsparkBatchedDraftEntry, kDsparkBatchedDraftCaches> g_dspark_batched_draft_cache;
+thread_local uint64_t g_dspark_batched_draft_clock = 0;
+
+void reset_dspark_batched_caches() {
+    g_dspark_batched_ctx_kv.release();
+    for (auto & e : g_dspark_batched_draft_cache) e.release_all();
+    g_dspark_batched_draft_clock = 0;
+}
+
+// Batched DSpark attention across n_slots concurrent slots:
+// Q/KV/O dense projections run ONCE across all `B = block * n_slots` tokens;
+// per-slot SWA bidirectional flash attention runs over each slot's
+// `[ctx_len + block]` rows (just n_slots small 5x133 flash ops per layer).
+static ggml_tensor * build_dspark_attention_batched(
+        ggml_context * ctx,
+        ggml_tensor * cur,            // [n_embd, block * n_slots]
+        ggml_tensor * layer_ctx_kv,   // [head_dim, ctx_len, n_slots]
+        const DeepSeek4Weights & w,
+        const DeepSeek4Layer & L,
+        int n_slots,
+        int block,
+        int ctx_len,
+        ggml_tensor * pos_block,      // I32 [block * n_slots]
+        ggml_tensor * neg_block,      // I32 [block * n_slots]
+        ggml_tensor * attn_mask,      // F32 [ctx_len + block, n_slots]
+        bool flash,
+        std::vector<ggml_tensor *> & flash_masks_cache) {
+    const int B = block * n_slots;
+    const int head_dim = w.head_dim;
+    const int n_head = w.n_head;
+    const int n_rot = w.n_rot;
+    const int n_lora_o = w.n_lora_o;
+    const int n_out_group = w.n_out_group;
+    const float eps = w.rms_eps;
+    const float rope_freq = w.rope_freq_base;
+    const float rope_scale = 1.0f, rope_ext = 0.0f, rope_attn = 1.0f;
+    const int rope_orig = (int) w.rope_orig_ctx;
+
+    // Batched Q & KV projections + RoPE over all B tokens.
+    ggml_tensor * qr = build_rms_norm(ctx, ggml_mul_mat(ctx, L.attn_q_a, cur), L.attn_q_a_norm, eps);
+    ggml_tensor * q = ggml_mul_mat(ctx, L.attn_q_b, qr);
+    q = ggml_reshape_3d(ctx, q, head_dim, n_head, B);
+    if (w.attn_q_head_norm) {
+        q = ggml_rms_norm(ctx, q, eps);
+    }
+    q = build_tail_rope_3d(ctx, q, pos_block, n_rot, head_dim, n_head, B,
+                           rope_freq, rope_scale, rope_ext, rope_attn,
+                           w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope_orig);
+
+    ggml_tensor * kv_b = build_rms_norm(ctx, ggml_mul_mat(ctx, L.attn_kv, cur), L.attn_kv_a_norm, eps);
+    kv_b = build_tail_rope_2d(ctx, kv_b, pos_block, n_rot, head_dim, B,
+                              rope_freq, rope_scale, rope_ext, rope_attn,
+                              w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope_orig);
+
+    const int n_attn = ctx_len + block;
+    if ((int) flash_masks_cache.size() != n_slots) {
+        flash_masks_cache.assign((size_t) n_slots, nullptr);
+    }
+
+    ggml_tensor * all_contexts = nullptr;
+    for (int s = 0; s < n_slots; ++s) {
+        ggml_tensor * q_s = ggml_view_3d(
+            ctx, q, head_dim, n_head, block, q->nb[1], q->nb[2],
+            (size_t) (s * block) * q->nb[2]);
+        ggml_tensor * kv_bs = ggml_view_2d(
+            ctx, kv_b, head_dim, block, kv_b->nb[1],
+            (size_t) (s * block) * kv_b->nb[1]);
+        ggml_tensor * kv_cs = ggml_view_2d(
+            ctx, layer_ctx_kv, head_dim, ctx_len, layer_ctx_kv->nb[1],
+            (size_t) s * layer_ctx_kv->nb[2]);
+        ggml_tensor * kv_attn = ggml_concat(ctx, kv_cs, kv_bs, 1);  // [head_dim, n_attn]
+        ggml_tensor * mask_s = ggml_view_1d(
+            ctx, attn_mask, n_attn, (size_t) s * attn_mask->nb[1]);
+
+        ggml_tensor * ctx_s = nullptr;
+        if (flash) {
+            ggml_tensor * q_fa = ggml_permute(ctx, q_s, 0, 2, 1, 3);  // [head_dim, block, n_head]
+            ggml_tensor * kv_fa = ggml_reshape_3d(ctx, kv_attn, head_dim, n_attn, 1);
+            ggml_tensor * mask_fa = flash_masks_cache[(size_t) s];
+            if (!mask_fa) {
+                mask_fa = ggml_cast(
+                    ctx,
+                    ggml_repeat(ctx, ggml_reshape_2d(ctx, mask_s, n_attn, 1),
+                                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_attn, block)),
+                    GGML_TYPE_F16);
+                flash_masks_cache[(size_t) s] = mask_fa;
+            }
+            ctx_s = ggml_flash_attn_ext(ctx, q_fa, kv_fa, kv_fa, mask_fa,
+                                        1.0f / sqrtf((float) head_dim), 0.0f, 0.0f);
+            if (L.attn_sinks) ggml_flash_attn_ext_add_sinks(ctx_s, L.attn_sinks);
+            ggml_flash_attn_ext_set_prec(ctx_s, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_ds4_sparse(ctx_s, n_attn, n_attn, 0, 32);
+            ctx_s = ggml_reshape_3d(ctx, ctx_s, head_dim, n_head, block);
+        } else {
+            ggml_tensor * q_flat = ggml_reshape_2d(ctx, ggml_cont(ctx, q_s), head_dim, (int64_t) n_head * block);
+            ggml_tensor * scores = ggml_mul_mat(ctx, kv_attn, q_flat);
+            scores = ggml_scale(ctx, scores, 1.0f / sqrtf((float) head_dim));
+            scores = ggml_add(ctx, scores, ggml_repeat(ctx, mask_s, scores));
+            ggml_tensor * probs = nullptr;
+            if (L.attn_sinks) {
+                ggml_tensor * sink = ggml_reshape_2d(ctx, L.attn_sinks, 1, n_head);
+                sink = ggml_repeat(ctx, sink, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, (int64_t) n_head * block));
+                ggml_tensor * pws = ggml_soft_max(ctx, ggml_concat(ctx, scores, sink, 0));
+                probs = ggml_view_2d(ctx, pws, n_attn, (int64_t) n_head * block, pws->nb[1], 0);
+            } else {
+                probs = ggml_soft_max(ctx, scores);
+            }
+            ggml_tensor * kv_T = ggml_cont(ctx, ggml_transpose(ctx, kv_attn));
+            ctx_s = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, kv_T, probs), head_dim, n_head, block);
+        }
+        all_contexts = all_contexts ? ggml_concat(ctx, all_contexts, ctx_s, 2) : ctx_s;
+    }
+
+    // Batched inverse tail RoPE + grouped low-rank output projection over all B tokens.
+    ggml_tensor * context = build_tail_rope_3d(
+        ctx, all_contexts, neg_block, n_rot, head_dim, n_head, B,
+        rope_freq, rope_scale, rope_ext, rope_attn,
+        w.rope_yarn_beta_fast, w.rope_yarn_beta_slow, rope_orig);
+    ggml_tensor * attn_out = ggml_reshape_2d(ctx, context, (int64_t) head_dim * n_head, B);
+    const int heads_per_group = n_head / n_out_group;
+    const int group_dim = head_dim * heads_per_group;
+    attn_out = ggml_reshape_3d(ctx, attn_out, group_dim, n_out_group, B);
+    attn_out = ggml_cont(ctx, ggml_permute(ctx, attn_out, 0, 2, 1, 3));  // [group_dim, B, n_out_group]
+    ggml_tensor * out_a_3d = ggml_reshape_3d(ctx, L.attn_output_a, group_dim, n_lora_o, n_out_group);
+    ggml_tensor * attn_low = ggml_mul_mat(ctx, out_a_3d, attn_out);      // [n_lora_o, B, n_out_group]
+    attn_low = ggml_cont(ctx, ggml_permute(ctx, attn_low, 0, 2, 1, 3));  // [n_lora_o, n_out_group, B]
+    attn_low = ggml_reshape_2d(ctx, attn_low, (int64_t) n_lora_o * n_out_group, B);
+    return ggml_mul_mat(ctx, L.attn_output_b, attn_low);                 // [n_embd, B]
+}
+
+}  // namespace
+
+void deepseek4_dspark_reset_batched_slot(int slot_id) {
+    if (slot_id < 0 || slot_id >= DEEPSEEK4_MAX_PAGED_SEQUENCES) return;
+    DsparkBatchedSlotKv & sk = g_dspark_batched_ctx_kv.slots[(size_t) slot_id];
+    sk.end_pos = -1;
+    sk.valid = 0;
+    sk.win_cur = 0;
+}
+
+bool deepseek4_dspark_draft_forward_batched(
+        ggml_backend_t backend,
+        const DSparkDrafter & d,
+        int n_slots,
+        const int32_t * slot_ids,
+        const float * noise_embed,
+        const float * const * ctx_features,
+        const int * ctx_lens,
+        const int * committed,
+        std::vector<float> & out_hidden,
+        std::vector<float> * confidence_hidden,
+        DsparkBatchedDeviceOut * dev_out) {
+    if (!backend || n_slots <= 0 || n_slots > DEEPSEEK4_MAX_PAGED_SEQUENCES ||
+        !slot_ids || !noise_embed || !ctx_features || !ctx_lens || !committed) {
+        return false;
+    }
+    const DeepSeek4Weights & w = d.core;
+    const int n_embd = w.n_embd;
+    const int n_hc = w.n_hc;
+    const int block = d.block_size;
+    const int n_swa = w.n_swa;
+    const int head_dim = w.head_dim;
+    const int fc_in = d.n_target_layers * n_embd;
+    const int mix_dim = 2 * n_hc + n_hc * n_hc;
+    const float hc_eps = w.hc_eps;
+    const int B = block * n_slots;
+
+    // 1. Update per-slot device context-KV caches using ONE batched projection
+    //    over only the newly committed feature columns across all active slots.
+    DsparkBatchedContextKvState & P = g_dspark_batched_ctx_kv;
+    if (P.drafter != (const void *) &d || P.backend != backend) {
+        P.release();
+        P.drafter = (const void *) &d;
+        P.backend = backend;
+    }
+
+    struct SlotUpdate {
+        int slot_id = -1;
+        int ctx_len = 0;
+        int n_new = 0;
+        int new_offset = 0;
+        int keep = 0;
+        bool rebuild = false;
+    };
+    std::array<SlotUpdate, DEEPSEEK4_MAX_PAGED_SEQUENCES> updates{};
+    int total_new = 0;
+    for (int s = 0; s < n_slots; ++s) {
+        const int sid = slot_ids[s];
+        const int clen = std::clamp(ctx_lens[s], 0, n_swa);
+        if (sid < 0 || sid >= DEEPSEEK4_MAX_PAGED_SEQUENCES) return false;
+        if (clen > 0 && !ctx_features[s]) return false;
+        DsparkBatchedSlotKv & sk = P.slots[(size_t) sid];
+        if (!sk.win_buf) {
+            ggml_init_params ip{};
+            ip.mem_size = ggml_tensor_overhead() * 4;
+            ip.no_alloc = true;
+            sk.win_ctx = ggml_init(ip);
+            if (!sk.win_ctx) return false;
+            for (int b = 0; b < 2; ++b) {
+                sk.win[b] = ggml_new_tensor_3d(sk.win_ctx, GGML_TYPE_F32, head_dim, n_swa, w.n_layer);
+            }
+            sk.win_buf = ggml_backend_alloc_ctx_tensors(sk.win_ctx, backend);
+            if (!sk.win_buf) { sk.release(); return false; }
+            ggml_backend_buffer_clear(sk.win_buf, 0);
+            sk.win_cur = 0;
+            sk.end_pos = -1;
+            sk.valid = 0;
+        }
+        SlotUpdate & u = updates[(size_t) s];
+        u.slot_id = sid;
+        u.ctx_len = clen;
+        if (clen == 0) {
+            if (sk.valid != 0) {
+                ggml_backend_buffer_clear(sk.win_buf, 0);
+                sk.win_cur = 0;
+                sk.valid = 0;
+            }
+            sk.end_pos = committed[s];
+            continue;
+        }
+        int n_new = committed[s] - sk.end_pos;
+        const bool rebuild = sk.end_pos < 0 || n_new <= 0 || n_new > clen ||
+                             std::min(n_swa, sk.valid + n_new) != clen;
+        if (rebuild) {
+            ggml_backend_buffer_clear(sk.win_buf, 0);
+            sk.win_cur = 0;
+            sk.valid = 0;
+            n_new = clen;
+        }
+        u.n_new = n_new;
+        u.new_offset = total_new;
+        u.keep = std::max(0, std::min(sk.valid, n_swa - n_new));
+        u.rebuild = rebuild;
+        total_new += n_new;
+    }
+
+    ggml_tensor * projected = nullptr;
+    if (total_new > 0) {
+        P.new_feat_buf.resize((size_t) total_new * (size_t) fc_in);
+        P.new_pos_buf.resize((size_t) total_new);
+        for (int s = 0; s < n_slots; ++s) {
+            const SlotUpdate & u = updates[(size_t) s];
+            if (u.n_new <= 0) continue;
+            const float * src = ctx_features[s] + (size_t) (u.ctx_len - u.n_new) * (size_t) fc_in;
+            std::memcpy(P.new_feat_buf.data() + (size_t) u.new_offset * (size_t) fc_in,
+                        src, sizeof(float) * (size_t) u.n_new * (size_t) fc_in);
+            const int first_pos = committed[s] - u.n_new;
+            for (int k = 0; k < u.n_new; ++k) {
+                P.new_pos_buf[(size_t) (u.new_offset + k)] = first_pos + k;
+            }
+        }
+        if (!dspark_project_context_columns(backend, d, P.new_feat_buf.data(), total_new, 0,
+                                            &projected, P.new_pos_buf.data()) || !projected) {
+            return false;
+        }
+    }
+
+    // 2. Find or build the cached batched drafter graph for (n_slots, n_swa, block).
+    DsparkBatchedDraftEntry * C = nullptr;
+    for (auto & e : g_dspark_batched_draft_cache) {
+        if (e.ctx && e.n_slots == n_slots && e.ctx_len == n_swa && e.block == block &&
+            e.drafter == (const void *) &d && e.backend == backend) {
+            C = &e;
+            break;
+        }
+    }
+    if (!C) {
+        size_t pick = 0;
+        for (size_t i = 0; i < kDsparkBatchedDraftCaches; ++i) {
+            if (!g_dspark_batched_draft_cache[i].ctx) { pick = i; break; }
+            if (g_dspark_batched_draft_cache[i].last_use < g_dspark_batched_draft_cache[pick].last_use) {
+                pick = i;
+            }
+        }
+        C = &g_dspark_batched_draft_cache[pick];
+        if (C->drafter != (const void *) &d || C->backend != backend) {
+            C->s_attn.assign((size_t) w.n_layer, {0.0f, 0.0f, 0.0f});
+            C->s_ffn.assign((size_t) w.n_layer, {0.0f, 0.0f, 0.0f});
+            for (int il = 0; il < w.n_layer; ++il) {
+                ds4_read_f32(w.layers[il].hc_attn_scale, C->s_attn[il].data(), 3);
+                ds4_read_f32(w.layers[il].hc_ffn_scale, C->s_ffn[il].data(), 3);
+            }
+            float so[1] = {0.0f};
+            ds4_read_f32(w.output_hc_scale, so, 1);
+            C->s_out = so[0];
+        }
+        if (C->backend != backend && C->alloc) {
+            ggml_gallocr_free(C->alloc);
+            C->alloc = nullptr;
+        }
+        C->release_graph();
+        if (C->arena.empty()) C->arena.resize(64u * 1024 * 1024);
+        ggml_init_params ip{};
+        ip.mem_size = C->arena.size();
+        ip.mem_buffer = C->arena.data();
+        ip.no_alloc = true;
+        ggml_context * ctx = ggml_init(ip);
+        if (!ctx) return false;
+        C->ctx = ctx;
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 32768, false);
+        C->gf = gf;
+
+        C->inp_noise = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, B);
+        ggml_set_input(C->inp_noise);
+        C->inp_ctx_kv = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_swa, n_slots, w.n_layer);
+        ggml_set_input(C->inp_ctx_kv);
+        C->pos_block = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_set_input(C->pos_block);
+        C->neg_block = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_set_input(C->neg_block);
+        C->attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_swa + block, n_slots);
+        ggml_set_input(C->attn_mask);
+
+        ggml_tensor * noise3 = ggml_reshape_3d(ctx, C->inp_noise, n_embd, 1, B);
+        ggml_tensor * hc_cur = ggml_reshape_2d(
+            ctx, ggml_repeat_4d(ctx, noise3, n_embd, n_hc, B, 1),
+            (int64_t) n_embd * n_hc, B);
+
+        const bool staggered = w.hc_staggered_pre;
+        ggml_tensor * prev_pre = nullptr;
+        std::vector<ggml_tensor *> flash_masks_cache;
+
+        auto hc_pre_block = [&](ggml_tensor * fn, ggml_tensor * base_w,
+                                const std::array<float, 3> & s,
+                                ggml_tensor ** split_out) -> ggml_tensor * {
+            ggml_tensor * normed = ggml_rms_norm(ctx, hc_cur, hc_eps);
+            ggml_tensor * mix = ggml_mul_mat(ctx, fn, normed);
+            ggml_tensor * base = ggml_reshape_1d(ctx, base_w, mix_dim);
+            ggml_tensor * pre = ggml_ds4_hc_pre(ctx, mix, base, hc_cur, n_hc,
+                                                w.n_hc_sinkhorn_iter, s[0], s[1], s[2]);
+            const size_t row = B > 1 ? pre->nb[1] : ggml_nbytes(pre);
+            *split_out = ggml_view_2d(ctx, pre, mix_dim, B, row,
+                                      (size_t) n_embd * sizeof(float));
+            if (staggered) {
+                ggml_tensor * in = ds4_build_hc_collapse(ctx, hc_cur, prev_pre, n_embd, n_hc);
+                prev_pre = ds4_hc_split_pre(ctx, *split_out, n_hc);
+                return in;
+            }
+            return ggml_cont(ctx, ggml_view_2d(ctx, pre, n_embd, B, row, 0));
+        };
+        auto hc_post_block = [&](ggml_tensor * block_out, ggml_tensor * split) {
+            ggml_tensor * hp = ggml_ds4_hc_post(ctx, hc_cur, block_out, split, n_hc);
+            return ggml_reshape_2d(ctx, hp, (int64_t) n_embd * n_hc, B);
+        };
+
+        for (int il = 0; il < w.n_layer; ++il) {
+            const DeepSeek4Layer & L = w.layers[il];
+            ggml_tensor * split_attn = nullptr;
+            ggml_tensor * attn_in = hc_pre_block(L.hc_attn_fn, L.hc_attn_base, C->s_attn[il], &split_attn);
+            ggml_tensor * attn_normed = build_rms_norm(ctx, attn_in, L.attn_norm, w.rms_eps);
+            ggml_tensor * layer_ctx_kv = ggml_view_3d(
+                ctx, C->inp_ctx_kv, head_dim, n_swa, n_slots,
+                C->inp_ctx_kv->nb[1], C->inp_ctx_kv->nb[2],
+                (size_t) il * C->inp_ctx_kv->nb[3]);
+            ggml_tensor * attn_out = build_dspark_attention_batched(
+                ctx, attn_normed, layer_ctx_kv, w, L, n_slots, block, n_swa,
+                C->pos_block, C->neg_block, C->attn_mask, d.flash_attention,
+                flash_masks_cache);
+            hc_cur = hc_post_block(attn_out, split_attn);
+
+            ggml_tensor * split_ffn = nullptr;
+            ggml_tensor * ffn_in = hc_pre_block(L.hc_ffn_fn, L.hc_ffn_base, C->s_ffn[il], &split_ffn);
+            ggml_tensor * ffn_normed = build_rms_norm(ctx, ffn_in, L.ffn_norm, w.rms_eps);
+            ggml_tensor * ffn_out = build_moe_ffn(ctx, ffn_normed, w, L, il, B);
+            if (!ffn_out) { C->release_graph(); return false; }
+            hc_cur = hc_post_block(ggml_is_contiguous(ffn_out) ? ffn_out : ggml_cont(ctx, ffn_out),
+                                   split_ffn);
+        }
+
+        ggml_tensor * final_2d = nullptr;
+        if (staggered) {
+            final_2d = ds4_build_hc_collapse(ctx, hc_cur, prev_pre, n_embd, n_hc);
+        } else {
+            ggml_tensor * onorm = ggml_rms_norm(ctx, hc_cur, hc_eps);
+            ggml_tensor * omix = ggml_mul_mat(ctx, w.output_hc_fn, onorm);
+            ggml_tensor * obase = ggml_reshape_1d(ctx, w.output_hc_base, n_hc);
+            ggml_tensor * final_embd = ggml_ds4_hc_out(ctx, omix, obase, hc_cur, n_hc, C->s_out);
+            final_2d = ggml_reshape_2d(ctx, final_embd, n_embd, B);
+        }
+        ggml_tensor * out = build_rms_norm(ctx, final_2d, w.out_norm, w.rms_eps);
+        ggml_set_output(out);
+        ggml_set_output(final_2d);
+        ggml_build_forward_expand(gf, out);
+        ggml_build_forward_expand(gf, final_2d);
+        C->out = out;
+        C->confidence_out = final_2d;
+
+        if (!C->alloc) C->alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!C->alloc || !ggml_gallocr_alloc_graph(C->alloc, gf)) {
+            C->release_graph();
+            return false;
+        }
+        C->n_slots = n_slots;
+        C->ctx_len = n_swa;
+        C->block = block;
+        C->drafter = (const void *) &d;
+        C->backend = backend;
+    }
+    C->last_use = ++g_dspark_batched_draft_clock;
+
+    // 3. Shift/append each slot's device context-KV window (batch 1), then
+    //    assemble C->inp_ctx_kv [head_dim, n_swa, n_slots, n_layer] (batch 2).
+    //    Two separate async launches on the same stream guarantee batch 1
+    //    finishes writing each slot's new window before batch 2 reads it.
+    {
+        const size_t row_bytes = sizeof(float) * (size_t) head_dim;
+        const size_t layer_win_bytes = (size_t) n_swa * row_bytes;
+        std::vector<ggml_cuda_copy_desc> update_copies;
+        std::vector<ggml_cuda_copy_desc> pack_copies;
+        update_copies.reserve((size_t) n_slots * (size_t) w.n_layer * 2);
+        pack_copies.reserve((size_t) n_slots * (size_t) w.n_layer);
+        const uint8_t * fresh_base = projected ? (const uint8_t *) projected->data : nullptr;
+        uint8_t * inp_kv_base = (uint8_t *) C->inp_ctx_kv->data;
+        for (int s = 0; s < n_slots; ++s) {
+            const SlotUpdate & u = updates[(size_t) s];
+            DsparkBatchedSlotKv & sk = P.slots[(size_t) u.slot_id];
+            if (u.n_new > 0) {
+                const uint8_t * src = (const uint8_t *) sk.win[sk.win_cur]->data;
+                uint8_t * dst = (uint8_t *) sk.win[1 - sk.win_cur]->data;
+                const int valid_next = u.keep + u.n_new;
+                for (int il = 0; il < w.n_layer; ++il) {
+                    const size_t loff = (size_t) il * layer_win_bytes;
+                    if (u.keep > 0) {
+                        update_copies.push_back({src + loff + (size_t) (n_swa - u.keep) * row_bytes,
+                                                 dst + loff + (size_t) (n_swa - valid_next) * row_bytes,
+                                                 (size_t) u.keep * row_bytes});
+                    }
+                    const size_t fresh_layer_off = (size_t) il * (size_t) total_new * row_bytes;
+                    update_copies.push_back({fresh_base + fresh_layer_off + (size_t) u.new_offset * row_bytes,
+                                             dst + loff + (size_t) (n_swa - u.n_new) * row_bytes,
+                                             (size_t) u.n_new * row_bytes});
+                }
+                sk.win_cur = 1 - sk.win_cur;
+                sk.valid = valid_next;
+                sk.end_pos = committed[s];
+            }
+            const uint8_t * active_win = (const uint8_t *) sk.win[sk.win_cur]->data;
+            for (int il = 0; il < w.n_layer; ++il) {
+                const size_t dst_off = (size_t) il * C->inp_ctx_kv->nb[3] +
+                                       (size_t) s * C->inp_ctx_kv->nb[2];
+                pack_copies.push_back({active_win + (size_t) il * layer_win_bytes,
+                                       inp_kv_base + dst_off,
+                                       layer_win_bytes});
+            }
+        }
+        if (!update_copies.empty()) {
+            ggml_backend_cuda_copy_batch_async(backend, update_copies.data(), (int) update_copies.size());
+        }
+        if (!pack_copies.empty()) {
+            ggml_backend_cuda_copy_batch_async(backend, pack_copies.data(), (int) pack_copies.size());
+        }
+    }
+
+    // 4. Upload noise embeddings, block positions, and per-slot masks via PinnedStage.
+    const size_t noise_bytes = sizeof(float) * (size_t) n_embd * (size_t) B;
+    const size_t pos_bytes = sizeof(int32_t) * (size_t) B;
+    const size_t mask_elems = (size_t) (n_swa + block) * (size_t) n_slots;
+    const size_t mask_bytes = sizeof(float) * mask_elems;
+    C->stage.reserve(backend, noise_bytes + 2 * pos_bytes + mask_bytes + 2 * noise_bytes + 8192);
+    C->stage.reset();
+    C->stage.set(backend, C->inp_noise, noise_embed, 0, noise_bytes);
+
+    std::vector<int32_t> pb((size_t) B), nb((size_t) B);
+    std::vector<float> mask_vals(mask_elems, 0.0f);
+    for (int s = 0; s < n_slots; ++s) {
+        for (int b = 0; b < block; ++b) {
+            pb[(size_t) (s * block + b)] = committed[s] + b;
+            nb[(size_t) (s * block + b)] = -(committed[s] + b);
+        }
+        const int valid = std::clamp(ctx_lens[s], 0, n_swa);
+        const int n_pad = n_swa - valid;
+        float * mrow = mask_vals.data() + (size_t) s * (size_t) (n_swa + block);
+        for (int i = 0; i < n_pad; ++i) mrow[i] = -std::numeric_limits<float>::infinity();
+    }
+    C->stage.set(backend, C->pos_block, pb.data(), 0, pos_bytes);
+    C->stage.set(backend, C->neg_block, nb.data(), 0, pos_bytes);
+    C->stage.set(backend, C->attn_mask, mask_vals.data(), 0, mask_bytes);
+
+    // 5. Execute cached batched drafter graph with HIP graph replay!
+    //    C->gf holds fixed tensor addresses per (n_slots, n_swa, block), so
+    //    property-check bypass is safe by default (LUCE_DS4_DRAFT_FORCE_GRAPH_REPLAY=0 opts out).
+    static const bool force_graph_replay = [] {
+        const char * v = std::getenv("LUCE_DS4_DRAFT_FORCE_GRAPH_REPLAY");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    ScopedCudaGraphOverrides graph_replay_scope(
+        /*disable_graphs=*/false, /*mmvq_max_ncols=*/0,
+        /*skip_property_check=*/force_graph_replay);
+    if (ggml_backend_graph_compute_async(backend, C->gf) != GGML_STATUS_SUCCESS) {
+        ggml_backend_synchronize(backend);
+        C->release_graph();
+        return false;
+    }
+
+    // 6. Either hand device outputs directly to a co-located downstream head
+    //    (zero sync, zero PCIe roundtrip) or read back hidden states in ONE sync.
+    if (dev_out) {
+        dev_out->hidden = C->out;
+        dev_out->confidence_hidden = C->confidence_out;
+        dev_out->block_size = block;
+        return true;
+    }
+    out_hidden.resize((size_t) n_embd * (size_t) B);
+    if (confidence_hidden) confidence_hidden->resize((size_t) n_embd * (size_t) B);
+    const void * h_src = C->stage.get(backend, C->out, 0, noise_bytes);
+    const void * c_src = confidence_hidden ? C->stage.get(backend, C->confidence_out, 0, noise_bytes) : nullptr;
+    ggml_backend_synchronize(backend);
+    if (h_src) std::memcpy(out_hidden.data(), h_src, noise_bytes);
+    else ggml_backend_tensor_get(C->out, out_hidden.data(), 0, noise_bytes);
+    if (confidence_hidden) {
+        if (c_src) std::memcpy(confidence_hidden->data(), c_src, noise_bytes);
+        else ggml_backend_tensor_get(C->confidence_out, confidence_hidden->data(), 0, noise_bytes);
+    }
+    return true;
 }
 
 }  // namespace luce::common

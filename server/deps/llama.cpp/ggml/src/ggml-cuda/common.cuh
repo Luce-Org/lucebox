@@ -9,6 +9,7 @@
 #define GGML_CUDA_MMID_GROUPED 0x4D4D4947
 #include "ggml-cuda.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <memory>
@@ -1235,6 +1236,7 @@ struct ggml_cuda_pool {
     virtual void free(void * ptr, size_t size) = 0;
     virtual bool is_legacy() const = 0;
     virtual size_t trim() = 0;
+    virtual size_t mapped_bytes() const { return 0; }
     virtual uint64_t reclaim_generation() const { return 0; }
 };
 
@@ -1339,6 +1341,9 @@ struct ggml_cuda_graph {
     // this key was followed directly by a flush of copies from its context that one tail launch can carry, so the
     // next capture appends the tail (a copy kernel node and an external event record node); tail_node is that copy
     // node in the graph the instance was made from, tail_descs / tail_n what it copies now.
+    // A late join requires a plain executable even when the same graph
+    // key previously carried a copy kernel and an external event.
+    bool early_submit = false;
     bool tail_seen = false;
     cudaGraphNode_t tail_node = nullptr;
     int tail_n = -1;
@@ -1526,8 +1531,8 @@ struct ggml_backend_cuda_context {
     long long hold_ticks_per_us = 0;
     cudaEvent_t hold_event = nullptr;   // recorded before the latest hold
     bool copy_tail = false;   // hops from this context may join its captured graphs (ggml_backend_cuda_set_copy_tail)
-    // A captured graph whose launch (and, while capturing, whose end of capture)
-    // waits for the next flush of copies from this context, so the copies and the event record join the graph.
+    // Capture is closed before returning to the scheduler. Only launch may
+    // be deferred. Early producer captures have no tail at all.
     bool tail_deferred = false;
     bool tail_capturing = false;
     ggml_cuda_graph * tail_graph = nullptr;
@@ -1580,6 +1585,12 @@ struct ggml_backend_cuda_context {
     void * ds4_hc_split_scratch = nullptr;
     // Split-k tile counters of the MMQ prefetching kernel (launch_mul_mat_q_pf).
     int * mmq_splitk_counters = nullptr;
+    // Context-owned scratch for chunked flash attention (fattn-chunked.cu).
+    struct ggml_cuda_fattn_chunked_scratch * fattn_chunked = nullptr;
+    // Bumped whenever context-owned device scratch reallocates (invalidates captured graphs).
+    uint64_t scratch_reclaim_gen = 0;
+    // True while no streams, pools, or handles are live on `device` (fresh or after release_device).
+    std::atomic<bool> device_released{true};
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
@@ -1610,22 +1621,22 @@ struct ggml_backend_cuda_context {
     // captured executable on the device. Bound the map: when a new key
     // arrives past the cap, retire the least recently used entries first.
     // The cap has to hold the live set: the heterogeneous DeepSeek4 verifier
-    // keeps up to 24 resident scheduler graphs of ~130 splits each (~3,100
+    // keeps up to 48 resident scheduler graphs of ~130 splits each (~6,240
     // keys), and evicting a live split turns its next replay into a capture.
     // It also bounds the stale entries a process can retain, so it should
-    // not be far above the live set: 4096 holds the verifier with headroom.
+    // not be far above the live set: 8192 holds the verifier with headroom.
     // GGML_CUDA_GRAPH_MAX_KEYS overrides the cap (0 disables it).
     static size_t cuda_graph_max_keys() {
         static const size_t cap = [] {
             const char * raw = getenv("GGML_CUDA_GRAPH_MAX_KEYS");
             if (raw == nullptr || *raw == '\0') {
-                return (size_t) 4096;
+                return (size_t) 8192;
             }
             char * end = nullptr;
             errno = 0;
             const long requested = strtol(raw, &end, 10);
             if (end == raw || *end != '\0' || requested < 0 || errno == ERANGE) {
-                return (size_t) 4096;     // malformed, negative or out of range: keep the default cap
+                return (size_t) 8192;     // malformed, negative or out of range: keep the default cap
             }
             return (size_t) requested;    // an exact 0 disables the cap
         }();
@@ -1701,7 +1712,7 @@ struct ggml_backend_cuda_context {
     }
 
     uint64_t pool_reclaim_generation() const {
-        uint64_t sum = 0;
+        uint64_t sum = scratch_reclaim_gen;
         for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
             for (int st = 0; st < GGML_CUDA_MAX_STREAMS; ++st) {
                 if (pools[dev][st] != nullptr) {
@@ -1720,19 +1731,41 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context concurrent_stream_context;
 
+    void drain_runtime_state();
+    size_t destroy_runtime_state();
     ~ggml_backend_cuda_context();
+
+    bool uses_device_locked(int dev) const {
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return false;
+        if (device == dev && !device_released.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (cublas_handles[dev] != nullptr) return true;
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[dev][j] != nullptr || pools[dev][j] != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t active_devices_mask_locked() const {
+        uint32_t mask = 0;
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES && d < 32; ++d) {
+            if (uses_device_locked(d)) {
+                mask |= (1u << d);
+            }
+        }
+        return mask;
+    }
+
+    cudaStream_t create_stream_locked(int dev, int stream_no);
+    cublasHandle_t create_cublas_handle_locked(int dev);
+    void mark_device_active_locked();
 
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
-            ggml_cuda_set_device(device);
-            if (low_priority_streams) {
-                CUDA_CHECK(cudaStreamCreateWithPriority(
-                    &streams[device][stream], cudaStreamNonBlocking,
-                    stream_priority));
-            } else {
-                CUDA_CHECK(cudaStreamCreateWithFlags(
-                    &streams[device][stream], cudaStreamNonBlocking));
-            }
+            return create_stream_locked(device, stream);
         }
         return streams[device][stream];
     }
@@ -1743,9 +1776,7 @@ struct ggml_backend_cuda_context {
 
     cublasHandle_t cublas_handle(int device) {
         if (cublas_handles[device] == nullptr) {
-            ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
+            return create_cublas_handle_locked(device);
         }
         return cublas_handles[device];
     }
@@ -1759,16 +1790,8 @@ struct ggml_backend_cuda_context {
 
     static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no);
 
-    ggml_cuda_pool & pool(int device) {
-        if (pools[device][curr_stream_no] == nullptr) {
-            pools[device][curr_stream_no] = new_pool_for_device(device, curr_stream_no);
-        }
-        return *pools[device][curr_stream_no];
-    }
-
-    ggml_cuda_pool & pool() {
-        return pool(device);
-    }
+    ggml_cuda_pool & pool(int device);
+    ggml_cuda_pool & pool();
 };
 
 // Called at every use of the backend's compute stream: releases an idle hold, and orders the stream after its
@@ -1786,6 +1809,11 @@ void ggml_cuda_side_stream_init(ggml_backend_cuda_context * ctx);
 // the exact same host-spill and managed-memory admission policy as primary weight buffers.
 cudaError_t ggml_cuda_alloc_and_copy_weight(void ** ptr, const void * src, size_t size, int device);
 cudaError_t ggml_cuda_free_weight(void * ptr, int device);
+
+// Context-owned and device-wide scratch release helpers for full GPU release.
+void ggml_cuda_fattn_chunked_free(struct ggml_cuda_fattn_chunked_scratch * sc);
+void ggml_cuda_topk_rows_release_device(int device);
+void ggml_cuda_gdn_replay_log_release_device(int device);
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;

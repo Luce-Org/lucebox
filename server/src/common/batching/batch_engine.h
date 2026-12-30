@@ -204,6 +204,12 @@ public:
     };
     virtual KvPoolTokens kv_pool_tokens() const { return {}; }
 
+    // Lightweight byte total of dynamic engine-owned allocations that can
+    // change during ordinary step() calls (e.g. KVFlash live host chunks and
+    // K2 device buffers). A change across step() triggers a /props -> memory
+    // refresh in the scheduler.
+    virtual uint64_t dynamic_memory_bytes() const { return 0; }
+
     struct AdmitResult {
         enum class Status {
             admitted,
@@ -469,6 +475,10 @@ public:
 
     // Release a slot's KV blocks and mark it free. Safe on failed slots.
     virtual void retire(int slot) = 0;
+
+    // Clear retained warm GPU state for an idle serving slot.
+    // Returns false if `slot` is out of range or currently busy/occupied.
+    virtual bool clear_idle_slot(int slot) { (void)slot; return false; }
 
     // EOS check for scheduler-side stop decisions.
     virtual bool token_is_eos(int32_t token) const = 0;

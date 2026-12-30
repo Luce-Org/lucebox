@@ -959,6 +959,37 @@ int Qwen3Backend::snapshot_cur_pos(int slot) const {
     return snapshots_[slot].cur_pos;
 }
 
+ModelBackend::MemoryReport Qwen3Backend::memory_report() const {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+    if (cache_.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache_.buf);
+        report.cache.capacity_tokens = cache_.max_ctx;
+        report.cache.live_tokens = cache_.cur_pos;
+        for (size_t il = 0; il < cache_.k.size(); ++il) {
+            report.cache.kv_bytes += bytes(cache_.k[il]);
+        }
+        for (size_t il = 0; il < cache_.v.size(); ++il) {
+            report.cache.kv_bytes += bytes(cache_.v[il]);
+        }
+        const uint64_t allocated = ggml_backend_buffer_get_size(cache_.buf);
+        report.cache.other_bytes = allocated > report.cache.kv_bytes
+            ? allocated - report.cache.kv_bytes : 0;
+        report.cache.host_state_bytes = (uint64_t) (last_logits_.capacity() * sizeof(float));
+    }
+    for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+        const auto & snap = snapshots_[slot];
+        if (!snap.ctx || !snap.buf) continue;
+        report.snapshots.push_back({slot, snap.cur_pos,
+                                    ggml_backend_buffer_get_size(snap.buf),
+                                    ggml_backend_buffer_is_host(snap.buf), 0});
+    }
+    return report;
+}
+
 ModelBackend::SnapshotRef Qwen3Backend::snapshot_ref(int slot) const {
     SnapshotRef ref;
     if (slot < 0 || slot >= PREFIX_SLOTS) return ref;

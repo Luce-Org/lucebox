@@ -710,13 +710,13 @@ void Qwen35LayerSplitAdapter::snapshot_free(int slot) {
     if (disk_ctx) ggml_free(disk_ctx);
     if (disk_backend) ggml_backend_free(disk_backend);
     if (snapshot_prefill_logits_.size() == (size_t)PREFIX_SLOTS) {
-        snapshot_prefill_logits_[(size_t)slot].clear();
+        std::vector<float>{}.swap(snapshot_prefill_logits_[(size_t)slot]);
     }
     if (snapshot_prefill_logit_tensors_.size() == (size_t)PREFIX_SLOTS) {
-        snapshot_prefill_logit_tensors_[(size_t)slot].clear();
+        std::vector<ggml_tensor *>{}.swap(snapshot_prefill_logit_tensors_[(size_t)slot]);
     }
     if (kvflash_history_snapshots_.size() == (size_t)PREFIX_SLOTS) {
-        kvflash_history_snapshots_[(size_t)slot].clear();
+        std::vector<int32_t>{}.swap(kvflash_history_snapshots_[(size_t)slot]);
     }
     if (use_mixed_target_split()) {
         remote_target_shard_.snapshot_free(slot);
@@ -970,6 +970,99 @@ bool Qwen35LayerSplitAdapter::rebuild_disk_snapshot(int slot) {
     disk_snapshot_buffers_[(size_t)slot] = buf;
     disk_snapshot_backends_[(size_t)slot] = cpu;
     return true;
+}
+
+ModelBackend::MemoryReport Qwen35LayerSplitAdapter::memory_report() const {
+    ModelBackend::MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? static_cast<uint64_t>(ggml_nbytes(t)) : static_cast<uint64_t>(0);
+    };
+    ggml_backend_buffer_t first_buf = nullptr;
+    for (const auto & shard : shards_) {
+        const auto & cache = shard.cache;
+        if (!cache.base_buf) continue;
+        if (!first_buf) first_buf = cache.base_buf;
+        uint64_t kv = 0;
+        uint64_t recurrent = 0;
+        for (size_t i = 0; i < cache.attn_k.size(); ++i) {
+            kv += bytes(cache.attn_k[i]) +
+                  (i < cache.attn_v.size() ? bytes(cache.attn_v[i]) : 0);
+        }
+        for (size_t i = 0; i < cache.ssm_state.size(); ++i) {
+            recurrent += bytes(cache.ssm_state[i]) +
+                         (i < cache.conv_state.size() ? bytes(cache.conv_state[i]) : 0);
+        }
+        const uint64_t feat = bytes(cache.target_feat);
+        uint64_t allocated = static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.base_buf));
+        if (cache.rollback_buf) {
+            allocated += static_cast<uint64_t>(ggml_backend_buffer_get_size(cache.rollback_buf));
+        }
+        const uint64_t named = kv + recurrent + feat;
+        report.cache.kv_bytes += kv;
+        report.cache.recurrent_bytes += recurrent;
+        report.cache.draft_feature_bytes += feat;
+        report.cache.other_bytes += allocated > named ? allocated - named : 0;
+    }
+    if (first_buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(first_buf);
+        report.cache.capacity_tokens = shards_.front().cache.max_ctx;
+        report.cache.live_tokens = shards_.front().cache.cur_pos;
+        report.cache.host_state_bytes =
+            kvflash_history_.capacity() * sizeof(int32_t) +
+            kvflash_scores_.capacity() * sizeof(float) +
+            (kvflash_active() ? static_cast<uint64_t>(std::max<int64_t>(0, kvflash_pager_.stats().host_bytes)) : 0) +
+            prefill_last_logits_.capacity() * sizeof(float);
+        feature_ring_.add_memory_bytes(
+            report.cache.draft_feature_bytes,
+            report.cache.other_bytes,
+            report.cache.host_state_bytes);
+    }
+
+    const size_t n_slots = prefix_snapshots_.size();
+    for (size_t slot = 0; slot < n_slots; ++slot) {
+        // Deduplicate by buffer pointer: snapshot_adopt() aliases every shard
+        // snap.buf onto disk_snapshot_buffers_[slot], while snapshot_save()
+        // allocates shard bufs and disk_snapshot_buffers_[slot] separately.
+        std::vector<ggml_backend_buffer_t> seen_bufs;
+        uint64_t dev_bytes = 0;
+        uint64_t host_buf_bytes = 0;
+        int snap_tokens = 0;
+        for (const auto & snap : prefix_snapshots_[slot]) {
+            if (!snap.ctx || !snap.buf) continue;
+            if (snap_tokens == 0) snap_tokens = snap.cur_pos;
+            if (std::find(seen_bufs.begin(), seen_bufs.end(), snap.buf) != seen_bufs.end()) {
+                continue;
+            }
+            seen_bufs.push_back(snap.buf);
+            const uint64_t sz = static_cast<uint64_t>(ggml_backend_buffer_get_size(snap.buf));
+            if (ggml_backend_buffer_is_host(snap.buf)) host_buf_bytes += sz;
+            else dev_bytes += sz;
+        }
+        if (seen_bufs.empty()) continue;
+        const bool snap_host = (dev_bytes == 0);
+        const uint64_t snap_bytes = snap_host ? host_buf_bytes : dev_bytes;
+        uint64_t host_copy = snap_host ? 0 : host_buf_bytes;
+        if (slot < disk_snapshot_buffers_.size() && disk_snapshot_buffers_[slot]) {
+            ggml_backend_buffer_t dbuf = disk_snapshot_buffers_[slot];
+            if (std::find(seen_bufs.begin(), seen_bufs.end(), dbuf) == seen_bufs.end()) {
+                host_copy += static_cast<uint64_t>(ggml_backend_buffer_get_size(dbuf));
+                seen_bufs.push_back(dbuf);
+            }
+        }
+        if (slot < snapshot_prefill_logits_.size()) {
+            host_copy += snapshot_prefill_logits_[slot].capacity() * sizeof(float);
+        }
+        if (slot < draft_feature_snapshots_.size()) {
+            host_copy += draft_feature_snapshots_[slot].data.capacity() * sizeof(float);
+        }
+        if (slot < kvflash_history_snapshots_.size()) {
+            host_copy += kvflash_history_snapshots_[slot].capacity() * sizeof(int32_t);
+        }
+        report.snapshots.push_back({static_cast<int>(slot), snap_tokens,
+                                    snap_bytes, snap_host, host_copy});
+    }
+    return report;
 }
 
 ModelBackend::SnapshotRef Qwen35LayerSplitAdapter::snapshot_ref(int slot) const {

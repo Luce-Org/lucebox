@@ -1,6 +1,7 @@
 #include "dflash2_head.h"
 
 #include "dflash2_selector_validation.h"
+#include "step_graph.h"
 #include "ggml-alloc.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace luce::common {
@@ -18,7 +20,20 @@ std::atomic<uint64_t> s_selector_generation{1};
 
 // Selector projection graph, built once per (drafter, backend, n_cand, K,
 // weight-load generation).
+struct SelectorGraph;
+
+struct SelectorGraphRegistry {
+    std::mutex mu;
+    std::vector<SelectorGraph *> items;
+};
+
+SelectorGraphRegistry & selector_graph_registry() {
+    static SelectorGraphRegistry * reg = new SelectorGraphRegistry();
+    return *reg;
+}
+
 struct SelectorGraph {
+    std::mutex mu;
     const DraftWeights * dw = nullptr;
     ggml_backend_t backend = nullptr;
     int n_cand = 0;
@@ -35,13 +50,32 @@ struct SelectorGraph {
     ggml_tensor * succ = nullptr;
     ggml_tensor * pred = nullptr;
 
+    SelectorGraph() {
+        auto & reg = selector_graph_registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.items.push_back(this);
+    }
+    SelectorGraph(const SelectorGraph &) = delete;
+    SelectorGraph & operator=(const SelectorGraph &) = delete;
+
     // The graph is thread_local, so a worker thread that drafts and then
     // exits must return its ggml context and the gallocr's device buffer.
-    // Without this each thread that ever drafted leaks one GPU allocation for
-    // the lifetime of the process.
+    // Captures are retired while the backend is live via
+    // dflash2_selector_graph_release(); avoid dereferencing backend here in
+    // case the backend has already been freed before thread exit.
     ~SelectorGraph() {
+        {
+            auto & reg = selector_graph_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.items.erase(std::remove(reg.items.begin(), reg.items.end(), this), reg.items.end());
+        }
+        std::lock_guard<std::mutex> lk(mu);
         if (galloc) { ggml_gallocr_free(galloc); galloc = nullptr; }
         if (ctx)    { ggml_free(ctx); ctx = nullptr; }
+        arena.clear();
+        gf = nullptr;
+        dw = nullptr;
+        backend = nullptr;
     }
 };
 
@@ -50,11 +84,17 @@ SelectorGraph & selector_graph() {
     return g;
 }
 
-void selector_graph_free(SelectorGraph & g) {
+void selector_graph_free(SelectorGraph & g, ggml_backend_t live_backend = nullptr) {
+    if (live_backend && g.backend == live_backend) {
+        retire_cuda_graph_arena(live_backend, g.ctx, g.arena);
+    }
     if (g.galloc) { ggml_gallocr_free(g.galloc); g.galloc = nullptr; }
     if (g.ctx)    { ggml_free(g.ctx); g.ctx = nullptr; }
+    g.arena.clear();
+    g.arena.shrink_to_fit();
     g.gf = nullptr;
     g.dw = nullptr;
+    g.backend = nullptr;
     g.n_cand = 0;
     g.K = 0;
 }
@@ -63,6 +103,18 @@ void selector_graph_free(SelectorGraph & g) {
 
 void dflash2_selector_graph_invalidate() {
     s_selector_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void dflash2_selector_graph_release(ggml_backend_t live_backend) {
+    dflash2_selector_graph_invalidate();
+    auto & reg = selector_graph_registry();
+    std::lock_guard<std::mutex> reg_lk(reg.mu);
+    for (SelectorGraph * g : reg.items) {
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (!live_backend || g->backend == live_backend) {
+            selector_graph_free(*g, live_backend);
+        }
+    }
 }
 
 uint64_t dflash2_selector_graph_generation() {
@@ -135,10 +187,11 @@ bool dflash2_score_candidates(const DraftWeights & dw,
     //    every candidate. Built once per (n_cand, K) and reused across steps.
     const int n_rows_pred = 1 + n_cand * K;
     SelectorGraph & g = selector_graph();
+    std::lock_guard<std::mutex> sg_lk(g.mu);
     const uint64_t cur_gen = dflash2_selector_graph_generation();
     if (!g.ctx || g.dw != &dw || g.backend != backend || g.n_cand != n_cand ||
         g.K != K || g.gen != cur_gen) {
-        selector_graph_free(g);
+        selector_graph_free(g, backend);
         const size_t arena_size = ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 4096;
         g.arena.assign(arena_size, 0);
         ggml_init_params ip{};

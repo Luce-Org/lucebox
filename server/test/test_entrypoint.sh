@@ -32,6 +32,22 @@ DUAL_AMD_DS4='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=3
 device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
 model arch=deepseek4 size_mib=93741 path=/models/ds4.gguf
 auto hip:1 fits=yes total_mib=98304 reason=first integrated GPU that fits the model'
+DUAL_AMD_DS41='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
+model arch=deepseek41 size_mib=63000 path=/models/ds41.gguf
+auto hip:1 fits=yes total_mib=98304 reason=first integrated GPU that fits the model'
+DUAL_AMD_GEMMA4='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=gemma4 size_mib=18000 path=/models/gemma4.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+DUAL_AMD_QWEN4='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=qwen4exp size_mib=20000 path=/models/qwen4.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+DUAL_AMD_INKLING2='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=inkling2_loop size_mib=17000 path=/models/luceloop.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
+DUAL_AMD_NEMOCHONK='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
+model arch=nemochonk size_mib=24000 path=/models/nemochonk.gguf
+auto hip:0 fits=yes total_mib=32624 reason=first discrete GPU that fits the model'
 DUAL_AMD_QWEN='device hip:0 arch=gfx1201 type=discrete total_mib=32624 free_mib=32000 name=AMD Radeon AI PRO R9700
 device hip:1 arch=gfx1151 type=integrated total_mib=98304 free_mib=98000 name=AMD Radeon Graphics
 model arch=qwen35 size_mib=13592 path=/models/qwen.gguf
@@ -246,6 +262,74 @@ out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" \
 has_flag "$out" --draft && fail "DSpark drafter passed to paged DeepSeek V4"
 out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS4" LUCE_DRAFT="$TMP_DIR/drafts" -- --max-concurrency 1)"
 has_flag "$out" --draft || fail "single-lane DeepSeek V4 lost its DSpark drafter"
+# DeepSeek V4.1 is served by the same backend and uses the same DSpark draft
+# without DDTree, including the autoregressive concurrent/paged path.
+# Recreate the DFlash fixture so this verifies DSpark wins over DFlash.
+: > "$TMP_DIR/drafts/dflash-draft-3.6-q8_0.gguf"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/DeepSeek-V4-Flash-DSpark-draft.gguf" ] ||
+    fail "DeepSeek V4.1 did not get its DSpark drafter"
+has_flag "$out" --ddtree && fail "DDTree requested for a DeepSeek V4.1 DSpark drafter"
+grep -q "ds4-strix" "$TMP_DIR/stderr" && fail "DeepSeek V4.1 recommended V4-only ds4-strix profile"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" -- --max-concurrency 4)"
+has_flag "$out" --draft && fail "DSpark drafter passed to concurrent DeepSeek V4.1"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_DS41" LUCE_DRAFT="$TMP_DIR/drafts" \
+    LUCE_ARGS="--paged-attention" --)"
+has_flag "$out" --draft && fail "DSpark drafter passed to paged DeepSeek V4.1"
+
+# Latest model families in a shared draft dir: match own family only and never
+# pass --ddtree to architectures with ddtree=Never (model_capabilities.h).
+QWEN38_TARGET="$TMP_DIR/Qwen3.8-27B-UD-IQ4_XS.gguf"
+GEMMA4_TARGET="$TMP_DIR/Gemma-4-26B-IT.gguf"
+touch "$QWEN38_TARGET" "$GEMMA4_TARGET" \
+      "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf" \
+      "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf" \
+      "$TMP_DIR/drafts/qwen4-mtp-q8_0.gguf" \
+      "$TMP_DIR/drafts/luceloop-mtp.safetensors"
+
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_TARGET="$QWEN38_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Qwen3.8 emitted wrong --draft count"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf" ] ||
+    fail "Qwen3.8 did not prefer Qwen3.8 DFlash2 over Qwen3.6 DFlash"
+has_flag "$out" --ddtree || fail "Qwen3.8 lost --ddtree"
+
+# Missing Qwen3.8 draft must NOT fall back to Qwen3.6 DFlash.
+rm "$TMP_DIR/drafts/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN" LUCE_TARGET="$QWEN38_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+has_flag "$out" --draft && fail "Qwen3.8 fell back to incompatible Qwen3.6 draft"
+
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_GEMMA4" LUCE_TARGET="$GEMMA4_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Gemma4 emitted wrong --draft count"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf" ] ||
+    fail "Gemma4 did not pick its own DFlash draft"
+has_flag "$out" --ddtree && fail "DDTree wrongly requested for Gemma4"
+
+# Missing Gemma-4-26B draft must NOT fall back to a 31B Gemma draft.
+rm "$TMP_DIR/drafts/gemma-4-26b-dflash-q8_0.gguf"
+touch "$TMP_DIR/drafts/gemma-4-31b-dflash-q8_0.gguf"
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_GEMMA4" LUCE_TARGET="$GEMMA4_TARGET" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+has_flag "$out" --draft && fail "Gemma-4-26B fell back to incompatible 31B draft"
+rm "$TMP_DIR/drafts/gemma-4-31b-dflash-q8_0.gguf"
+
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_QWEN4" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Qwen4Exp emitted wrong --draft count"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/qwen4-mtp-q8_0.gguf" ] ||
+    fail "Qwen4Exp did not pick its MTP draft over DFlash"
+has_flag "$out" --ddtree && fail "DDTree wrongly requested for Qwen4Exp MTP"
+
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_INKLING2" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+[ "$(grep -Fxc 'SERVER_ARG=--draft' <<<"$out")" = 1 ] || fail "Inkling2 emitted wrong --draft count"
+[ "$(last_value "$out" --draft)" = "$TMP_DIR/drafts/luceloop-mtp.safetensors" ] ||
+    fail "Inkling2 did not pick its safetensors MTP draft over DFlash"
+has_flag "$out" --ddtree && fail "DDTree wrongly requested for Inkling2"
+
+out="$(run_entrypoint FAKE_PROBE="$DUAL_AMD_NEMOCHONK" LUCE_DRAFT="$TMP_DIR/drafts" --)"
+has_flag "$out" --draft && fail "NemoChonk (decode_draft=Never) wrongly picked a draft"
+has_flag "$out" --ddtree && fail "DDTree wrongly requested for NemoChonk"
+
+rm "$TMP_DIR/drafts/dflash-draft-3.6-q8_0.gguf" \
+   "$TMP_DIR/drafts/qwen4-mtp-q8_0.gguf" \
+   "$TMP_DIR/drafts/luceloop-mtp.safetensors"
 
 # ── retired variables are ignored with a warning ───────────────────────────
 run_entrypoint LUCE_THINK_SOFT_CLOSE_MIN_RATIO=0.5 LUCE_DEBUG_THINKING_LOGITS=1 -- >/dev/null

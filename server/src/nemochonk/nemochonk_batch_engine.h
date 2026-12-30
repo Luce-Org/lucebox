@@ -5,6 +5,9 @@
 #pragma once
 
 #include "common/batching/batch_engine.h"
+#include "common/batching/batch_slot_manager.h"
+#include "common/model_backend.h"
+#include "common/pinned_transfer.h"
 #include "nemochonk_cache.h"
 #include "nemochonk_image_prompt.h"
 
@@ -17,24 +20,41 @@
 namespace luce::common {
 
 class NemochonkBackend;
+struct NemochonkL1TestAccess;
 
 class NemochonkBatchEngine final : public BatchEngine {
+    friend struct NemochonkL1TestAccess;
 public:
     static constexpr int kSlots = 2;
 
-    explicit NemochonkBatchEngine(NemochonkBackend & backend);
+    explicit NemochonkBatchEngine(NemochonkBackend & backend, int max_slots = kSlots);
     ~NemochonkBatchEngine() override;
 
     NemochonkBatchEngine(const NemochonkBatchEngine &) = delete;
     NemochonkBatchEngine & operator=(const NemochonkBatchEngine &) = delete;
 
-    // Allocates the second cache. Returns false if the device is out of memory.
+    // Allocates the second cache when slot_count_ >= 2. Returns false if the device is out of memory.
     bool init();
     // Invalidates and frees cached stable graphs held on slot 1's cache (e.g.
     // before park() frees weight buffers).
     void clear_stable_graphs();
+    // Flushes any deferred checkpoints and clears live L1 residency state on
+    // all slots (e.g. around park()/unpark() or cache zeroing).
+    void invalidate_live_slots();
+    bool flush_deferred_slot(int slot);
+    void flush_all_deferred_slots();
+    void clear_deferred_checkpoint_ref(int cp_idx);
+    bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
+    bool has_active_slots() const;
+    size_t cache1_bytes() const;
+    bool release_device_state(std::string & error);
+    bool reinstate_device_state();
+    const NemochonkCache & cache1() const { return cache1_; }
+    uint64_t host_state_bytes() const;
+    void append_live_slots(
+        std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
 
-    int slot_count() const override { return kSlots; }
+    int slot_count() const override { return slot_count_; }
     int max_context() const override;
 
     AdmitResult admit(uint64_t request_id,
@@ -54,7 +74,10 @@ public:
                              const PrefixStorePlan * prefix = nullptr) override;
 
     bool supports_prefix_store() const override;
+    bool prefix_store_in_backend_snapshots() const override { return true; }
     size_t estimate_prefix_store_bytes(int tokens) const override;
+    size_t estimate_prefix_state_bytes(int tokens) const override;
+    bool drop_prefix_kv(PrefixStoreRef checkpoint) override;
     bool prefix_checkpoint_restorable(PrefixStoreRef checkpoint) const override;
     AdmitResult admit_with_prefix(
             uint64_t request_id,
@@ -69,10 +92,12 @@ public:
     StepPlanLimits step_plan_limits(int decode_rows) const override;
     StepResult step(const StepPlan & plan) override;
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     int max_decode_tokens() const override;
 
 private:
+    friend struct NemochonkResidencyTestAccess;
     struct Slot {
         bool occupied = false;
         uint64_t request_id = 0;
@@ -90,42 +115,48 @@ private:
         int first_image_begin = -1;
         std::vector<int> prefill_cuts;
         PrefixCaptureTicket pending_capture;
+        // L1 residency state retained across retire() for in-VRAM reuse.
+        std::vector<int32_t> last_committed_tokens;
+        uint64_t last_used_seq = 0;
+        bool last_mtp_ok = false;
+        std::vector<float> last_pending_h;
+        bool last_had_images = false;
+        bool live_dirty = false;
+        int deferred_checkpoint = -1;
     };
 
-    // Prefix-store payloads live here rather than in the backend's snapshot
-    // slots: the batch engine has two caches, while the single-sequence
-    // snapshot API owns one. Checkpoints are compact: attention rows only up
-    // to cur_pos, full recurrent/conv state, and the MTP cache/hidden row when
-    // live. That keeps a 17k-token prefix a few hundred MB rather than the
-    // full 500k cache, so captures and restores cost milliseconds.
-    struct Checkpoint {
-        int cur_pos = 0;
-        std::vector<std::vector<uint8_t>> k, v, indexer_k;
-        std::vector<std::vector<uint8_t>> state, conv;
-        std::vector<uint8_t> mtp_k, mtp_v, mtp_indexer_k;
-        int mtp_tokens = 0;
-        bool has_mtp = false;
-        std::vector<float> pending_h;
-        std::vector<int32_t> tokens;
-    };
-    static constexpr int kPrefixCheckpoints = 64;
-    std::array<Checkpoint, kPrefixCheckpoints> checkpoints_{};
+    // Prefix-store payloads live directly in owner_.snapshots_[0..63] (with
+    // displaced incumbents preserved in owner_.displaced_snapshots_[0..63]
+    // for L3 Disk Session Cache eviction writes).
+    static constexpr int kPrefixCheckpoints = ModelBackend::kMaxSlots;
 
     NemochonkBackend & owner_;
+    int slot_count_ = kSlots;
     NemochonkCache cache1_;
     bool cache1_ready_ = false;
+    // Metadata-only tensor descriptors (no backing buffer) so prefix size
+    // estimates remain exact while device caches are released.
+    NemochonkCache prefix_layout_cache_;
     Slot slots_[kSlots];
+    uint64_t use_seq_ = 0;
+    PinnedTransfer transfer_;
 
     NemochonkCache & cache_of(int slot);
     const NemochonkCache & cache_of(int slot) const;
-
+    int pick_slot(const std::vector<int32_t> & prompt, int restore_tokens = 0) const;
+    bool checkpoint_active(const NemochonkSnapshot & s) const;
     int checkpoint_index(PrefixStoreRef checkpoint) const;
-    void free_checkpoint(Checkpoint & checkpoint);
-    bool save_checkpoint(int slot, Checkpoint & checkpoint, int tokens,
-                         int32_t last_tok, const std::vector<float> & logits);
-    bool restore_checkpoint(int slot, const Checkpoint & checkpoint);
+    void invalidate_slot_live_state(int slot);
+    bool save_checkpoint(int slot, int cp_idx, NemochonkSnapshot & destination,
+                         int tokens, const std::vector<int32_t> & token_ids,
+                         const float * logits = nullptr, int n_vocab = 0,
+                         bool state_only = false);
+    bool restore_checkpoint(int slot, const NemochonkSnapshot & checkpoint,
+                            const NemochonkSnapshot * kv_source,
+                            bool skip_kv, bool skip_mtp_kv);
     PrefixStoreEvent capture_inline_prefix(int slot, PrefixCaptureTicket ticket,
                                            const std::vector<float> & logits);
+    void reset_recurrent_only(int slot);
     void reset_slot_state(int slot);
     AdmitResult admit_impl(uint64_t request_id,
                            const std::vector<int32_t> & prompt,
