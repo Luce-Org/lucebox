@@ -7660,6 +7660,20 @@ void ggml_gated_delta_net_set_skip_intermediate(
     tensor->nb[3] = tensor->nb[2]*tensor->ne[2];
 }
 
+void ggml_gated_delta_net_set_sparse_layout(
+        struct ggml_tensor * tensor,
+        int32_t              active_v,
+        int32_t              readout_stride) {
+    GGML_ASSERT(tensor != NULL);
+    GGML_ASSERT(tensor->op == GGML_OP_GATED_DELTA_NET);
+    const struct ggml_tensor * v = tensor->src[2];
+    GGML_ASSERT(v != NULL);
+    GGML_ASSERT(active_v >= 0 && active_v <= v->ne[0]);
+    GGML_ASSERT(readout_stride >= 0);
+    ggml_set_op_params_i32(tensor, 13, active_v);
+    ggml_set_op_params_i32(tensor, 14, readout_stride);
+}
+
 struct ggml_tensor * ggml_gated_delta_net_capture_replay_log(
         struct ggml_context * ctx,
         struct ggml_tensor  * tensor) {
