@@ -278,13 +278,15 @@ TEST_CASE(NemochonkResidencyFixture, cpu_cache_snapshot_roundtrip_across_release
     CHECK(adopted.ctx == nullptr);
     CHECK(adopted.buf == nullptr);
 
-    // Recreate cache and restore bit-exact contents.
+    // Recreate cache and restore bit-exact contents (compact snapshot stores rows [0..cur_pos)).
     CHECK(create_nemochonk_cache(cpu, w, 256, cache));
     CHECK(restore_nemochonk_snapshot(snap, cache));
     CHECK(cache.cur_pos == 10);
-    CHECK(read_tensor_bytes(cache.k[0]) == k_exp);
-    CHECK(read_tensor_bytes(cache.v[0]) == v_exp);
-    CHECK(read_tensor_bytes(cache.indexer_k[0]) == idx_exp);
+    const size_t kv_rows_bytes = (size_t) cache.cur_pos * cache.k[0]->nb[1];
+    const size_t idx_rows_bytes = (size_t) cache.cur_pos * cache.indexer_k[0]->nb[1];
+    CHECK(std::memcmp(read_tensor_bytes(cache.k[0]).data(), k_exp.data(), kv_rows_bytes) == 0);
+    CHECK(std::memcmp(read_tensor_bytes(cache.v[0]).data(), v_exp.data(), kv_rows_bytes) == 0);
+    CHECK(std::memcmp(read_tensor_bytes(cache.indexer_k[0]).data(), idx_exp.data(), idx_rows_bytes) == 0);
     CHECK(read_tensor_bytes(cache.state[1]) == state_exp);
     CHECK(read_tensor_bytes(cache.conv[1]) == conv_exp);
 
