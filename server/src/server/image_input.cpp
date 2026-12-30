@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 
 namespace luce::common {
@@ -16,6 +17,16 @@ int base64_value(char c) {
 }
 void require(bool valid, const char * message) {
     if (!valid) throw std::invalid_argument(message);
+}
+// Null unless `object` is one and has a string there.
+const std::string * string_field(const nlohmann::json & object, const char * key) {
+    if (!object.is_object()) return nullptr;
+    const auto field = object.find(key);
+    return field != object.end() && field->is_string() ? &field->get_ref<const std::string &>() : nullptr;
+}
+std::string part_type(const nlohmann::json & part) {
+    const std::string * type = string_field(part, "type");
+    return type ? *type : std::string();
 }
 void validate_message_structure(const nlohmann::json & messages) {
     std::vector<std::pair<const nlohmann::json *, size_t>> pending{{&messages, 0}};
@@ -59,16 +70,6 @@ void neutralize_placeholders(nlohmann::json & value, std::string_view placeholde
 // catches it.
 void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view placeholder) {
     if (!messages.is_array()) return;
-    auto is_text = [](const nlohmann::json & p) {
-        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
-        const auto & t = p["type"].get_ref<const std::string &>();
-        return t == "text" || t == "input_text" || t == "output_text";
-    };
-    auto is_image = [](const nlohmann::json & p) {
-        if (!p.is_object() || !p.contains("type") || !p["type"].is_string()) return false;
-        const auto & t = p["type"].get_ref<const std::string &>();
-        return t == "image_url" || t == "image" || t == "input_image";
-    };
     for (auto & message : messages) {
         if (!message.is_object() || !message.contains("content")) continue;
         auto & content = message["content"];
@@ -76,7 +77,7 @@ void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view pla
         nlohmann::json rebuilt = nlohmann::json::array();
         size_t i = 0;
         while (i < content.size()) {
-            if (is_image(content[i])) {
+            if (is_image_part(content[i])) {
                 rebuilt.push_back(content[i]);
                 ++i;
                 continue;
@@ -86,8 +87,8 @@ void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view pla
             size_t first_text = std::string::npos;
             size_t text_count = 0;
             std::string combined;
-            while (j < content.size() && !is_image(content[j])) {
-                if (is_text(content[j])) {
+            while (j < content.size() && !is_image_part(content[j])) {
+                if (is_text_part(content[j])) {
                     if (first_text == std::string::npos) first_text = j;
                     combined += content[j].value("text", std::string());
                     ++text_count;
@@ -100,7 +101,7 @@ void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view pla
                         nlohmann::json merged = content[k];
                         merged["text"] = std::move(combined);
                         rebuilt.push_back(std::move(merged));
-                    } else if (!is_text(content[k])) {
+                    } else if (!is_text_part(content[k])) {
                         rebuilt.push_back(content[k]);
                     }
                 }
@@ -112,6 +113,97 @@ void merge_placeholder_text_runs(nlohmann::json & messages, std::string_view pla
         content = std::move(rebuilt);
     }
 }
+
+EncodedImage decode_base64_image(std::string_view mime_type, std::string_view data, size_t max_bytes) {
+    EncodedImage image;
+    image.mime_type = std::string(mime_type);
+    const bool jpeg = mime_type == "image/jpeg";
+    require(jpeg || mime_type == "image/png", "images must be base64 JPEG or PNG data");
+    require(!data.empty() && data.size() % 4 == 0, "invalid image base64 length");
+    size_t padding = data.back() == '=' ? 1 : 0;
+    if (data[data.size() - 2] == '=') ++padding;
+    const size_t decoded_bytes = data.size() / 4 * 3 - padding;
+    require(decoded_bytes > 0 && decoded_bytes <= max_bytes, "image exceeds encoded byte limit");
+    for (size_t i = 0; i < data.size() - padding; ++i) {
+        require(base64_value(data[i]) >= 0, "invalid image base64 alphabet or padding");
+    }
+    for (size_t i = data.size() - padding; i < data.size(); ++i) {
+        require(data[i] == '=', "invalid image base64 padding");
+    }
+    if (padding == 1) require((base64_value(data[data.size() - 2]) & 3) == 0, "noncanonical image base64 padding");
+    if (padding == 2) require((base64_value(data[data.size() - 3]) & 15) == 0, "noncanonical image base64 padding");
+    image.bytes.reserve(decoded_bytes);
+    for (size_t i = 0; i < data.size(); i += 4) {
+        uint32_t value = 0;
+        for (size_t j = 0; j < 4; ++j) {
+            value = value << 6 | uint32_t(data[i+j] == '=' ? 0 : base64_value(data[i+j]));
+        }
+        for (int shift : {16, 8, 0}) {
+            if (image.bytes.size() < decoded_bytes) image.bytes.push_back(uint8_t(value >> shift));
+        }
+    }
+    constexpr std::array<uint8_t, 3> jpeg_signature{255, 216, 255};
+    constexpr std::array<uint8_t, 8> png_signature{137, 80, 78, 71, 13, 10, 26, 10};
+    if (jpeg) {
+        require(image.bytes.size() >= jpeg_signature.size() &&
+                std::equal(jpeg_signature.begin(), jpeg_signature.end(), image.bytes.begin()),
+                "image bytes do not match JPEG media type");
+    } else {
+        require(image.bytes.size() >= png_signature.size() &&
+                std::equal(png_signature.begin(), png_signature.end(), image.bytes.begin()),
+                "image bytes do not match PNG media type");
+    }
+    return image;
+}
+
+EncodedImage decode_data_url(std::string_view url, size_t max_bytes) {
+    constexpr std::string_view scheme = "data:", encoding = ";base64,";
+    const size_t type_end = url.find(encoding);
+    require(url.substr(0, scheme.size()) == scheme && type_end != std::string_view::npos,
+            "images must be base64 JPEG or PNG data");
+    return decode_base64_image(url.substr(scheme.size(), type_end - scheme.size()),
+                               url.substr(type_end + encoding.size()), max_bytes);
+}
+
+// The image of a part, which each API writes in its own way:
+//   Chat Completions: {"type": "image_url", "image_url": {"url": "data:..."}}
+//   Responses:        {"type": "input_image", "image_url": "data:..."}
+//   Messages:         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}
+EncodedImage decode_image_part(const nlohmann::json & part, size_t max_bytes) {
+    const std::string type = part_type(part);
+    if (type == "image") {
+        const auto source = part.find("source");
+        require(source != part.end() && part_type(*source) == "base64", "image source must be base64 data");
+        const std::string * mime_type = string_field(*source, "media_type");
+        const std::string * data = string_field(*source, "data");
+        require(mime_type && data, "image source must be base64 data");
+        return decode_base64_image(*mime_type, *data, max_bytes);
+    }
+    if (type == "input_image") {
+        const std::string * url = string_field(part, "image_url");
+        require(url != nullptr, "input_image must have a string image_url");
+        return decode_data_url(*url, max_bytes);
+    }
+    const auto descriptor = part.find("image_url");
+    const std::string * url = descriptor == part.end() ? nullptr : string_field(*descriptor, "url");
+    require(url != nullptr, "image_url must contain a string url");
+    if (descriptor->contains("detail")) {
+        const std::string * detail = string_field(*descriptor, "detail");
+        require(detail && (*detail == "auto" || *detail == "low" || *detail == "high"),
+                "image detail must be auto, low, or high");
+    }
+    return decode_data_url(*url, max_bytes);
+}
+}
+
+bool is_text_part(const nlohmann::json & part) {
+    const std::string type = part_type(part);
+    return type == "text" || type == "input_text" || type == "output_text";
+}
+
+bool is_image_part(const nlohmann::json & part) {
+    const std::string type = part_type(part);
+    return type == "image_url" || type == "input_image" || type == "image";
 }
 
 bool parse_image_data_url(std::string_view url, EncodedImage & image,
@@ -119,53 +211,7 @@ bool parse_image_data_url(std::string_view url, EncodedImage & image,
     image = {};
     error.clear();
     try {
-        EncodedImage parsed;
-        constexpr std::string_view jpeg = "data:image/jpeg;base64,";
-        constexpr std::string_view png = "data:image/png;base64,";
-        if (url.substr(0, jpeg.size()) == jpeg) {
-            parsed.mime_type = "image/jpeg";
-            url.remove_prefix(jpeg.size());
-        } else if (url.substr(0, png.size()) == png) {
-            parsed.mime_type = "image/png";
-            url.remove_prefix(png.size());
-        } else {
-            throw std::invalid_argument("image_url must be a JPEG or PNG base64 data URL");
-        }
-        require(!url.empty() && url.size() % 4 == 0, "invalid image base64 length");
-        size_t padding = url.back() == '=' ? 1 : 0;
-        if (url[url.size() - 2] == '=') ++padding;
-        const size_t decoded_bytes = url.size() / 4 * 3 - padding;
-        require(decoded_bytes > 0 && decoded_bytes <= max_bytes, "image exceeds encoded byte limit");
-        for (size_t i = 0; i < url.size() - padding; ++i) {
-            require(base64_value(url[i]) >= 0, "invalid image base64 alphabet or padding");
-        }
-        for (size_t i = url.size() - padding; i < url.size(); ++i) {
-            require(url[i] == '=', "invalid image base64 padding");
-        }
-        if (padding == 1) require((base64_value(url[url.size() - 2]) & 3) == 0, "noncanonical image base64 padding");
-        if (padding == 2) require((base64_value(url[url.size() - 3]) & 15) == 0, "noncanonical image base64 padding");
-        parsed.bytes.reserve(decoded_bytes);
-        for (size_t i = 0; i < url.size(); i += 4) {
-            uint32_t value = 0;
-            for (size_t j = 0; j < 4; ++j) {
-                value = value << 6 | uint32_t(url[i+j] == '=' ? 0 : base64_value(url[i+j]));
-            }
-            for (int shift : {16, 8, 0}) {
-                if (parsed.bytes.size() < decoded_bytes) parsed.bytes.push_back(uint8_t(value >> shift));
-            }
-        }
-        constexpr std::array<uint8_t, 3> jpeg_signature{255, 216, 255};
-        constexpr std::array<uint8_t, 8> png_signature{137, 80, 78, 71, 13, 10, 26, 10};
-        if (parsed.mime_type == "image/jpeg") {
-            require(parsed.bytes.size() >= jpeg_signature.size() &&
-                    std::equal(jpeg_signature.begin(), jpeg_signature.end(), parsed.bytes.begin()),
-                    "image bytes do not match JPEG media type");
-        } else {
-            require(parsed.bytes.size() >= png_signature.size() &&
-                    std::equal(png_signature.begin(), png_signature.end(), parsed.bytes.begin()),
-                    "image bytes do not match PNG media type");
-        }
-        image = std::move(parsed);
+        image = decode_data_url(url, max_bytes);
         return true;
     } catch (const std::exception & e) {
         error = e.what();
@@ -186,46 +232,32 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
         require(messages.is_array(), "image messages must be an array");
         validate_message_structure(messages);
         nlohmann::json result = messages;
-        if (part_separator.empty()) merge_placeholder_text_runs(result, placeholder);
+        merge_placeholder_text_runs(result, placeholder);
         neutralize_placeholders(result, placeholder);
         std::vector<EncodedImage> collected;
         size_t total_bytes = 0;
-        for (auto & message : result) {
-            require(message.is_object(), "each image message must be an object");
-            if (!message.contains("content")) continue;
-            auto & content = message["content"];
-            if (!content.is_array()) continue;
+        const auto extract = [&](nlohmann::json & content, bool allowed, bool tool_result) {
+            if (!content.is_array()) return;
             const size_t images_before = collected.size();
             for (auto & part : content) {
-                require(part.is_object(), "each content part must be an object");
-                const auto type = part.value("type", std::string());
-                if (type == "text" || type == "input_text" || type == "output_text") {
-                    continue;
+                require(part.is_object() || tool_result, "each content part must be an object");
+                if (!is_image_part(part)) continue;
+                require(allowed, "images are supported only in user messages and tool results");
+                std::string text(placeholder);
+                try {
+                    require(!exceeds_request_image_limit(collected.size() + 1, limits.image_count), "too many images in request");
+                    require(total_bytes <= limits.request_bytes, "images exceed request byte limit");
+                    collected.push_back(decode_image_part(part, std::min(limits.image_bytes, limits.request_bytes - total_bytes)));
+                    total_bytes += collected.back().bytes.size();
+                } catch (const std::invalid_argument & e) {
+                    // An agent sends a tool's result again with every later
+                    // request: an error would end its session. The model gets
+                    // the reason, and can convert a file or do without it.
+                    if (!tool_result) throw;
+                    text = std::string("[image omitted: ") + e.what() + "]";
+                    std::fprintf(stderr, "[server] image omitted from a tool result: %s\n", e.what());
                 }
-                require(type != "image" && type != "input_image", "use image_url content parts for images");
-                if (type != "image_url") continue;
-                require(message.value("role", std::string("user")) == "user", "images are supported only in user messages");
-                require(!exceeds_request_image_limit(collected.size() + 1, limits.image_count), "too many images in request");
-                require(part.contains("image_url") && part["image_url"].is_object() &&
-                        part["image_url"].contains("url") && part["image_url"]["url"].is_string(),
-                        "image_url must contain a string url");
-                const auto & descriptor = part["image_url"];
-                if (descriptor.contains("detail")) {
-                    require(descriptor["detail"].is_string(), "image detail must be auto, low, or high");
-                    const auto detail = descriptor["detail"].get<std::string>();
-                    require(detail == "auto" || detail == "low" || detail == "high", "image detail must be auto, low, or high");
-                }
-                require(total_bytes <= limits.request_bytes, "images exceed request byte limit");
-                EncodedImage decoded;
-                std::string decode_error;
-                const size_t remaining = std::min(limits.image_bytes, limits.request_bytes - total_bytes);
-                if (!parse_image_data_url(descriptor["url"].get_ref<const std::string &>(), decoded, decode_error, remaining)) {
-                    error = std::move(decode_error);
-                    return false;
-                }
-                total_bytes += decoded.bytes.size();
-                collected.push_back(std::move(decoded));
-                part = {{"type", "text"}, {"text", std::string(placeholder)}};
+                part = {{"type", "text"}, {"text", std::move(text)}};
             }
             if (!part_separator.empty() && collected.size() > images_before) {
                 // The model's encoder renders a message with images as its
@@ -233,15 +265,41 @@ bool extract_chat_images(const nlohmann::json & messages, std::string_view place
                 // separator (DeepSeek encoding.py process_image_messages).
                 std::string joined;
                 bool first = true;
-                for (const auto & part : content) {
-                    const auto type = part.value("type", std::string());
-                    if (type != "text" && type != "input_text" && type != "output_text") continue;
+                nlohmann::json results = nlohmann::json::array();
+                for (auto & part : content) {
+                    if (part_type(part) == "tool_result") results.push_back(std::move(part));
+                    if (!is_text_part(part)) continue;
                     if (!first) joined += part_separator;
                     joined += part.value("text", std::string());
                     first = false;
                 }
-                content = std::move(joined);
+                if (results.empty()) {
+                    content = std::move(joined);
+                } else {
+                    results.push_back({{"type", "text"}, {"text", std::move(joined)}});
+                    content = std::move(results);
+                }
             }
+        };
+        for (auto & message : result) {
+            require(message.is_object(), "each image message must be an object");
+            const std::string * sent_role = string_field(message, "role");
+            const std::string role = sent_role ? *sent_role : "user";
+            // A tool's result is an item of its own (Responses), a block of a
+            // user message (Messages) or a message (Chat Completions). The
+            // blocks go first: normalize_chat_messages puts them ahead of the
+            // text of their message, and the images follow the prompt's order.
+            if (part_type(message) == "function_call_output" && message.contains("output")) {
+                extract(message["output"], true, true);
+            }
+            if (!message.contains("content")) continue;
+            auto & content = message["content"];
+            if (role == "user" && content.is_array()) {
+                for (auto & part : content) {
+                    if (part_type(part) == "tool_result" && part.contains("content")) extract(part["content"], true, true);
+                }
+            }
+            extract(content, role == "user" || role == "tool", role == "tool");
         }
         normalized = std::move(result);
         images = std::move(collected);
@@ -261,9 +319,7 @@ static bool contains_image_content(const nlohmann::json & value) {
         const auto & current = *pending.back();
         pending.pop_back();
         if (current.is_object()) {
-            auto type = current.find("type");
-            if (type != current.end() && type->is_string() &&
-                (*type == "image" || *type == "input_image" || *type == "image_url")) return true;
+            if (is_image_part(current)) return true;
             for (const auto & item : current.items()) {
                 if (item.key() == "image_url") return true;
                 pending.push_back(&item.value());
@@ -289,25 +345,16 @@ bool prepare_request_images(const nlohmann::json & messages,
         normalized = messages;
         return true;
     }
-    const bool has_images = contains_image_content(messages);
-    if (has_images && !policy.chat_completions) {
-        error = "image input is supported only through /v1/chat/completions image_url parts";
+    nlohmann::json prepared;
+    std::vector<EncodedImage> extracted;
+    if (!extract_chat_images(messages, policy.placeholder, prepared, extracted, error, limits,
+                             policy.part_separator)) return false;
+    if (contains_image_content(prepared)) {
+        error = "images must be content parts of a user message or a tool result";
         return false;
     }
-    if (policy.chat_completions) {
-        nlohmann::json prepared;
-        std::vector<EncodedImage> extracted;
-        if (!extract_chat_images(messages, policy.placeholder, prepared, extracted, error, limits,
-                                 policy.part_separator)) return false;
-        if (contains_image_content(prepared)) {
-            error = "images must be user content-array image_url parts";
-            return false;
-        }
-        normalized = std::move(prepared);
-        images = std::move(extracted);
-    } else {
-        normalized = messages;
-    }
+    normalized = std::move(prepared);
+    images = std::move(extracted);
     return true;
 }
 
@@ -317,8 +364,9 @@ void redact_image_urls(nlohmann::json & value) {
         auto * current = pending.back();
         pending.pop_back();
         if (current->is_object()) {
+            const bool image = is_image_part(*current);
             for (auto & item : current->items()) {
-                if (item.key() == "image_url") item.value() = "[image omitted]";
+                if (item.key() == "image_url" || (image && item.key() == "source")) item.value() = "[image omitted]";
                 else pending.push_back(&item.value());
             }
         } else if (current->is_array()) {

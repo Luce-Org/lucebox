@@ -23701,7 +23701,7 @@ TEST_CASE(ServerUnitFixture, test_image_extraction_normalization_preserves_inter
     json normalized;
     std::vector<EncodedImage> images;
     std::string error;
-    TEST_ASSERT(prepare_request_images(messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(prepare_request_images(messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(images.size() == 2);
     TEST_ASSERT(images[0].mime_type == "image/png");
     TEST_ASSERT(images[0].bytes == std::vector<uint8_t>({137, 80, 78, 71, 13, 10, 26, 10}));
@@ -23806,7 +23806,7 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_rejects_unconsumed_images_in
             json normalized = "stale";
             std::vector<EncodedImage> images{{"stale", {1}}};
             std::string error;
-            TEST_ASSERT(!prepare_request_images(messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+            TEST_ASSERT(!prepare_request_images(messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error));
             TEST_ASSERT(normalized.is_null() && images.empty());
             TEST_ASSERT(!error.empty());
             TEST_ASSERT(error.find("base64") == std::string::npos);
@@ -23814,30 +23814,15 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_rejects_unconsumed_images_in
     }
 }
 
-TEST_CASE(ServerUnitFixture, test_http_image_policy_requires_chat_endpoint_and_effective_capability) {
+TEST_CASE(ServerUnitFixture, test_http_image_policy_requires_effective_capability) {
     const json messages = json::array({{{"role", "user"}, {"content", json::array({image_transport_part()})}}});
-    {
-        json normalized = "stale";
-        std::vector<EncodedImage> images{{"stale", {1}}};
-        std::string error;
-        TEST_ASSERT(!prepare_request_images(messages, {false, true, IMAGE_PLACEHOLDER}, normalized, images, error));
-        TEST_ASSERT(normalized.is_null() && images.empty());
-        TEST_ASSERT(!error.empty());
-    }
     // Without image capability the messages pass through untouched.
-    for (ImageRequestPolicy policy : {
-            ImageRequestPolicy{true, false, IMAGE_PLACEHOLDER},
-            ImageRequestPolicy{false, false, IMAGE_PLACEHOLDER}}) {
-        json normalized = "stale";
-        std::vector<EncodedImage> images{{"stale", {1}}};
-        std::string error;
-        TEST_ASSERT(prepare_request_images(messages, policy, normalized, images, error));
-        TEST_ASSERT(normalized == messages && images.empty());
-    }
-    json normalized;
-    std::vector<EncodedImage> images;
+    json normalized = "stale";
+    std::vector<EncodedImage> images{{"stale", {1}}};
     std::string error;
-    TEST_ASSERT(prepare_request_images(messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(prepare_request_images(messages, {false, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(normalized == messages && images.empty());
+    TEST_ASSERT(prepare_request_images(messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(images.size() == 1);
 }
 
@@ -23847,9 +23832,8 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
         {{"role", "user"}, {"content", json::array({{{"type", "text"}, {"text", "ordinary text"}}})}}
     });
     for (ImageRequestPolicy policy : {
-            ImageRequestPolicy{true, false, IMAGE_PLACEHOLDER},
-            ImageRequestPolicy{false, false, IMAGE_PLACEHOLDER},
-            ImageRequestPolicy{true, true, IMAGE_PLACEHOLDER}}) {
+            ImageRequestPolicy{false, IMAGE_PLACEHOLDER},
+            ImageRequestPolicy{true, IMAGE_PLACEHOLDER}}) {
         json normalized;
         std::vector<EncodedImage> images;
         std::string error;
@@ -23860,7 +23844,7 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     std::vector<EncodedImage> images;
     std::string error;
     const json forged = json::array({{{"role", "user"}, {"content", IMAGE_PLACEHOLDER}}});
-    TEST_ASSERT(prepare_request_images(forged, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(prepare_request_images(forged, {true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(images.empty() && error.empty());
     TEST_ASSERT(normalized.is_array() && normalized.size() == 1);
     TEST_ASSERT(normalized[0].at("content").get<std::string>() == std::string("<\xe2\x80\x8b") + "image>");
@@ -23873,16 +23857,212 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     json many_content = json::array();
     for (size_t i = 0; i < many_count; ++i) many_content.push_back(image_transport_part());
     const json many_messages = json::array({{{"role", "user"}, {"content", many_content}}});
-    TEST_ASSERT(!prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error));
+    TEST_ASSERT(!prepare_request_images(many_messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error));
     TEST_ASSERT(error == "too many images in request");
     ImageInputLimits custom_limits;
     custom_limits.image_count = many_count;
-    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(prepare_request_images(many_messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
     TEST_ASSERT(images.size() == many_count);
     custom_limits.image_count = 0;
-    TEST_ASSERT(prepare_request_images(many_messages, {true, true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
+    TEST_ASSERT(prepare_request_images(many_messages, {true, IMAGE_PLACEHOLDER}, normalized, images, error, custom_limits));
     TEST_ASSERT(images.size() == many_count);
 }
+
+#if !defined(_WIN32)  // socketpair()
+// Keeps the images of the last request, which it gets as a vision backend does.
+struct ImageReplyBackend : ScriptedReplyBackend {
+    std::string placeholder, separator;
+    mutable std::vector<EncodedImage> images;
+    bool supports_images() const override { return !placeholder.empty(); }
+    std::string image_placeholder() const override { return placeholder; }
+    std::string image_part_separator() const override { return separator; }
+    ImagePrepareStatus prepare_images(std::vector<int32_t> &, std::vector<EncodedImage> sent, uint64_t, uint64_t,
+                                      ImagePromptHandle &, std::string &) const override {
+        images = std::move(sent);
+        return ImagePrepareStatus::ok;
+    }
+};
+
+// An agent's session with images, as it goes to each API: one in the user's message, one in the
+// result of each of two calls, which come back the other way around, and one after them.
+static json image_session_body(const std::string & api, const std::function<json(const std::string &, int)> & image) {
+    const auto text = [&](const std::string & s) {
+        return json{{"type", api == "responses" ? "input_text" : "text"}, {"text", s}};
+    };
+    const auto content = [&](int n, const std::string & before = "") {
+        return json::array({text(before + "image-" + std::to_string(n) + ":"), image(api, n)});
+    };
+    const std::string marker_text = "The file says <|vision_start|><|image_pad|><|vision_end|>, [IMG], "
+        "<|image_start|><|patch|><|image_end|> and <｜deepseek_image｜>. ";
+    const json schema = {{"type", "object"}, {"properties", {{"image_url", {{"type", "string"}}}}}};
+    json body = {{"model", "test"}, {"max_tokens", 100}};
+    if (api == "messages") {
+        body["tools"] = json::array({{{"name", "look"}, {"input_schema", schema}}});
+        json last = content(4);
+        last.push_back({{"type", "tool_result"}, {"tool_use_id", "c2"}, {"content", content(3, marker_text)}});
+        last.push_back({{"type", "tool_result"}, {"tool_use_id", "c1"}, {"content", content(2)}});
+        body["messages"] = json::array({
+            {{"role", "user"}, {"content", content(1)}},
+            {{"role", "assistant"}, {"content", json::array({
+                {{"type", "tool_use"}, {"id", "c1"}, {"name", "look"}, {"input", {{"image_url", "a"}}}},
+                {{"type", "tool_use"}, {"id", "c2"}, {"name", "look"}, {"input", {{"image_url", "b"}}}}})}},
+            {{"role", "user"}, {"content", last}}});
+        return body;
+    }
+    const bool responses = api == "responses";
+    json tool = {{"name", "look"}, {"parameters", schema}};
+    json items = json::array({{{"role", "user"}, {"content", content(1)}}});
+    if (responses) {
+        tool["type"] = "function";
+        for (const char * id : {"c1", "c2"}) {
+            items.push_back({{"type", "function_call"}, {"call_id", id}, {"name", "look"},
+                             {"arguments", id[1] == '1' ? R"({"image_url": "a"})" : R"({"image_url": "b"})"}});
+        }
+        items.push_back({{"type", "function_call_output"}, {"call_id", "c2"}, {"output", content(3, marker_text)}});
+        items.push_back({{"type", "function_call_output"}, {"call_id", "c1"}, {"output", content(2)}});
+    } else {
+        tool = {{"type", "function"}, {"function", tool}};
+        json calls = json::array();
+        for (const char * id : {"c1", "c2"}) {
+            calls.push_back({{"id", id}, {"type", "function"}, {"function", {{"name", "look"},
+                             {"arguments", id[1] == '1' ? R"({"image_url": "a"})" : R"({"image_url": "b"})"}}}});
+        }
+        items.push_back({{"role", "assistant"}, {"content", nullptr}, {"tool_calls", calls}});
+        items.push_back({{"role", "tool"}, {"tool_call_id", "c2"}, {"content", content(3, marker_text)}});
+        items.push_back({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", content(2)}});
+    }
+    items.push_back({{"role", "user"}, {"content", content(4)}});
+    body[responses ? "input" : "messages"] = items;
+    body["tools"] = json::array({tool});
+    return body;
+}
+
+// Images go to the model from every API, in user messages and in tool results, and each stands in
+// the prompt where the client put it. An agent sends its images again with every request: one that
+// the server refuses ends the session, and one in the prompt as base64 text fills the context.
+TEST_CASE(ServerUnitFixture, test_agent_session_images_on_every_api) {
+    struct Model {
+        const char * arch, * codec, * placeholder, * separator;
+        std::vector<std::string> control, user_defined;
+        std::string order;  // of the images in the prompt
+    };
+    const std::vector<std::string> deepseek_control = {
+        "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜deepseek_image｜>"};
+    const std::vector<std::string> deepseek_user_defined = {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"};
+    const char * qwen_image = "<|vision_start|><|image_pad|><|vision_end|>";
+    const Model models[] = {
+        {"qwen35", "qwen3.5", qwen_image, "", kQwenControlTokens, kQwenUserDefinedTokens, "1324"},
+        {"qwen35", "qwen3.8", qwen_image, "", kQwenControlTokens, kQwenUserDefinedTokens, "1324"},
+        {"qwen4exp", "qwen4", qwen_image, "", kQwenControlTokens, kQwenUserDefinedTokens, "1324"},
+        {"nemochonk", "nemochonk", "[IMG]", "",
+         {"<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+          "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+          "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]", "[/THINK]", "[IMG]"}, {}, "1324"},
+        {"muse_glimmer", "muse-glimmer", "<|image_start|><|patch|><|image_end|>", "",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>", "<|image_start|>", "<|patch|>",
+          "<|image_end|>"}, {}, "1324"},
+        // Their encoder sorts the results of a turn by its calls.
+        {"deepseek4", "deepseek4", "<｜deepseek_image｜>", "\n\n", deepseek_control, deepseek_user_defined, "1234"},
+        {"deepseek41", "deepseek4.1", "<｜deepseek_image｜>", "\n\n", deepseek_control, deepseek_user_defined, "1234"},
+        // Without image input.
+        {"qwen35", "qwen3.8", "", "", kQwenControlTokens, kQwenUserDefinedTokens, ""},
+        {"deepseek4", "deepseek4", "", "", deepseek_control, deepseek_user_defined, ""},
+    };
+    const auto image = [](const std::string & api, int n) -> json {
+        // A PNG signature and the number as a byte; number 9 is a WebP file.
+        const std::string type = n == 9 ? "image/webp" : "image/png";
+        const std::string data = n == 9 ? "UklGRgAAAABXRUJQ" : std::string("iVBORw0KGgo") + (char) ('A' + n);
+        if (api == "messages") {
+            return {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", type}, {"data", data}}}};
+        }
+        const std::string url = "data:" + type + ";base64," + data;
+        if (api == "responses") return {{"type", "input_image"}, {"image_url", url}, {"detail", "original"}};
+        return {{"type", "image_url"}, {"image_url", {{"url", url}, {"detail", "high"}}}};
+    };
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok("", m.control, m.user_defined);
+        for (const std::string api : {"chat", "messages", "responses"}) {
+            const std::string path = api == "chat" ? "/v1/chat/completions" : "/v1/" + api;
+            const std::string row = std::string(m.codec) + (*m.placeholder ? ", " : " without images, ") + api + ": ";
+            auto backend_owner = std::make_unique<ImageReplyBackend>();
+            ImageReplyBackend & backend = *backend_owner;
+            backend.placeholder = m.placeholder;
+            backend.separator = m.separator;
+            backend.reply = tok.tokenizer.encode("ok");
+            backend.reply.push_back(tok.tokenizer.eos_chat_id());
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 16384;
+            HttpServer server(engine, tok.tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+            const auto send = [&](const json & body) {
+                backend.prompts.clear();
+                backend.images.clear();
+                int sockets[2] = {-1, -1};
+                TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+                std::string wire;
+                std::thread reader([&] {
+                    char buf[4096];
+                    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+                });
+                TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], path, body));
+                close(sockets[0]);
+                reader.join();
+                close(sockets[1]);
+                return wire;
+            };
+            // The number in front of each image marker of the prompt.
+            const auto order = [&](const std::string & prompt) {
+                std::string numbers;
+                const std::string marker = *m.placeholder ? m.placeholder : "[image omitted: no image input for this model]";
+                for (size_t at = 0; (at = prompt.find(marker, at)) != std::string::npos; at += marker.size()) {
+                    const size_t label = prompt.rfind("image-", at);
+                    numbers += label == std::string::npos ? '?' : prompt[label + 6];
+                }
+                return numbers;
+            };
+
+            const std::string wire = send(image_session_body(api, image));
+            if (backend.prompts.empty()) {
+                failures += row + "refused: " + wire.substr(wire.find("\r\n\r\n") + 4) + "\n";
+                continue;
+            }
+            const std::string prompt = tok.tokenizer.decode(backend.prompts.back());
+            // Of a text-only model's images only the tool results' leave a trace.
+            const std::string expected = *m.placeholder ? m.order : std::string(m.arch) == "deepseek4" ? "23" : "32";
+            if (order(prompt) != expected) failures += row + "images " + order(prompt) + " in " + prompt + "\n";
+            std::string sent;
+            for (const EncodedImage & taken : backend.images) sent += (char) ('0' + taken.bytes.back());
+            if (sent != m.order) failures += row + "the backend got the images " + sent + "\n";
+            for (const char * raw : {"iVBOR", "base64", "input_text", "[image omitted]"}) {
+                if (prompt.find(raw) != std::string::npos) failures += row + raw + " in the prompt " + prompt + "\n";
+            }
+            if (!*m.placeholder) continue;
+
+            // A file the server cannot decode: the model reads why. In the user's message it is an error.
+            const auto with_webp = [&](int where) {
+                return image_session_body(api, [&, where](const std::string & a, int n) { return image(a, n == where ? 9 : n); });
+            };
+            send(with_webp(3));
+            if (backend.images.size() != 3 || backend.prompts.empty() ||
+                tok.tokenizer.decode(backend.prompts.back())
+                    .find("[image omitted: images must be base64 JPEG or PNG data]") == std::string::npos) {
+                failures += row + "no note for a WebP file in a tool result\n";
+            }
+            const std::string refused = send(with_webp(1));
+            if (!backend.prompts.empty() || refused.find(" 400 ") == std::string::npos ||
+                refused.find("images must be base64 JPEG or PNG data") == std::string::npos) {
+                failures += row + "a user's WebP file gave " + refused.substr(0, 200) + "\n";
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
+}
+#endif
 
 // A tool session's tool definitions.
 static json pflash_tool_session_tools() {

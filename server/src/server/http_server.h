@@ -1233,19 +1233,21 @@ private:
                                 ParsedRequest & req, bool & count_tokens_only);
     bool render_and_tokenize_request(
         SocketHandle fd, const std::vector<ChatMessage> & chat_messages,
-        ParsedRequest & req);
+        ParsedRequest & req, std::vector<EncodedImage> & images);
     bool render_messages_to_text(
         const std::vector<ChatMessage> & chat_messages,
         const ParsedRequest & req, bool add_generation_prompt,
         std::string & rendered, std::string & error);
     // The prompt as text and as tokens. With a chat codec the tokens are the
     // codec's, not the text re-encoded.
-    // `context`, when given, gets RenderedPrompt::context (empty without a codec).
+    // `context` and `layout`, when given, get RenderedPrompt::context and
+    // ::messages (empty without a codec).
     bool render_messages_to_tokens(
         const std::vector<ChatMessage> & chat_messages,
         const ParsedRequest & req, bool add_generation_prompt,
         std::string & rendered, std::vector<int32_t> & tokens,
-        std::string & error, std::string * context = nullptr);
+        std::string & error, std::string * context = nullptr,
+        std::vector<MessageLayout> * layout = nullptr);
     // A direct request's max_tokens is trimmed to the context its prompt
     // leaves; a routed one (another model may hold it whole) is refused
     // without a response, so the router can try the next model.
