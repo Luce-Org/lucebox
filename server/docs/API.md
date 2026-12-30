@@ -195,7 +195,7 @@ The checks run for every arch, including Muse Glimmer
 | Parameter | Type | Default | Description | Status |
 |-----------|------|---------|-------------|--------|
 | `model` | string | server default | Model identifier | ✅ |
-| `messages` | array | required | Conversation messages | ✅ |
+| `messages` | array | required | Conversation messages, with [images](../../docs/image-input.md#request-contract) if the model has its projector | ✅ |
 | `stream` | bool | `false` | SSE streaming | ✅ |
 | `max_tokens` | int | 4096 | Max output tokens | ✅ |
 | `max_output_tokens` | int | 4096 | Alias for max_tokens | ✅ |
@@ -253,7 +253,7 @@ The checks run for every arch, including Muse Glimmer
 | Parameter | Type | Default | Description | Status |
 |-----------|------|---------|-------------|--------|
 | `model` | string | server default | Model identifier | ✅ |
-| `messages` | array | required | Conversation messages | ✅ |
+| `messages` | array | required | Conversation messages, with [images](../../docs/image-input.md#request-contract) if the model has its projector | ✅ |
 | `system` | string/array | — | System prompt (top-level) | ✅ |
 | `stream` | bool | `false` | SSE streaming | ✅ |
 | `max_tokens` | int | 4096 | Max output tokens | ✅ |
@@ -289,7 +289,7 @@ level of non-streaming responses and `message_delta` stream events.
 | Parameter | Type | Default | Description | Status |
 |-----------|------|---------|-------------|--------|
 | `model` | string | server default | Model identifier | ✅ |
-| `input` | string/array | required | Input messages or text | ✅ |
+| `input` | string/array | required | Input messages or text, with [images](../../docs/image-input.md#request-contract) if the model has its projector | ✅ |
 | `instructions` | string | — | System instructions | ✅ |
 | `stream` | bool | `false` | SSE streaming | ✅ |
 | `max_output_tokens` | int | 4096 | Max output tokens | ✅ |

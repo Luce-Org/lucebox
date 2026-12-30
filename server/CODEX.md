@@ -100,6 +100,18 @@ codex --approval-policy auto-edit ... # auto-approve file edits, ask for shell
 codex --approval-policy full-auto ... # auto-approve everything
 ```
 
+### Images
+
+With a model that has its [vision projector](../docs/image-input.md), Codex can
+look at image files, and you can attach one:
+
+```bash
+codex exec -i screenshot.png -- "Why is the button cut off?"
+```
+
+A session sends all of its images with every request, and the default limit is
+16: start the server with `--max-request-images 0` for longer ones.
+
 ### Reasoning effort
 
 The server maps reasoning effort to Qwen's thinking mode:

@@ -1,7 +1,7 @@
 # Image input
 
-The server accepts JPEG and PNG images through OpenAI chat completions when a
-model is started with its vision projector, `--mmproj <file>`. Without
+The server accepts JPEG and PNG images through its OpenAI and Anthropic APIs
+when a model is started with its vision projector, `--mmproj <file>`. Without
 `--mmproj` nothing in the text serving path changes.
 
 | Model | Decoder | Projector | Runs on |
@@ -120,7 +120,7 @@ path inside the container.
 
 ## Request contract
 
-Use `POST /v1/chat/completions` with user-message content parts in display order:
+Use `POST /v1/chat/completions` with content parts in display order:
 
 ```json
 {
@@ -135,9 +135,25 @@ Use `POST /v1/chat/completions` with user-message content parts in display order
 }
 ```
 
-Only base64 JPEG/PNG data URLs are supported. Remote URLs, images outside user
-content arrays, and image parts through other API formats are rejected. By
-default a request carries at most 16 images, 16 MiB encoded each and 32 MiB
+The other APIs take the same images in their own form:
+
+| API | Image part |
+| --- | --- |
+| `/v1/chat/completions` | `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` |
+| `/v1/responses` | `{"type": "input_image", "image_url": "data:image/png;base64,..."}` |
+| `/v1/messages` | `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}` |
+
+An image goes in a user message or in the result of a tool: a `tool` message,
+the `output` of a `function_call_output`, the `content` of a `tool_result`.
+That is how Claude Code and Codex send an image they look at.
+
+Only base64 JPEG and PNG data is supported. Remote URLs, file IDs, and images
+in other messages are rejected. Agents send a tool's result again with every
+later request, so an image there that the server cannot take is no error: the
+model reads the reason in its place, such as `[image omitted: images must be
+base64 JPEG or PNG data]`. A model without image input reads a note too.
+
+By default a request carries at most 16 images, 16 MiB encoded each and 32 MiB
 combined. Pass `--max-request-images <N>` at startup to change the image count
 cap (`--max-request-images 0` removes the count cap, e.g. for agent sessions
 that resend accumulated screenshots across turns). Per-image (16 MiB) and
