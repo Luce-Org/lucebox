@@ -27,6 +27,7 @@
 #include "common/batching/pinned_readback.h"
 #include "common/batching/batch_engine.h"
 #include "common/batching/kv_slot_residency.h"
+#include "common/model_backend.h"
 #include "common/kvflash_think_rewind.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/dflash/dflash2_head.h"
@@ -174,6 +175,8 @@ public:
 
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
+    void append_live_slots(std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
+    void on_snapshot_changed(int index);
     KvPoolTokens kv_pool_tokens() const override { return slots_.kv_pool_tokens(); }
     bool supports_prefix_store() const override { return true; }
     bool prefix_store_in_backend_snapshots() const override { return true; }
@@ -233,6 +236,7 @@ public:
         return slots_.kv_restore_feasible(slot);
     }
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool supports_images() const override;
     AdmitResult admit_images(uint64_t request_id,
                              const std::vector<int32_t> & prompt,

@@ -59,6 +59,10 @@ Qwen4ExpBatchEngine::Qwen4ExpBatchEngine(
       image_owner_(image_owner),
       encode_images_(std::move(encode_images)),
       slot_images_(caches_.size()),
+      slot_live_tokens_(caches_.size()),
+      slot_last_used_seq_(caches_.size(), 0),
+      slot_live_has_images_(caches_.size(), false),
+      slot_live_mtp_valid_(caches_.size(), false),
       recall_(recall),
       recall_state_(caches_.size()) {
     size_t dev_free = 0, dev_total = 0;
@@ -249,11 +253,42 @@ void Qwen4ExpBatchEngine::release_device_state() {
     wait_lookahead_idle();   // ensure no lookahead gather still reads the PLE table
     for (int s = 0; s < (int)recall_state_.size(); ++s) clear_recall(s);
     for (int s = 0; s < (int)slot_images_.size(); ++s) clear_slot_images(s);
+    for (auto & toks : slot_live_tokens_) toks.clear();
+    std::fill(slot_last_used_seq_.begin(), slot_last_used_seq_.end(), 0);
+    std::fill(slot_live_has_images_.begin(), slot_live_has_images_.end(), false);
+    std::fill(slot_live_mtp_valid_.begin(), slot_live_mtp_valid_.end(), false);
+    slot_use_seq_ = 0;
     ggml_backend_synchronize(backend_);
     clear_qwen4exp_batched_decode_workspace(decode_workspace_);
     for (auto & ws : verify_workspaces_) clear_qwen4exp_batched_decode_workspace(ws);
     std::fill(verify_ws_lru_.begin(), verify_ws_lru_.end(), 0);
     for (auto & ws : draft_workspace_) clear_qwen4exp_batched_decode_workspace(ws);
+}
+
+bool Qwen4ExpBatchEngine::clear_idle_slot(int slot) {
+    if (slot < 0 || slot >= slot_count() || slots_.is_active(slot)) return false;
+    slot_live_tokens_[(size_t)slot].clear();
+    slot_live_has_images_[(size_t)slot] = false;
+    slot_live_mtp_valid_[(size_t)slot] = false;
+    if (slot < (int)caches_.size() && caches_[(size_t)slot]) {
+        reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
+    }
+    return true;
+}
+
+void Qwen4ExpBatchEngine::append_live_slots(
+        std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
+    const int n = slot_count();
+    out.reserve(out.size() + (size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const bool busy = slots_.is_active(i);
+        const int cap = (i < (int)caches_.size() && caches_[(size_t)i])
+            ? caches_[(size_t)i]->max_ctx : 0;
+        const int tokens = busy
+            ? slots_.slot(i).cur_pos
+            : ((i < (int)caches_.size() && caches_[(size_t)i]) ? caches_[(size_t)i]->cur_pos : 0);
+        out.push_back({i, busy, tokens, cap});
+    }
 }
 
 void Qwen4ExpBatchEngine::use_backend_snapshots(Qwen4ExpSnapshot * checkpoints, Qwen4ExpSnapshot * displaced) {
@@ -329,7 +364,7 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_images(
 
 BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler) {
+        const SamplerCfg & sampler, bool reset_state, int restore_tokens) {
     for (int32_t token : prompt) {
         if (token < 0 || token >= weights_.n_vocab) {
             AdmitResult invalid;
@@ -338,7 +373,16 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
             return invalid;
         }
     }
-    AdmitResult result = slots_.admit(request_id, prompt, sampler);
+    const int n_slots = slot_count();
+    std::vector<IdleSlotCandidate> candidates((size_t)n_slots);
+    for (int i = 0; i < n_slots; ++i) {
+        candidates[(size_t)i].occupied = slots_.is_active(i);
+        candidates[(size_t)i].committed_tokens =
+            slot_live_has_images_[(size_t)i] ? nullptr : &slot_live_tokens_[(size_t)i];
+        candidates[(size_t)i].last_used_seq = slot_last_used_seq_[(size_t)i];
+    }
+    const int preferred = select_idle_slot(candidates.data(), n_slots, prompt, restore_tokens);
+    AdmitResult result = slots_.admit(request_id, prompt, sampler, /*pre_shared_blocks=*/0, preferred);
     if (result.status != AdmitResult::Status::admitted) return result;
     if (!backend_ || result.slot < 0 ||
         result.slot >= (int)caches_.size() || !caches_[(size_t)result.slot] ||
@@ -355,7 +399,13 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_cold(
         result.error = "qwen4exp full-context reservation unavailable";
         return result;
     }
-    reset_qwen4exp_state(backend_, *caches_[(size_t)result.slot]);
+    slot_last_used_seq_[(size_t)result.slot] = ++slot_use_seq_;
+    if (reset_state) {
+        slot_live_tokens_[(size_t)result.slot].clear();
+        slot_live_has_images_[(size_t)result.slot] = false;
+        slot_live_mtp_valid_[(size_t)result.slot] = mtp_capable(result.slot);
+        reset_qwen4exp_state(backend_, *caches_[(size_t)result.slot]);
+    }
     clear_slot_images(result.slot);
     prefill_cuts_[(size_t)result.slot].clear();
     if (mtp_capable(result.slot)) {
@@ -426,11 +476,35 @@ bool Qwen4ExpBatchEngine::restore_prefix(int slot, const std::vector<int32_t> & 
     const Qwen4ExpSnapshot * rows_from = rows_index >= 0 && rows_index != index &&
         checkpoints_[(size_t)rows_index].cur_pos == rows.tokens ? &checkpoints_[(size_t)rows_index] : nullptr;
     Qwen4ExpCache & cache = *caches_[(size_t)slot];
-    if (!restore_qwen4exp_snapshot(backend_, s, cache, rows_from)) return false;
-    if (!slots_.seed_restored_prefix(slot, checkpoint.tokens).ok) {
+    const bool snap_needs_mtp =
+        s.mtp && cache.mtp_k && (!rows_from || rows_from->mtp) && s.mtp_prev_pos >= 0;
+    const bool live_mtp_ok =
+        slot_live_mtp_valid_[(size_t)slot] && cache.mtp_prev_pos >= s.cur_pos - 1;
+    const bool skip_live_kv =
+        !s.rows_in_pager && !cache.kvflash && !slot_live_has_images_[(size_t)slot] &&
+        cache.cur_pos >= s.cur_pos &&
+        slot_live_tokens_[(size_t)slot].size() >= s.tokens.size() &&
+        s.tokens.size() == (size_t)s.cur_pos &&
+        cache.kv_bucket_base == s.kv_bucket_base &&
+        std::equal(s.tokens.begin(), s.tokens.end(), slot_live_tokens_[(size_t)slot].begin()) &&
+        (!snap_needs_mtp || live_mtp_ok);
+    if (!restore_qwen4exp_snapshot(backend_, s, cache, rows_from, skip_live_kv)) {
+        slot_live_tokens_[(size_t)slot].clear();
+        slot_live_has_images_[(size_t)slot] = false;
+        slot_live_mtp_valid_[(size_t)slot] = false;
         reset_qwen4exp_state(backend_, cache);
         return false;
     }
+    if (!slots_.seed_restored_prefix(slot, checkpoint.tokens).ok) {
+        slot_live_tokens_[(size_t)slot].clear();
+        slot_live_has_images_[(size_t)slot] = false;
+        slot_live_mtp_valid_[(size_t)slot] = false;
+        reset_qwen4exp_state(backend_, cache);
+        return false;
+    }
+    slot_live_tokens_[(size_t)slot] = s.tokens;
+    slot_live_has_images_[(size_t)slot] = false;
+    slot_live_mtp_valid_[(size_t)slot] = snap_needs_mtp && cache.mtp_prev_pos >= 0;
     return true;
 }
 
@@ -453,7 +527,20 @@ bool Qwen4ExpBatchEngine::arm_followup_capture(
 BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_with_prefix(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
-    AdmitResult result = admit_cold(request_id, prompt, sampler);
+    const int cp_idx = checkpoint_index(plan.restore);
+    const bool cp_ok = cp_idx >= 0 && plan.restore.tokens >= 0 &&
+                       plan.restore.tokens < (int)prompt.size() &&
+                       checkpoints_[(size_t)cp_idx].buf &&
+                       checkpoints_[(size_t)cp_idx].cur_pos == plan.restore.tokens &&
+                       checkpoints_[(size_t)cp_idx].tokens.size() == (size_t)plan.restore.tokens &&
+                       std::equal(checkpoints_[(size_t)cp_idx].tokens.begin(),
+                                  checkpoints_[(size_t)cp_idx].tokens.end(),
+                                  prompt.begin());
+    const int restore_tokens =
+        (plan.restore.valid() && prefix_checkpoint_restorable(plan.restore) && cp_ok)
+            ? plan.restore.tokens : 0;
+    AdmitResult result = admit_cold(request_id, prompt, sampler,
+                                    /*reset_state=*/!plan.restore.valid(), restore_tokens);
     if (result.status != AdmitResult::Status::admitted) return result;
     const int slot = result.slot;
     slots_.slot(slot).pending_capture = {};
@@ -469,6 +556,10 @@ BatchEngine::AdmitResult Qwen4ExpBatchEngine::admit_with_prefix(
             std::fprintf(stderr, "[qwen4exp-seq] restored checkpoint=%llu slot=%d tokens=%d time_ms=%.1f\n",
                 (unsigned long long)plan.restore.id, slot, plan.restore.tokens, (double)elapsed_us / 1000.0);
         } else {
+            slot_live_tokens_[(size_t)slot].clear();
+            slot_live_has_images_[(size_t)slot] = false;
+            slot_live_mtp_valid_[(size_t)slot] = false;
+            reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
             discard_prefix_store(plan.restore);
             result.prefix_store.invalidated = plan.restore;
         }
@@ -498,6 +589,7 @@ bool Qwen4ExpBatchEngine::mtp_prefill(int slot, const int32_t * tokens, int n, i
     pending.tok.clear();
     if (pos0 > 0 && cache.mtp_prev_pos != pos0 - 1) {
         m.live = false;
+        slot_live_mtp_valid_[(size_t)slot] = false;
         pending.h.clear();
         return qwen4exp_forward(backend_, weights_, cache, tokens, n, pos0, logits, nullptr, false, false, inputs).ok;
     }
@@ -912,10 +1004,24 @@ PrefixStoreEvent Qwen4ExpBatchEngine::capture_prefix(int slot, PrefixCaptureTick
         return event;
     }
     Qwen4ExpSnapshot & s = checkpoints_[(size_t)index];
+    const Qwen4ExpCache & cache = *caches_[(size_t)slot];
+    const std::vector<int32_t> & history = slots_.slot(slot).sample_history;
+    const size_t n_tok = (size_t)ticket.checkpoint.tokens;
+    const Qwen4ExpSnapshot * ancestor = nullptr;
+    for (int i = 0; i < kPrefixCheckpoints; ++i) {
+        if (i == index) continue;
+        const Qwen4ExpSnapshot & cand = checkpoints_[(size_t)i];
+        if (!cand.buf || cand.state_only || cand.rows_in_pager || cand.kvflash_snap || cand.cur_pos <= 0 ||
+            cand.cur_pos > cache.cur_pos || cand.indexer_blocks > cache.indexer_blocks) continue;
+        if (cand.tokens.size() != (size_t)cand.cur_pos || cand.tokens.size() > n_tok ||
+            cand.tokens.size() > history.size()) continue;
+        if (!std::equal(cand.tokens.begin(), cand.tokens.end(), history.begin())) continue;
+        if (!ancestor || cand.cur_pos > ancestor->cur_pos) ancestor = &cand;
+    }
     // The checkpoint this capture replaces waits for the scheduler, which writes it to disk when it is worth keeping.
     if (s.buf) std::swap(s, displaced_[index]);
-    if (!save_qwen4exp_snapshot(backend_, store_, *caches_[(size_t)slot], s,
-                                /*ancestor=*/nullptr, /*capture_pager=*/true)) {
+    if (!save_qwen4exp_snapshot(backend_, store_, cache, s,
+                                ancestor, /*capture_pager=*/true)) {
         // A failed capture leaves the checkpoint it would have replaced, as the scheduler's index does.
         free_qwen4exp_snapshot(s);
         std::swap(s, displaced_[index]);
@@ -924,7 +1030,6 @@ PrefixStoreEvent Qwen4ExpBatchEngine::capture_prefix(int slot, PrefixCaptureTick
         return event;
     }
     s.rope.clear();   // prefix checkpoints are pure text and never cross an image
-    const std::vector<int32_t> & history = slots_.slot(slot).sample_history;
     s.tokens.assign(history.begin(), history.begin() + ticket.checkpoint.tokens);
     event.status = PrefixStoreEvent::Status::saved;
     event.bytes = qwen4exp_snapshot_resident_bytes(s);
@@ -1182,6 +1287,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             pending.tok.push_back(tokens[i]);
             if (hidden.size() != expected_hidden) {
                 m.live = false;   // no trunk row: this request decodes without drafts from here on
+                slot_live_mtp_valid_[(size_t)id] = false;
             } else {
                 const size_t row_off = (draft_count == 1 ? 0 : i) * hd;
                 pending.h.insert(pending.h.end(), hidden.begin() + (std::ptrdiff_t)row_off,
@@ -1234,6 +1340,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
             if (mtp_[(size_t)id].live) {
                 if (segment.pos0 > 0 && cache.mtp_prev_pos != segment.pos0 - 1) {
                     mtp_[(size_t)id].live = false;
+                    slot_live_mtp_valid_[(size_t)id] = false;
                     mtp_[(size_t)id].pending.h.clear();
                 } else if (segment.n_tokens == 1) {
                     prep.solo_only = true;
@@ -1363,6 +1470,9 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                     for (size_t idx : wave) {
                         const PreparedPrefill & prep = prepared[idx];
                         PendingPrefill & pending = pending_prefills[prep.pending_idx];
+                        slot_live_tokens_[(size_t)prep.slot].clear();
+                        slot_live_has_images_[(size_t)prep.slot] = false;
+                        slot_live_mtp_valid_[(size_t)prep.slot] = false;
                         reset_qwen4exp_state(backend_, *forward_segments[prep.seg_idx].cache);
                         pending.failed = true;
                         pending.complete = false;
@@ -1431,6 +1541,10 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
         if (pending.failed) {
             slots_.slot(pending.slot).pending_capture = {};
             slots_.rollback_prefill(pending.slot, pending.count);
+            slot_live_tokens_[(size_t)pending.slot].clear();
+            slot_live_has_images_[(size_t)pending.slot] = false;
+            slot_live_mtp_valid_[(size_t)pending.slot] = false;
+            reset_qwen4exp_state(backend_, *caches_[(size_t)pending.slot]);
             clear_lookahead(pending.slot);
             clear_recall(pending.slot);
             output.status = PrefillOutput::Status::failed;
@@ -1470,6 +1584,9 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                             }
                             slots_.slot(pending.slot).pending_capture = {};
                             slots_.rollback_prefill(pending.slot, pending.count);
+                            slot_live_tokens_[(size_t)pending.slot].clear();
+                            slot_live_has_images_[(size_t)pending.slot] = false;
+                            slot_live_mtp_valid_[(size_t)pending.slot] = false;
                             reset_qwen4exp_state(backend_, cache);
                             clear_lookahead(pending.slot);
                             clear_recall(pending.slot);
@@ -1516,6 +1633,9 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
                             if (replay_failed) {
                                 slots_.slot(pending.slot).pending_capture = {};
                                 slots_.rollback_prefill(pending.slot, pending.count);
+                                slot_live_tokens_[(size_t)pending.slot].clear();
+                                slot_live_has_images_[(size_t)pending.slot] = false;
+                                slot_live_mtp_valid_[(size_t)pending.slot] = false;
                                 reset_qwen4exp_state(backend_, cache);
                                 clear_lookahead(pending.slot);
                                 clear_recall(pending.slot);
@@ -1562,6 +1682,7 @@ BatchEngine::StepResult Qwen4ExpBatchEngine::step(const StepPlan & plan) {
 void Qwen4ExpBatchEngine::retire(int slot) {
     if (slot < 0 || slot >= slot_count()) return;
     MtpState & m = mtp_[(size_t)slot];
+    const bool was_mtp_live = m.live;
     if (m.context > 0) {
         if (m.drafts > 0) {
             std::fprintf(stderr,
@@ -1608,11 +1729,33 @@ void Qwen4ExpBatchEngine::retire(int slot) {
         }
     }
     if (last) batched_ = {};
+    if (slots_.is_active(slot)) {
+        Qwen4ExpCache & cache = *caches_[(size_t)slot];
+        const bool has_images =
+            (slot < (int)slot_images_.size() && slot_images_[(size_t)slot].payload != nullptr) ||
+            cache.rope.active() || cache.rope.has_images();
+        if (!has_images && !cache.kvflash && cache.cur_pos > 0) {
+            const auto & hist = slots_.slot(slot).sample_history;
+            if ((size_t)cache.cur_pos <= hist.size()) {
+                slot_live_tokens_[(size_t)slot].assign(
+                    hist.begin(), hist.begin() + static_cast<std::ptrdiff_t>(cache.cur_pos));
+                slot_live_mtp_valid_[(size_t)slot] =
+                    was_mtp_live && cache.mtp_k != nullptr && cache.mtp_prev_pos >= 0;
+            } else {
+                slot_live_tokens_[(size_t)slot].clear();
+                slot_live_mtp_valid_[(size_t)slot] = false;
+            }
+        } else {
+            slot_live_tokens_[(size_t)slot].clear();
+            slot_live_mtp_valid_[(size_t)slot] = false;
+        }
+        slot_live_has_images_[(size_t)slot] = has_images;
+        slot_last_used_seq_[(size_t)slot] = ++slot_use_seq_;
+    }
     clear_recall(slot);
     clear_slot_images(slot);
     if (slots_.is_active(slot)) slots_.retire(slot);
     prefill_cuts_[(size_t)slot].clear();
-    reset_qwen4exp_state(backend_, *caches_[(size_t)slot]);
 }
 
 } // namespace luce::common

@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <utility>
 
@@ -106,8 +108,11 @@ bool Gemma4Backend::park(ParkTarget target) {
     if (!want_target_model || parked_) return true;
 
     // Free snapshots first (they reference the snap_backend buffer)
+    live_slot_ = -1;
+    std::vector<int32_t>().swap(live_kv_tokens_);
+    live_kv_valid_ = false;
     for (int i = 0; i < PREFIX_SLOTS; ++i) {
-        free_gemma4_snapshot(snapshots_[i]);
+        free_backend_snapshot(snapshots_[i]);
     }
 
     // Free KV cache (GPU memory)
@@ -302,6 +307,11 @@ int Gemma4Backend::do_prefill(const std::vector<int32_t> & tokens,
     const int hidden = w_.n_embd;
     const int chunk = cfg_.chunk;
 
+    if (kv_offset == 0) {
+        live_kv_tokens_.clear();
+        live_kv_valid_ = true;
+    }
+
     if (kvflash_active()) {
         // Fresh request: rebuild the pager mapping. Restore paths land the
         // prefix identity-mapped and pre-allocate [0, kv_offset) themselves.
@@ -311,6 +321,8 @@ int Gemma4Backend::do_prefill(const std::vector<int32_t> & tokens,
                 "[kvflash] prompt (%d @ offset %d) exceeds pool %d; raise "
                 "--kvflash or enable pflash compression\n",
                 n, kv_offset, kvflash_tokens_);
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
             return -1;
         }
     }
@@ -342,7 +354,20 @@ int Gemma4Backend::do_prefill(const std::vector<int32_t> & tokens,
                          tokens.data() + pos, len, kv_pos, logits,
                          kvflash_active() ? &kvflash_pager_ : nullptr)) {
             std::fprintf(stderr, "[gemma4] prefill step failed at pos=%d\n", kv_pos);
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
             return -1;
+        }
+
+        if (live_kv_valid_) {
+            if ((int)live_kv_tokens_.size() == kv_pos) {
+                live_kv_tokens_.insert(live_kv_tokens_.end(),
+                                       tokens.begin() + pos,
+                                       tokens.begin() + pos + len);
+            } else {
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
+            }
         }
 
         pos += len;
@@ -404,10 +429,20 @@ bool Gemma4Backend::do_decode(int committed, int32_t next_tok,
             !gemma4_step(backend_, w_, cache_, embed_buf.data(),
                          &tok, 1, committed, logits,
                          kvflash_active() ? &kvflash_pager_ : nullptr)) {
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
             return false;
         }
         committed++;
         cache_.cur_pos = committed;
+        if (live_kv_valid_) {
+            if ((int)live_kv_tokens_.size() == committed - 1) {
+                live_kv_tokens_.push_back(tok);
+            } else {
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
+            }
+        }
         if (kvflash_active()) {
             kvflash_history_.push_back(tok);
             kvflash_maybe_reselect((int)out_tokens.size());
@@ -571,6 +606,8 @@ bool Gemma4Backend::do_spec_decode(int committed,
         int verify_last_tok = -1;
         if (!target->verify_batch(draft_tok, committed, verify_last_tok, &target_tok)) {
             std::fprintf(stderr, "[gemma4-spec] verify failed\n");
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
             step_graph_destroy(draft_sg);
             return false;
         }
@@ -601,6 +638,8 @@ bool Gemma4Backend::do_spec_decode(int committed,
             int bonus_last = -1;
             if (!target->verify_batch(bonus_vec, committed + accept_n, bonus_last, nullptr)) {
                 std::fprintf(stderr, "[gemma4-spec] bonus forward failed\n");
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
                 step_graph_destroy(draft_sg);
                 return false;
             }
@@ -618,10 +657,16 @@ bool Gemma4Backend::do_spec_decode(int committed,
 
         // 8. Emit committed tokens
         bool hit_eos = false;
+        bool kv_tok_mismatch = false;
         int emitted = 0;
         for (int i = 0; i < commit_n; i++) {
             const int32_t candidate = (i < accept_n) ? draft_tok[i] : bonus_tok;
             const int32_t tok = budget.apply(candidate).token;
+            if (tok != candidate) kv_tok_mismatch = true;
+            if (live_kv_valid_ && !kv_tok_mismatch &&
+                (int)live_kv_tokens_.size() == committed + i) {
+                live_kv_tokens_.push_back(candidate);
+            }
             out_tokens.push_back(tok);
             io.emit(tok);
             emitted++;
@@ -632,6 +677,11 @@ bool Gemma4Backend::do_spec_decode(int committed,
         }
         committed   += emitted;
         cache_.cur_pos = committed;
+        if (kv_tok_mismatch ||
+            (live_kv_valid_ && (int)live_kv_tokens_.size() != committed)) {
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
+        }
         n_generated += emitted;
         n_accept_sum += std::min(accept_n, emitted);
         n_draft_steps++;
@@ -676,32 +726,75 @@ GenerateResult Gemma4Backend::generate_impl(const GenerateRequest & req,
         sampler_rng_.seed(request_rng_seed(sampler_));
     }
 
+    snapshot_flush_deferred();
+    live_kv_tokens_.clear();
+    live_kv_valid_ = false;
     cache_.cur_pos = 0;
 
     // Timing: prefill wall-clock — surfaced in usage.timings.prefill_ms
     // by http_server.cpp via the GenTimings struct from sse_emitter.
     // Mirrors qwen35_backend.cpp's instrumentation (commit 3b80fa8).
-    auto t_prefill_start = std::chrono::steady_clock::now();
-    const int committed = do_prefill(req.prompt, out_io, /*kv_offset=*/0);
-    result.prefill_s = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - t_prefill_start).count();
-    if (committed < 0) {
-        result.fail(GenerateErrorCode::PrefillFailed);
-        return result;
-    }
-    if (out_io.is_cancelled()) {
-        result.succeed();
-        return result;
-    }
+    // Split prefill at req.snap_pos so inline snapshots capture live KV rings,
+    // target_feat, and last_tok genuinely at req.snap_pos.
+    double prefill_s = 0.0;
+    int committed = 0;
+    if (req.snap_slot >= 0 && req.snap_pos > 0 && req.snap_pos < (int)req.prompt.size()) {
+        std::vector<int32_t> head(req.prompt.begin(), req.prompt.begin() + req.snap_pos);
+        std::vector<int32_t> tail(req.prompt.begin() + req.snap_pos, req.prompt.end());
 
-    // Inline snapshot at snap_pos for prefix cache
-    if (req.snap_slot >= 0 && req.snap_pos > 0 && req.snap_pos <= committed) {
-        cache_.cur_pos = req.snap_pos;
-        if (snapshot_save(req.snap_slot)) {
+        auto t_head_start = std::chrono::steady_clock::now();
+        committed = do_prefill(head, out_io, /*kv_offset=*/0);
+        prefill_s += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_head_start).count();
+        result.prefill_s = prefill_s;
+        if (committed < 0) {
+            result.fail(GenerateErrorCode::PrefillFailed);
+            return result;
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+
+        if (committed == req.snap_pos && snapshot_save(req.snap_slot)) {
             std::fprintf(stderr, "[gemma4] inline-snap slot=%d cur_pos=%d\n",
                          req.snap_slot, req.snap_pos);
         }
-        cache_.cur_pos = committed;
+
+        auto t_tail_start = std::chrono::steady_clock::now();
+        committed = do_prefill(tail, out_io, /*kv_offset=*/req.snap_pos);
+        prefill_s += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_tail_start).count();
+        result.prefill_s = prefill_s;
+        if (committed < 0) {
+            result.fail(GenerateErrorCode::PrefillFailed);
+            return result;
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+    } else {
+        auto t_prefill_start = std::chrono::steady_clock::now();
+        committed = do_prefill(req.prompt, out_io, /*kv_offset=*/0);
+        result.prefill_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_prefill_start).count();
+        if (committed < 0) {
+            result.fail(GenerateErrorCode::PrefillFailed);
+            return result;
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+
+        // Inline snapshot at snap_pos for prefix cache
+        if (req.snap_slot >= 0 && req.snap_pos == committed && committed > 0) {
+            if (snapshot_save(req.snap_slot)) {
+                std::fprintf(stderr, "[gemma4] inline-snap slot=%d cur_pos=%d\n",
+                             req.snap_slot, req.snap_pos);
+            }
+        }
     }
 
     auto t_decode_start = std::chrono::steady_clock::now();
@@ -738,6 +831,8 @@ GenerateResult Gemma4Backend::generate_impl(const GenerateRequest & req,
             if (!gemma4_step(backend_, w_, cache_, embed_buf.data(),
                              &last_tok, 1, committed - 1, logits,
                              kvflash_active() ? &kvflash_pager_ : nullptr)) {
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
                 result.fail(GenerateErrorCode::BackendSpecific, "first logits");
                 return result;
             }
@@ -781,61 +876,126 @@ GenerateResult Gemma4Backend::restore_and_generate_impl(int slot,
 
     DaemonIO out_io = io.with_token_callback(req.on_token);
 
-    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshots_[slot].ctx) {
+    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshot_used(slot)) {
         result.fail(GenerateErrorCode::InvalidSnapshotSlot);
         out_io.emit(-1);
         return result;
     }
 
-    const auto & snap = snapshots_[slot];
-    // Restore snapshot into cache per-head (cache: [D, cache_len, Hk]).
-    for (int il = 0; il < cache_.n_layer; ++il) {
-        if (cache_.k[il] && snap.k_snap[il]) {
-            ggml_tensor * ck = cache_.k[il];
-            const int D   = (int)ck->ne[0];
-            const int Hk  = (int)ck->ne[2];
-            const int cache_len = (int)ck->ne[1];
-            const int save_pos = (int)snap.k_snap[il]->ne[1];  // min(snap.cur_pos, cache_len)
-            const size_t elem_sz = ggml_element_size(ck);
-            const size_t head_bytes_src = (size_t)D * save_pos * elem_sz;
-            const size_t head_bytes_dst = (size_t)D * cache_len * elem_sz;
-            const size_t copy_bytes     = head_bytes_src;
+    const int prompt_len = (int)req.prompt.size();
+    int snap_pos = 0;
 
-            for (int h = 0; h < Hk; ++h) {
-                ggml_backend_tensor_set(cache_.k[il],
-                    (const char *)snap.k_snap[il]->data + h * head_bytes_src,
-                    h * head_bytes_dst, copy_bytes);
-                ggml_backend_tensor_set(cache_.v[il],
-                    (const char *)snap.v_snap[il]->data + h * head_bytes_src,
-                    h * head_bytes_dst, copy_bytes);
+    if (slot == live_slot_) {
+        if (prompt_len > 0 && prompt_len < cache_.cur_pos) {
+            std::fprintf(stderr,
+                "[pc] snapshot longer than prompt (snap=%d > prompt=%d) — "
+                "fresh prefill fallback\n", cache_.cur_pos, prompt_len);
+            snapshot_flush_deferred();
+            return generate_impl(req, io);
+        }
+        // L1 hit: cache already holds exact KV, target_feat, cur_pos, last_tok.
+        live_slot_ = -1;
+        snap_pos = cache_.cur_pos;
+        result.restored_prefix_tokens = snap_pos;
+    } else {
+        if (live_slot_ >= 0) {
+            snapshot_flush_deferred();
+        }
+        const auto & snap = snapshots_[slot];
+        if (!snap.ctx) {
+            result.fail(GenerateErrorCode::InvalidSnapshotSlot);
+            out_io.emit(-1);
+            return result;
+        }
+        if (prompt_len > 0 && prompt_len < snap.cur_pos) {
+            // Snapshot covers more KV than the new prompt (client edited or
+            // summarized its history). Fall back to a fresh full prefill.
+            std::fprintf(stderr,
+                "[pc] snapshot longer than prompt (snap=%d > prompt=%d) — "
+                "fresh prefill fallback\n", snap.cur_pos, prompt_len);
+            return generate_impl(req, io);
+        }
+
+        // Restore snapshot into cache per-head (cache: [D, cache_len, Hk]).
+        for (int il = 0; il < cache_.n_layer; ++il) {
+            if (cache_.k[il] && cache_.v[il] && snap.k_snap[il] && snap.v_snap[il]) {
+                ggml_tensor * ck = cache_.k[il];
+                ggml_tensor * cv = cache_.v[il];
+                const int64_t D_k = ck->ne[0];
+                const int64_t D_v = cv->ne[0];
+                const int Hk_k = (int)ck->ne[2];
+                const int Hk_v = (int)cv->ne[2];
+                const int cache_len_k = (int)ck->ne[1];
+                const int cache_len_v = (int)cv->ne[1];
+                const int save_pos_k = (int)snap.k_snap[il]->ne[1];
+                const int save_pos_v = (int)snap.v_snap[il]->ne[1];
+                const size_t row_bytes_k = ggml_row_size(ck->type, D_k);
+                const size_t row_bytes_v = ggml_row_size(cv->type, D_v);
+                const size_t head_bytes_src_k = row_bytes_k * (size_t)save_pos_k;
+                const size_t head_bytes_dst_k = row_bytes_k * (size_t)cache_len_k;
+                const size_t head_bytes_src_v = row_bytes_v * (size_t)save_pos_v;
+                const size_t head_bytes_dst_v = row_bytes_v * (size_t)cache_len_v;
+
+                for (int h = 0; h < Hk_k; ++h) {
+                    ggml_backend_tensor_set(ck,
+                        (const char *)snap.k_snap[il]->data + (size_t)h * head_bytes_src_k,
+                        (size_t)h * head_bytes_dst_k, head_bytes_src_k);
+                }
+                for (int h = 0; h < Hk_v; ++h) {
+                    ggml_backend_tensor_set(cv,
+                        (const char *)snap.v_snap[il]->data + (size_t)h * head_bytes_src_v,
+                        (size_t)h * head_bytes_dst_v, head_bytes_src_v);
+                }
             }
         }
-    }
 
-    // Restore target_feat from snapshot
-    if (snap.feat_snap && cache_.target_feat) {
-        const size_t feat_nbytes = ggml_nbytes(snap.feat_snap);
-        ggml_backend_tensor_set(cache_.target_feat, snap.feat_snap->data, 0, feat_nbytes);
-    }
-
-    const int snap_pos = snap.cur_pos;
-    cache_.cur_pos = snap_pos;
-    cache_.last_tok = snap.last_tok;
-    result.restored_prefix_tokens = snap_pos;
-
-    // kvflash: the restored prefix is identity-mapped; rebuild the pager
-    // mapping over [0, snap_pos) before the delta prefill extends it.
-    if (kvflash_active()) {
-        if (snap_pos > kvflash_tokens_ - kvflash_pager_.chunk_tokens()) {
-            std::fprintf(stderr, "[kvflash] restored prefix (%d) exceeds pool %d\n",
-                         snap_pos, kvflash_tokens_);
-            result.fail(GenerateErrorCode::ResourceExhausted);
-            return result;
+        // Restore target_feat from snapshot
+        if (snap.feat_snap && cache_.target_feat) {
+            int32_t feat_len = (int32_t)snap.feat_snap->ne[1];
+            if (snap.meta_snap) {
+                int32_t meta[4] = {0, 0, 0, 0};
+                ggml_backend_tensor_get(snap.meta_snap, meta, 0, sizeof(meta));
+                feat_len = meta[2];
+            }
+            if (feat_len > 0) {
+                const size_t feat_nbytes = ggml_nbytes(snap.feat_snap);
+                if (feat_nbytes <= ggml_nbytes(cache_.target_feat)) {
+                    ggml_backend_tensor_set(cache_.target_feat, snap.feat_snap->data, 0, feat_nbytes);
+                }
+            }
         }
-        kvflash_pager_.reset();
-        if (!kvflash_alloc_span(0, snap_pos)) {
-            result.fail(GenerateErrorCode::BackendSpecific, "kvflash_slot");
-            return result;
+
+        snap_pos = snap.cur_pos;
+        cache_.cur_pos = snap_pos;
+        cache_.last_tok = snap.last_tok;
+        result.restored_prefix_tokens = snap_pos;
+
+        if (snap.has_tokens && (int)snap.tokens.size() == snap_pos) {
+            live_kv_tokens_ = snap.tokens;
+            live_kv_valid_ = true;
+        } else {
+            live_kv_tokens_.clear();
+            live_kv_valid_ = false;
+        }
+
+        // kvflash: the restored prefix is identity-mapped; rebuild the pager
+        // mapping over [0, snap_pos) before the delta prefill extends it.
+        if (kvflash_active()) {
+            if (snap_pos > kvflash_tokens_ - kvflash_pager_.chunk_tokens()) {
+                std::fprintf(stderr, "[kvflash] restored prefix (%d) exceeds pool %d\n",
+                             snap_pos, kvflash_tokens_);
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
+                result.fail(GenerateErrorCode::ResourceExhausted);
+                return result;
+            }
+            kvflash_pager_.reset();
+            if (!kvflash_alloc_span(0, snap_pos)) {
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
+                result.fail(GenerateErrorCode::BackendSpecific, "kvflash_slot");
+                return result;
+            }
         }
     }
 
@@ -846,51 +1006,99 @@ GenerateResult Gemma4Backend::restore_and_generate_impl(int slot,
     }
 
     // Diff-prefill: only prefill tokens beyond the cached prefix
-    const int prompt_len = (int)req.prompt.size();
     int committed = snap_pos;
 
     // Timing: prefill wall-clock for the delta. Same instrumentation as
     // generate() — only the delta range is prefilled; the snap-pos prefix
     // is already in cache. Surface via result.prefill_s for usage.timings.
-    auto t_prefill_start = std::chrono::steady_clock::now();
-    if (prompt_len > snap_pos) {
-        // Compute delta (tokens after the snapshot)
-        std::vector<int32_t> delta(req.prompt.begin() + snap_pos, req.prompt.end());
-        committed = do_prefill(delta, out_io, /*kv_offset=*/snap_pos);
-        if (committed < 0) {
-            result.fail(GenerateErrorCode::PrefillFailed);
-            return result;
-        }
-    } else if (prompt_len > 0 && prompt_len < snap_pos) {
-        // Snapshot covers more KV than the new prompt (client edited or
-        // summarized its history). Fall back to a fresh full prefill.
-        std::fprintf(stderr,
-            "[pc] snapshot longer than prompt (snap=%d > prompt=%d) — "
-            "fresh prefill fallback\n", snap_pos, prompt_len);
-        cache_.cur_pos = 0;
-        result.restored_prefix_tokens = 0;
-        committed = do_prefill(req.prompt, out_io, /*kv_offset=*/0);
-        if (committed < 0) {
-            result.fail(GenerateErrorCode::PrefillFailed);
-            return result;
-        }
-    }
-    // else: prompt_len == snap_pos → no delta, committed stays at snap_pos
-    result.prefill_s = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - t_prefill_start).count();
-    if (out_io.is_cancelled()) {
-        result.succeed();
-        return result;
-    }
-
-    // Inline snapshot at snap_pos for prefix cache (new snap from this request)
-    if (req.snap_slot >= 0 && req.snap_pos > 0 && req.snap_pos <= committed) {
-        cache_.cur_pos = req.snap_pos;
+    // Split delta prefill when req.snap_pos lies inside (snap_pos, prompt_len)
+    // so inline snapshots capture live KV rings, target_feat, and last_tok
+    // genuinely at req.snap_pos.
+    double prefill_s = 0.0;
+    if (req.snap_slot >= 0 && req.snap_pos == snap_pos && snap_pos > 0) {
         if (snapshot_save(req.snap_slot)) {
             std::fprintf(stderr, "[gemma4] inline-snap slot=%d cur_pos=%d\n",
                          req.snap_slot, req.snap_pos);
         }
-        cache_.cur_pos = committed;
+        if (prompt_len > snap_pos) {
+            std::vector<int32_t> delta(req.prompt.begin() + snap_pos, req.prompt.end());
+            auto t_prefill_start = std::chrono::steady_clock::now();
+            committed = do_prefill(delta, out_io, /*kv_offset=*/snap_pos);
+            prefill_s += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t_prefill_start).count();
+            result.prefill_s = prefill_s;
+            if (committed < 0) {
+                result.fail(GenerateErrorCode::PrefillFailed);
+                return result;
+            }
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+    } else if (req.snap_slot >= 0 && req.snap_pos > snap_pos && req.snap_pos < prompt_len) {
+        std::vector<int32_t> head(req.prompt.begin() + snap_pos,
+                                  req.prompt.begin() + req.snap_pos);
+        std::vector<int32_t> tail(req.prompt.begin() + req.snap_pos, req.prompt.end());
+
+        auto t_head_start = std::chrono::steady_clock::now();
+        committed = do_prefill(head, out_io, /*kv_offset=*/snap_pos);
+        prefill_s += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_head_start).count();
+        result.prefill_s = prefill_s;
+        if (committed < 0) {
+            result.fail(GenerateErrorCode::PrefillFailed);
+            return result;
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+
+        if (committed == req.snap_pos && snapshot_save(req.snap_slot)) {
+            std::fprintf(stderr, "[gemma4] inline-snap slot=%d cur_pos=%d\n",
+                         req.snap_slot, req.snap_pos);
+        }
+
+        auto t_tail_start = std::chrono::steady_clock::now();
+        committed = do_prefill(tail, out_io, /*kv_offset=*/req.snap_pos);
+        prefill_s += std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_tail_start).count();
+        result.prefill_s = prefill_s;
+        if (committed < 0) {
+            result.fail(GenerateErrorCode::PrefillFailed);
+            return result;
+        }
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+    } else {
+        auto t_prefill_start = std::chrono::steady_clock::now();
+        if (prompt_len > snap_pos) {
+            // Compute delta (tokens after the snapshot)
+            std::vector<int32_t> delta(req.prompt.begin() + snap_pos, req.prompt.end());
+            committed = do_prefill(delta, out_io, /*kv_offset=*/snap_pos);
+            if (committed < 0) {
+                result.fail(GenerateErrorCode::PrefillFailed);
+                return result;
+            }
+        }
+        // else: prompt_len == snap_pos → no delta, committed stays at snap_pos
+        result.prefill_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_prefill_start).count();
+        if (out_io.is_cancelled()) {
+            result.succeed();
+            return result;
+        }
+
+        // Inline snapshot at snap_pos for prefix cache (new snap from this request)
+        if (req.snap_slot >= 0 && req.snap_pos == committed && committed > 0) {
+            if (snapshot_save(req.snap_slot)) {
+                std::fprintf(stderr, "[gemma4] inline-snap slot=%d cur_pos=%d\n",
+                             req.snap_slot, req.snap_pos);
+            }
+        }
     }
 
     // Full feature mirror resync after restore: do_prefill only synced the
@@ -935,6 +1143,8 @@ GenerateResult Gemma4Backend::restore_and_generate_impl(int slot,
             if (!gemma4_step(backend_, w_, cache_, embed_buf.data(),
                              &last_tok, 1, committed - 1, logits,
                              kvflash_active() ? &kvflash_pager_ : nullptr)) {
+                live_kv_tokens_.clear();
+                live_kv_valid_ = false;
                 result.fail(GenerateErrorCode::BackendSpecific, "first logits");
                 return result;
             }
@@ -970,6 +1180,36 @@ GenerateResult Gemma4Backend::restore_and_generate_impl(int slot,
 
 // ── Snapshots ──────────────────────────────────────────────────────────
 
+void Gemma4Backend::free_backend_snapshot(BackendSnapshot & s) {
+    free_gemma4_snapshot(s);
+    s.meta_snap = nullptr;
+    std::vector<int32_t>().swap(s.tokens);
+    s.has_tokens = false;
+}
+
+size_t Gemma4Backend::snapshot_bytes_estimate(int tokens) const {
+    if (tokens <= 0 || cache_.max_ctx <= 0 || cache_.k.empty()) return 0;
+    const int snap_pos = std::min(tokens, cache_.max_ctx);
+    size_t total = 0;
+    for (int il = 0; il < cache_.n_layer; ++il) {
+        if (il >= (int)cache_.k.size() || il >= (int)cache_.v.size()) break;
+        const ggml_tensor * ck = cache_.k[il];
+        const ggml_tensor * cv = cache_.v[il];
+        if (!ck || !cv) continue;
+        const int save_pos_k = std::min(snap_pos, (int)ck->ne[1]);
+        const int save_pos_v = std::min(snap_pos, (int)cv->ne[1]);
+        total += ggml_row_size(ck->type, ck->ne[0]) * (size_t)save_pos_k * (size_t)ck->ne[2];
+        total += ggml_row_size(cv->type, cv->ne[0]) * (size_t)save_pos_v * (size_t)cv->ne[2];
+    }
+    if (cache_.target_feat && cache_.target_feat_cap > 0) {
+        const int feat_len = std::max(1, std::min(snap_pos, cache_.target_feat_cap));
+        total += ggml_row_size(cache_.target_feat->type, cache_.target_feat->ne[0]) * (size_t)feat_len;
+    }
+    total += 4 * sizeof(int32_t);  // snap_g4_meta
+    total += (size_t)snap_pos * sizeof(int32_t);  // BackendSnapshot::tokens
+    return total;
+}
+
 bool Gemma4Backend::snapshot_save(int slot) {
     if (parked_) return false;
     if (slot < 0 || slot >= PREFIX_SLOTS) return false;
@@ -981,106 +1221,375 @@ bool Gemma4Backend::snapshot_save(int slot) {
         return false;
     }
 
-    auto & snap = snapshots_[slot];
+    if (live_slot_ >= 0 && live_slot_ != slot) {
+        snapshot_flush_deferred();
+    }
+
     const int n_layer = cache_.n_layer;
     const int snap_pos = cache_.cur_pos;
-    if (snap_pos <= 0) return false;
+    if (snap_pos <= 0 || snap_pos > cache_.max_ctx) return false;
 
-    // Reuse buffer if shapes match (same cur_pos); otherwise reallocate.
-    const bool needs_alloc = (snap.ctx == nullptr) || (snap.cur_pos != snap_pos);
-    if (needs_alloc) {
-        free_gemma4_snapshot(snap);
-
-        const int n_feat_tensors = (cache_.target_feat && cache_.target_feat_cap > 0) ? 1 : 0;
-        ggml_init_params ip{};
-        ip.mem_size = ggml_tensor_overhead() * (size_t)(n_layer * 2 + n_feat_tensors + 4) + 4096;
-        ip.no_alloc = true;
-        snap.ctx = ggml_init(ip);
-        if (!snap.ctx) return false;
-
-        snap.k_snap.resize(n_layer, nullptr);
-        snap.v_snap.resize(n_layer, nullptr);
-        for (int il = 0; il < n_layer; ++il) {
-            if (cache_.k[il]) {
-                ggml_tensor * ck = cache_.k[il];
-                const int cache_len = (int)ck->ne[1];
-                // Save min(snap_pos, cache_len) positions
-                const int save_pos = std::min(snap_pos, cache_len);
-                snap.k_snap[il] = ggml_new_tensor_3d(snap.ctx, ck->type,
-                                                      ck->ne[0], save_pos, ck->ne[2]);
-                snap.v_snap[il] = ggml_new_tensor_3d(snap.ctx, ck->type,
-                                                      ck->ne[0], save_pos, ck->ne[2]);
-            }
-        }
-
-        // target_feat: save min(snap_pos, target_feat_cap) positions
-        snap.feat_snap = nullptr;
-        snap.feat_cap  = 0;
-        if (cache_.target_feat && cache_.target_feat_cap > 0) {
-            const int feat_len = std::min(snap_pos, cache_.target_feat_cap);
-            snap.feat_snap = ggml_new_tensor_2d(snap.ctx, cache_.target_feat->type,
-                                                 cache_.target_feat->ne[0], feat_len);
-            snap.feat_cap = cache_.target_feat_cap;
-        }
-
-        snap.buf = ggml_backend_alloc_ctx_tensors(snap.ctx, snap_backend_);
-        if (!snap.buf) {
-            ggml_free(snap.ctx); snap.ctx = nullptr;
-            snap.k_snap.clear(); snap.v_snap.clear();
-            snap.feat_snap = nullptr;
-            return false;
+    // Find deepest matching ancestor snapshot for full-attention delta-copy.
+    const BackendSnapshot * anc = nullptr;
+    if (live_kv_valid_ && (int)live_kv_tokens_.size() >= snap_pos) {
+        for (int a = 0; a < PREFIX_SLOTS; ++a) {
+            if (a == slot || a == live_slot_) continue;
+            const auto & cand = snapshots_[a];
+            if (!cand.ctx || !cand.buf || !cand.has_tokens) continue;
+            if (cand.cur_pos <= 0 || cand.cur_pos > snap_pos) continue;
+            if (!ggml_backend_buffer_is_host(cand.buf)) continue;
+            if ((int)cand.tokens.size() != cand.cur_pos) continue;
+            if (!std::equal(cand.tokens.begin(), cand.tokens.end(),
+                            live_kv_tokens_.begin())) continue;
+            if (!anc || cand.cur_pos > anc->cur_pos) anc = &cand;
         }
     }
+
+    // Build transactionally into a temporary snapshot so failure never clobbers
+    // an existing slot.
+    BackendSnapshot tmp;
+    const bool has_feat_tensor = (cache_.target_feat && cache_.target_feat_cap > 0);
+    const int feat_len = has_feat_tensor ? std::min(snap_pos, cache_.target_feat_cap) : 0;
+
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() *
+        (size_t)(n_layer * 2 + (has_feat_tensor ? 1 : 0) + 1 + 4) + 4096;
+    ip.no_alloc = true;
+    tmp.ctx = ggml_init(ip);
+    if (!tmp.ctx) return false;
+
+    tmp.k_snap.resize((size_t)n_layer, nullptr);
+    tmp.v_snap.resize((size_t)n_layer, nullptr);
+    char name[64];
+    for (int il = 0; il < n_layer; ++il) {
+        if (cache_.k[il] && cache_.v[il]) {
+            ggml_tensor * ck = cache_.k[il];
+            ggml_tensor * cv = cache_.v[il];
+            const int save_pos_k = std::min(snap_pos, (int)ck->ne[1]);
+            const int save_pos_v = std::min(snap_pos, (int)cv->ne[1]);
+            tmp.k_snap[(size_t)il] = ggml_new_tensor_3d(tmp.ctx, ck->type,
+                                                        ck->ne[0], save_pos_k, ck->ne[2]);
+            tmp.v_snap[(size_t)il] = ggml_new_tensor_3d(tmp.ctx, cv->type,
+                                                        cv->ne[0], save_pos_v, cv->ne[2]);
+            if (!tmp.k_snap[(size_t)il] || !tmp.v_snap[(size_t)il]) {
+                free_backend_snapshot(tmp);
+                return false;
+            }
+            std::snprintf(name, sizeof(name), "snap_g4_k_%03d", il);
+            ggml_set_name(tmp.k_snap[(size_t)il], name);
+            std::snprintf(name, sizeof(name), "snap_g4_v_%03d", il);
+            ggml_set_name(tmp.v_snap[(size_t)il], name);
+        }
+    }
+
+    // target_feat: always declare when target_feat is active so disk layout_of()
+    // stays invariant; shape is [ne[0], max(1, feat_len)].
+    if (has_feat_tensor) {
+        tmp.feat_snap = ggml_new_tensor_2d(tmp.ctx, cache_.target_feat->type,
+                                           cache_.target_feat->ne[0],
+                                           std::max(1, feat_len));
+        if (!tmp.feat_snap) {
+            free_backend_snapshot(tmp);
+            return false;
+        }
+        ggml_set_name(tmp.feat_snap, "snap_g4_feat");
+        tmp.feat_cap = cache_.target_feat_cap;
+    }
+
+    tmp.meta_snap = ggml_new_tensor_1d(tmp.ctx, GGML_TYPE_I32, 4);
+    if (!tmp.meta_snap) {
+        free_backend_snapshot(tmp);
+        return false;
+    }
+    ggml_set_name(tmp.meta_snap, "snap_g4_meta");
+
+    ggml_backend_t alloc_backend = snap_backend_ ? snap_backend_ : backend_;
+    tmp.buf = ggml_backend_alloc_ctx_tensors(tmp.ctx, alloc_backend);
+    if (!tmp.buf) {
+        free_backend_snapshot(tmp);
+        return false;
+    }
+    ggml_backend_buffer_clear(tmp.buf, 0);
+
+    const bool tmp_is_host = ggml_backend_buffer_is_host(tmp.buf);
 
     // Copy valid positions per head.
     // Cache: [D, cache_len, Hk], Snap: [D, save_pos, Hk]
     for (int il = 0; il < n_layer; ++il) {
-        if (cache_.k[il] && snap.k_snap[il]) {
+        if (cache_.k[il] && cache_.v[il] && tmp.k_snap[(size_t)il] && tmp.v_snap[(size_t)il]) {
             ggml_tensor * ck = cache_.k[il];
-            const int D   = (int)ck->ne[0];
-            const int Hk  = (int)ck->ne[2];
-            const int cache_len = (int)ck->ne[1];
-            const int save_pos = std::min(snap_pos, cache_len);
-            const size_t elem_sz = ggml_element_size(ck);
-            const size_t head_bytes_src = (size_t)D * cache_len * elem_sz;
-            const size_t head_bytes_dst = (size_t)D * save_pos * elem_sz;
-            const size_t copy_bytes     = head_bytes_dst;
+            ggml_tensor * cv = cache_.v[il];
+            const int cache_len_k = (int)ck->ne[1];
+            const int cache_len_v = (int)cv->ne[1];
+            const int save_pos_k = (int)tmp.k_snap[(size_t)il]->ne[1];
+            const int save_pos_v = (int)tmp.v_snap[(size_t)il]->ne[1];
+            const size_t row_bytes_k = ggml_row_size(ck->type, ck->ne[0]);
+            const size_t row_bytes_v = ggml_row_size(cv->type, cv->ne[0]);
+            const size_t head_bytes_src_k = row_bytes_k * (size_t)cache_len_k;
+            const size_t head_bytes_dst_k = row_bytes_k * (size_t)save_pos_k;
+            const size_t head_bytes_src_v = row_bytes_v * (size_t)cache_len_v;
+            const size_t head_bytes_dst_v = row_bytes_v * (size_t)save_pos_v;
 
-            for (int h = 0; h < Hk; ++h) {
-                ggml_backend_tensor_get(cache_.k[il],
-                    (char *)snap.k_snap[il]->data + h * head_bytes_dst,
-                    h * head_bytes_src, copy_bytes);
-                ggml_backend_tensor_get(cache_.v[il],
-                    (char *)snap.v_snap[il]->data + h * head_bytes_dst,
-                    h * head_bytes_src, copy_bytes);
+            // Delta-copy only on full-attention (non-wrapping) layers where [0..anc_pos)
+            // is immutable. SWA / wrapping layers (cache_len < max_ctx) always D2H full span.
+            int anc_pos_k = 0;
+            int anc_pos_v = 0;
+            if (tmp_is_host && anc && il < (int)anc->k_snap.size() && il < (int)anc->v_snap.size()) {
+                const ggml_tensor * ak = anc->k_snap[(size_t)il];
+                const ggml_tensor * av = anc->v_snap[(size_t)il];
+                if (cache_len_k >= cache_.max_ctx && ak &&
+                    ak->type == ck->type && ak->ne[0] == ck->ne[0] && ak->ne[2] == ck->ne[2] &&
+                    ak->ne[1] == anc->cur_pos && anc->cur_pos > 0 && anc->cur_pos <= save_pos_k) {
+                    anc_pos_k = anc->cur_pos;
+                }
+                if (cache_len_v >= cache_.max_ctx && av &&
+                    av->type == cv->type && av->ne[0] == cv->ne[0] && av->ne[2] == cv->ne[2] &&
+                    av->ne[1] == anc->cur_pos && anc->cur_pos > 0 && anc->cur_pos <= save_pos_v) {
+                    anc_pos_v = anc->cur_pos;
+                }
+            }
+
+            const int Hk_k = (int)ck->ne[2];
+            const size_t anc_bytes_k = row_bytes_k * (size_t)anc_pos_k;
+            const size_t delta_bytes_k = row_bytes_k * (size_t)(save_pos_k - anc_pos_k);
+            for (int h = 0; h < Hk_k; ++h) {
+                if (anc_pos_k > 0) {
+                    std::memcpy((char *)tmp.k_snap[(size_t)il]->data + (size_t)h * head_bytes_dst_k,
+                                (const char *)anc->k_snap[(size_t)il]->data + (size_t)h * anc_bytes_k,
+                                anc_bytes_k);
+                }
+                if (delta_bytes_k > 0) {
+                    ggml_backend_tensor_get(ck,
+                        (char *)tmp.k_snap[(size_t)il]->data + (size_t)h * head_bytes_dst_k + anc_bytes_k,
+                        (size_t)h * head_bytes_src_k + anc_bytes_k,
+                        delta_bytes_k);
+                }
+            }
+
+            const int Hk_v = (int)cv->ne[2];
+            const size_t anc_bytes_v = row_bytes_v * (size_t)anc_pos_v;
+            const size_t delta_bytes_v = row_bytes_v * (size_t)(save_pos_v - anc_pos_v);
+            for (int h = 0; h < Hk_v; ++h) {
+                if (anc_pos_v > 0) {
+                    std::memcpy((char *)tmp.v_snap[(size_t)il]->data + (size_t)h * head_bytes_dst_v,
+                                (const char *)anc->v_snap[(size_t)il]->data + (size_t)h * anc_bytes_v,
+                                anc_bytes_v);
+                }
+                if (delta_bytes_v > 0) {
+                    ggml_backend_tensor_get(cv,
+                        (char *)tmp.v_snap[(size_t)il]->data + (size_t)h * head_bytes_dst_v + anc_bytes_v,
+                        (size_t)h * head_bytes_src_v + anc_bytes_v,
+                        delta_bytes_v);
+                }
             }
         }
     }
-    snap.cur_pos = snap_pos;
-    snap.last_tok = cache_.last_tok;
 
     // target_feat: copy min(snap_pos, cap) positions from GPU to snapshot
-    if (snap.feat_snap && cache_.target_feat) {
-        const size_t feat_nbytes = ggml_nbytes(snap.feat_snap);
-        ggml_backend_tensor_get(cache_.target_feat, snap.feat_snap->data, 0, feat_nbytes);
+    if (tmp.feat_snap && cache_.target_feat && feat_len > 0) {
+        ggml_backend_tensor_get(cache_.target_feat, tmp.feat_snap->data,
+                                0, ggml_nbytes(tmp.feat_snap));
     }
 
-    std::fprintf(stderr, "[gemma4] snapshot saved slot=%d pos=%d\n", slot, snap.cur_pos);
+    const int32_t meta[4] = {1, snap_pos, feat_len, cache_.last_tok};
+    ggml_backend_tensor_set(tmp.meta_snap, meta, 0, sizeof(meta));
+
+    tmp.cur_pos = snap_pos;
+    tmp.last_tok = cache_.last_tok;
+    if (live_kv_valid_ && (int)live_kv_tokens_.size() >= snap_pos) {
+        tmp.tokens.assign(live_kv_tokens_.begin(), live_kv_tokens_.begin() + snap_pos);
+        tmp.has_tokens = true;
+    }
+
+    if (live_slot_ == slot) live_slot_ = -1;
+    free_backend_snapshot(snapshots_[slot]);
+    std::swap(snapshots_[slot], tmp);
+
+    std::fprintf(stderr, "[gemma4] snapshot saved slot=%d pos=%d%s\n",
+                 slot, snapshots_[slot].cur_pos,
+                 anc ? " (delta)" : "");
     return true;
+}
+
+bool Gemma4Backend::snapshot_save_deferred(int slot) {
+    if (parked_) return false;
+    if (slot < 0 || slot >= PREFIX_SLOTS) return false;
+    if (cache_.cur_pos <= 0 || cache_.cur_pos > cache_.max_ctx) return false;
+    if (kvflash_active() && !kvflash_pager_.is_identity()) return false;
+    if (live_slot_ >= 0 && live_slot_ != slot) {
+        snapshot_flush_deferred();
+    }
+    free_backend_snapshot(snapshots_[slot]);
+    live_slot_ = slot;
+    return true;
+}
+
+void Gemma4Backend::snapshot_flush_deferred() {
+    const int slot = live_slot_;
+    live_slot_ = -1;
+    if (slot >= 0) {
+        snapshot_save(slot);
+    }
 }
 
 void Gemma4Backend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
-    free_gemma4_snapshot(snapshots_[slot]);
+    if (slot == live_slot_) live_slot_ = -1;
+    free_backend_snapshot(snapshots_[slot]);
 }
 
 bool Gemma4Backend::snapshot_used(int slot) const {
-    return slot >= 0 && slot < PREFIX_SLOTS && snapshots_[slot].ctx != nullptr;
+    return slot >= 0 && slot < PREFIX_SLOTS &&
+           (slot == live_slot_ || snapshots_[slot].ctx != nullptr);
 }
 
 int Gemma4Backend::snapshot_cur_pos(int slot) const {
-    if (slot < 0 || slot >= PREFIX_SLOTS || !snapshots_[slot].ctx) return 0;
+    if (slot < 0 || slot >= PREFIX_SLOTS) return 0;
+    if (slot == live_slot_) return cache_.cur_pos;
+    if (!snapshots_[slot].ctx) return 0;
     return snapshots_[slot].cur_pos;
+}
+
+ModelBackend::SnapshotRef Gemma4Backend::snapshot_ref(int slot) const {
+    SnapshotRef ref;
+    if (slot < 0 || slot >= PREFIX_SLOTS || slot == live_slot_) return ref;
+    const auto & snap = snapshots_[slot];
+    if (!snap.ctx || !snap.buf) return ref;
+    ref.ctx = snap.ctx;
+    ref.buf = snap.buf;
+    ref.cur_pos = snap.cur_pos;
+    ref.last_tok = snap.last_tok;
+    return ref;
+}
+
+OwnedSnapshot Gemma4Backend::snapshot_detach(int slot) {
+    if (slot < 0 || slot >= PREFIX_SLOTS) return {};
+    if (slot == live_slot_) {
+        snapshot_flush_deferred();
+    }
+    auto & snap = snapshots_[slot];
+    if (!snap.ctx || !snap.buf) {
+        free_backend_snapshot(snap);
+        return {};
+    }
+    if (ggml_backend_buffer_is_host(snap.buf)) {
+        OwnedSnapshot out(snap.ctx, snap.buf, snap.cur_pos, snap.last_tok);
+        snap.ctx = nullptr;
+        snap.buf = nullptr;
+        free_backend_snapshot(snap);
+        return out;
+    }
+    return ModelBackend::snapshot_detach(slot);
+}
+
+bool Gemma4Backend::snapshot_adopt(int slot, ggml_context * ctx,
+                                   ggml_backend_buffer_t buf, int cur_pos,
+                                   int32_t last_tok) {
+    if (parked_ || slot < 0 || slot >= PREFIX_SLOTS || !ctx || !buf ||
+        !ggml_backend_buffer_is_host(buf)) return false;
+    if (cur_pos <= 0 || cur_pos > cache_.max_ctx) return false;
+    const int n_layer = cache_.n_layer;
+    if (n_layer <= 0 || (int)cache_.k.size() < n_layer || (int)cache_.v.size() < n_layer) {
+        return false;
+    }
+
+    BackendSnapshot adopted;
+    adopted.k_snap.assign((size_t)n_layer, nullptr);
+    adopted.v_snap.assign((size_t)n_layer, nullptr);
+
+    char expected[64];
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t;
+         t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->data || !t->buffer || !ggml_is_contiguous(t)) return false;
+        const char * name = ggml_get_name(t);
+        int il = -1;
+        if (std::strcmp(name, "snap_g4_meta") == 0) {
+            if (adopted.meta_snap) return false;
+            adopted.meta_snap = t;
+        } else if (std::strcmp(name, "snap_g4_feat") == 0) {
+            if (adopted.feat_snap) return false;
+            adopted.feat_snap = t;
+        } else if (std::sscanf(name, "snap_g4_k_%03d", &il) == 1 && il >= 0 && il < n_layer) {
+            std::snprintf(expected, sizeof(expected), "snap_g4_k_%03d", il);
+            if (std::strcmp(name, expected) != 0 || adopted.k_snap[(size_t)il]) return false;
+            adopted.k_snap[(size_t)il] = t;
+        } else if (std::sscanf(name, "snap_g4_v_%03d", &il) == 1 && il >= 0 && il < n_layer) {
+            std::snprintf(expected, sizeof(expected), "snap_g4_v_%03d", il);
+            if (std::strcmp(name, expected) != 0 || adopted.v_snap[(size_t)il]) return false;
+            adopted.v_snap[(size_t)il] = t;
+        } else {
+            return false;
+        }
+    }
+
+    if (!adopted.meta_snap || adopted.meta_snap->type != GGML_TYPE_I32 ||
+        adopted.meta_snap->ne[0] != 4 || adopted.meta_snap->ne[1] != 1 ||
+        adopted.meta_snap->ne[2] != 1 || adopted.meta_snap->ne[3] != 1) {
+        return false;
+    }
+    int32_t meta[4] = {0, 0, 0, 0};
+    ggml_backend_tensor_get(adopted.meta_snap, meta, 0, sizeof(meta));
+    const int32_t version = meta[0];
+    const int32_t meta_cur_pos = meta[1];
+    const int32_t meta_feat_len = meta[2];
+    if (version != 1 || meta_cur_pos != cur_pos) {
+        return false;
+    }
+
+    for (int il = 0; il < n_layer; ++il) {
+        const ggml_tensor * ck = cache_.k[(size_t)il];
+        const ggml_tensor * cv = cache_.v[(size_t)il];
+        const ggml_tensor * sk = adopted.k_snap[(size_t)il];
+        const ggml_tensor * sv = adopted.v_snap[(size_t)il];
+        if (!ck || !cv) {
+            if (sk || sv) return false;
+            continue;
+        }
+        if (!sk || !sv) return false;
+        const int64_t expected_k = std::min<int64_t>(cur_pos, ck->ne[1]);
+        const int64_t expected_v = std::min<int64_t>(cur_pos, cv->ne[1]);
+        if (sk->type != ck->type || sk->ne[0] != ck->ne[0] ||
+            sk->ne[1] != expected_k || sk->ne[2] != ck->ne[2] || sk->ne[3] != 1) {
+            return false;
+        }
+        if (sv->type != cv->type || sv->ne[0] != cv->ne[0] ||
+            sv->ne[1] != expected_v || sv->ne[2] != cv->ne[2] || sv->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    if (cache_.target_feat && cache_.target_feat_cap > 0) {
+        const int expected_feat = std::min(cur_pos, cache_.target_feat_cap);
+        const int64_t expected_rows = std::max(1, expected_feat);
+        if (!adopted.feat_snap ||
+            meta_feat_len != expected_feat ||
+            adopted.feat_snap->type != cache_.target_feat->type ||
+            adopted.feat_snap->ne[0] != cache_.target_feat->ne[0] ||
+            adopted.feat_snap->ne[1] != expected_rows ||
+            adopted.feat_snap->ne[2] != 1 || adopted.feat_snap->ne[3] != 1) {
+            return false;
+        }
+        adopted.feat_cap = cache_.target_feat_cap;
+    } else {
+        if (adopted.feat_snap || meta_feat_len != 0) {
+            return false;
+        }
+        adopted.feat_cap = 0;
+    }
+
+    adopted.ctx = ctx;
+    adopted.buf = buf;
+    adopted.cur_pos = cur_pos;
+    adopted.last_tok = last_tok;
+    adopted.has_tokens = false;
+
+    if (live_slot_ == slot) live_slot_ = -1;
+    free_backend_snapshot(snapshots_[slot]);
+    std::swap(snapshots_[slot], adopted);
+
+    std::fprintf(stderr, "[gemma4] snapshot adopted slot=%d pos=%d last_tok=%d\n",
+                 slot, cur_pos, last_tok);
+    return true;
 }
 
 ModelBackend::MemoryReport Gemma4Backend::memory_report() const {
@@ -1106,7 +1615,8 @@ ModelBackend::MemoryReport Gemma4Backend::memory_report() const {
         report.cache.other_bytes = allocated > named ? allocated - named : 0;
         report.cache.host_state_bytes =
             (uint64_t) (kvflash_history_.capacity() * sizeof(int32_t)) +
-            (uint64_t) (kvflash_scores_.capacity() * sizeof(float));
+            (uint64_t) (kvflash_scores_.capacity() * sizeof(float)) +
+            (uint64_t) (live_kv_tokens_.capacity() * sizeof(int32_t));
         feature_mirror_.add_memory_bytes(
             report.cache.draft_feature_bytes,
             report.cache.other_bytes,
@@ -1117,11 +1627,18 @@ ModelBackend::MemoryReport Gemma4Backend::memory_report() const {
         }
     }
     for (int slot = 0; slot < PREFIX_SLOTS; ++slot) {
+        if (slot == live_slot_) {
+            report.snapshots.push_back({slot, cache_.cur_pos, 0, false, 0, 0});
+            continue;
+        }
         const auto & snap = snapshots_[slot];
         if (!snap.ctx || !snap.buf) continue;
+        const uint64_t host_copy_bytes =
+            (uint64_t) (snap.tokens.capacity() * sizeof(int32_t));
         report.snapshots.push_back({slot, snap.cur_pos,
                                     ggml_backend_buffer_get_size(snap.buf),
-                                    ggml_backend_buffer_is_host(snap.buf), 0});
+                                    ggml_backend_buffer_is_host(snap.buf),
+                                    host_copy_bytes, -1});
     }
     return report;
 }
@@ -1316,6 +1833,9 @@ void Gemma4Backend::free_decode_draft() {
 // ── Shutdown ───────────────────────────────────────────────────────────
 
 void Gemma4Backend::shutdown() {
+    live_slot_ = -1;
+    std::vector<int32_t>().swap(live_kv_tokens_);
+    live_kv_valid_ = false;
     for (int i = 0; i < PREFIX_SLOTS; ++i) snapshot_free(i);
     free_drafter();
     free_decode_draft();

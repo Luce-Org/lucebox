@@ -20,6 +20,9 @@ bool load_nemochonk_model(const std::string & path,
                           int max_ctx,
                           NemoChonkWeights & out,
                           bool caches_already_allocated = false,
+                          int num_slots = 2,
+                          size_t target_pflash_reserve_bytes = 0,
+                          size_t expert_pflash_reserve_bytes = 0,
                           NemoChonkPlacementPlan * plan = nullptr);
 
 void free_nemochonk_weights(NemoChonkWeights & w, bool keep_experts = false);

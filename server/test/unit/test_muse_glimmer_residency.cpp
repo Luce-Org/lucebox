@@ -71,10 +71,11 @@ struct MuseGlimmerResidencyTestAccess {
         return e.swa_planes_;
     }
     static bool has_valid_prefix_snap(const MuseGlimmerBatchEngine & e, int idx) {
-        return e.prefix_snaps_[(size_t)idx].valid;
+        const auto & s = e.b_.snapshots_[idx];
+        return s.ctx != nullptr && s.buf != nullptr && s.paged_layout && s.cur_pos > 0;
     }
     static int prefix_snap_pos(const MuseGlimmerBatchEngine & e, int idx) {
-        return e.prefix_snaps_[(size_t)idx].cur_pos;
+        return e.b_.snapshots_[idx].cur_pos;
     }
 };
 

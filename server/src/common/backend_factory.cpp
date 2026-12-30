@@ -338,6 +338,10 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
         cfg.chunk = execution.chunk;
+        cfg.max_concurrency = execution.max_concurrency;
+        cfg.pflash_gpu = cache.pflash_reserve_gpu;
+        cfg.pflash_bytes = (size_t) std::max(0LL, cache.pflash_reserve_bytes);
+        cfg.pflash_bytes_per_token = (size_t) std::max(0LL, cache.pflash_reserve_bytes_per_token);
         cfg.stream_fd = execution.stream_fd;
 
         auto backend = std::make_unique<NemochonkBackend>(std::move(cfg));

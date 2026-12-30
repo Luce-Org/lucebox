@@ -23,8 +23,10 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include "pflash/pflash_drafter.h"
 #include <list>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "ggml.h"
@@ -108,9 +110,14 @@ struct MuseGlimmerSnapshot {
     int  cur_pos = 0;
     int  swa_rows = 0;
     int  feat_rows = 0;
+    bool paged_layout = false;
+    bool state_only = false;
+    bool has_tokens = false;
+    uint64_t generation = 0;
     std::vector<ggml_tensor *> k_snap;
     std::vector<ggml_tensor *> v_snap;
     ggml_tensor *         feat_snap = nullptr;
+    ggml_tensor *         meta_snap = nullptr;
     std::vector<int32_t>  tokens;
     std::vector<float>    last_logits;
     int32_t               last_tok = -1;
@@ -118,7 +125,14 @@ struct MuseGlimmerSnapshot {
     ggml_backend_buffer_t buf = nullptr;
 };
 
+constexpr int32_t kMuseSnapMetaVersion = 1;
+constexpr int     kMuseSnapMetaElems   = 6;  // {version, cur_pos, swa_rows, feat_rows, paged_layout, state_only}
+
 void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s);
+void write_muse_snap_meta(ggml_tensor * meta, int cur_pos, int swa_rows,
+                          int feat_rows, bool paged_layout, bool state_only);
+bool drop_muse_glimmer_snapshot_kv(MuseGlimmerSnapshot & snap,
+                                   const MuseGlimmerWeights & w);
 
 class MuseGlimmerDFlashTarget;
 class MuseGlimmerBatchEngine;
@@ -299,12 +313,22 @@ public:
                                              const DaemonIO & io) override;
 
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
     MemoryReport memory_report() const override;
 
+    bool pflash_gives_candidate_scores() const override { return true; }
+    CompressResult compress(const CompressRequest & req) override;
+    std::vector<CompressResult> compress_batch(
+        const std::vector<CompressRequest> & requests);
     void free_drafter() override;
 
     bool handle_compress(const std::string & line,
@@ -350,6 +374,7 @@ private:
     bool                  parked_ = false;
     bool                  released_ = false;
     FrozenLayout          frozen_;
+    bool                  unpark_pending_ = false;
 
     std::unique_ptr<vision::MuseGlimmerVisionTower> vision_;
     vision::MuseGlimmerVisionConfig vision_config_;
@@ -387,12 +412,22 @@ private:
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
+    bool                  draft_unpark_pending_ = false;
+    void retry_pending_unpark();
+
+    // PFlash drafter state (separate from DFlash2 decode drafter)
+    DrafterContext        pflash_drafter_ctx_;
+    bool                  pflash_drafter_loaded_ = false;
+    std::mutex            pflash_drafter_mu_;
+    void free_pflash_drafter_locked();
 
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};
 
     static constexpr int PREFIX_SLOTS = ModelBackend::kMaxSlots;
     MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
+    MuseGlimmerSnapshot   displaced_snapshots_[PREFIX_SLOTS];
+    uint64_t              next_snap_gen_ = 1;
     int                   live_slot_ = -1;
     std::vector<int32_t>  live_kv_tokens_;
     bool                  live_kv_valid_ = false;

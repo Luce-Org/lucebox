@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/model_backend.h"
+#include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
 
 #include "nemochonk_internal.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -36,9 +38,14 @@ struct NemochonkBackendConfig {
     size_t          max_request_images = MAX_REQUEST_IMAGES;
     int             chunk     = 512;
     int             stream_fd = -1;
+    int             max_concurrency = 1;
+    int             pflash_gpu = -1;
+    size_t          pflash_bytes = 0;
+    size_t          pflash_bytes_per_token = 0;
 };
 
 class NemochonkBatchEngine;
+struct NemochonkL1TestAccess;
 
 enum class NemochonkHeld {
     all,
@@ -138,6 +145,7 @@ inline NemochonkReleasePlan nemochonk_plan_release(
 }
 
 class NemochonkBackend final : public ModelBackend {
+    friend struct NemochonkL1TestAccess;
 public:
     explicit NemochonkBackend(NemochonkBackendConfig cfg);
     ~NemochonkBackend() override;
@@ -181,11 +189,18 @@ public:
     BatchEngine * batch_engine() override;
 
     bool snapshot_save(int slot) override;
+    void snapshot_flush_deferred() override;
     void snapshot_free(int slot) override;
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
 
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
@@ -194,6 +209,10 @@ public:
                                              const GenerateRequest & req,
                                              const DaemonIO & io) override;
 
+    bool pflash_gives_candidate_scores() const override { return true; }
+    CompressResult compress(const CompressRequest & req) override;
+    std::vector<CompressResult> compress_batch(
+        const std::vector<CompressRequest> & requests);
     bool handle_compress(const std::string & line, const DaemonIO & io) override;
     void free_drafter() override;
     void shutdown() override;
@@ -233,7 +252,14 @@ private:
     bool                   mtp_spec_ok_ = false;
 
     NemochonkSnapshot      snapshots_[PREFIX_SLOTS];
+    NemochonkSnapshot      displaced_snapshots_[PREFIX_SLOTS];
     std::unique_ptr<NemochonkBatchEngine> batch_engine_;
+
+    // PFlash drafter state (serialized under pflash_drafter_mu_).
+    DrafterContext         pflash_drafter_ctx_;
+    bool                   pflash_drafter_loaded_ = false;
+    std::mutex             pflash_drafter_mu_;
+    void free_pflash_drafter_locked();
 
     // Vision projector state (loaded before the target weights so NemoChonk's
     // target-device expert placement accounts for its memory).

@@ -844,6 +844,123 @@ int main() {
         CHECK(!fast_mgr.append_prefill_into(fast_a.slot, 1, rows, new_blocks, dummy_first));
     }
 
+    // preferred_slot routes admission to a specific idle slot for L1 KV
+    // affinity, falling back to the lowest free slot when busy or out of range.
+    {
+        PagedKvPool pool(8, 3, /*block_size=*/16);
+        BatchSlotManager mgr(pool, 64);
+        auto a = mgr.admit(1, prompt_tokens(16), greedy_sampler(), 0, /*preferred_slot=*/2);
+        CHECK(is_admitted(a) && a.slot == 2);
+        // Preferred slot 2 is busy -> falls back to lowest free slot (0).
+        auto b = mgr.admit(2, prompt_tokens(16), greedy_sampler(), 0, /*preferred_slot=*/2);
+        CHECK(is_admitted(b) && b.slot == 0);
+        // Out-of-range preferred_slot -> falls back to remaining free slot (1).
+        auto c = mgr.admit(3, prompt_tokens(16), greedy_sampler(), 0, /*preferred_slot=*/99);
+        CHECK(is_admitted(c) && c.slot == 1);
+        mgr.retire(0);
+        mgr.retire(1);
+        mgr.retire(2);
+    }
+
+    // select_idle_slot policy: exact continuation > KV-skip > empty > LRU,
+    // refusing live reuse unless restore_tokens > 0 covers the prompt prefix.
+    {
+        const std::vector<int32_t> empty_tok;
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+
+        // Invalid input and all-occupied return -1.
+        CHECK(select_idle_slot(nullptr, 2, prompt, 4) == -1);
+        CHECK(select_idle_slot(nullptr, 0, prompt, 0) == -1);
+        {
+            const IdleSlotCandidate occ[] = {
+                {true, &empty_tok, 1},
+                {true, &prompt, 2},
+            };
+            CHECK(select_idle_slot(occ, 2, prompt, 4) == -1);
+        }
+
+        // (a) BOS-only / short shared prefix with restore_tokens == 0 picks empty slot.
+        {
+            const std::vector<int32_t> warm = {1, 2, 3, 4};
+            const IdleSlotCandidate cands[] = {
+                {false, &warm, 10},
+                {false, &empty_tok, 20},
+                {false, nullptr, 30},
+            };
+            CHECK(select_idle_slot(cands, 3, prompt, /*restore_tokens=*/0) == 1);
+            CHECK(select_idle_slot(cands, 3, prompt, /*restore_tokens=*/-1) == 1);
+            // restore_tokens >= prompt.size() cannot reuse live VRAM either.
+            CHECK(select_idle_slot(cands, 3, prompt, /*restore_tokens=*/(int)prompt.size()) == 1);
+        }
+
+        // (b) Short shared prefix (< restore_tokens) with restore_tokens > 0 picks empty slot.
+        {
+            const std::vector<int32_t> short_match = {1, 2, 3, 99, 100};
+            const IdleSlotCandidate cands[] = {
+                {false, &short_match, 5},
+                {false, &empty_tok, 50},
+            };
+            CHECK(select_idle_slot(cands, 2, prompt, /*restore_tokens=*/4) == 1);
+        }
+
+        // (c) Equal Tier 1 / Tier 2 matches tie-break to LRU (lower last_used_seq).
+        {
+            const std::vector<int32_t> exact = {1, 2, 3, 4};
+            const IdleSlotCandidate t1[] = {
+                {false, &exact, 30},
+                {false, &exact, 10},
+                {false, &exact, 20},
+            };
+            CHECK(select_idle_slot(t1, 3, prompt, /*restore_tokens=*/4) == 1);
+
+            const std::vector<int32_t> kv_skip = {1, 2, 3, 4, 5, 99};
+            const IdleSlotCandidate t2[] = {
+                {false, &kv_skip, 40},
+                {false, &kv_skip, 15},
+                {false, &kv_skip, 25},
+            };
+            CHECK(select_idle_slot(t2, 3, prompt, /*restore_tokens=*/4) == 1);
+        }
+
+        // (d) Tier 1 exact continuation beats Tier 2 deeper overshoot.
+        {
+            const std::vector<int32_t> deeper = {1, 2, 3, 4, 5, 6, 7};
+            const std::vector<int32_t> exact = {1, 2, 3, 4};
+            const IdleSlotCandidate cands[] = {
+                {false, &deeper, 1},
+                {false, &exact, 100},
+                {false, &empty_tok, 0},
+            };
+            CHECK(select_idle_slot(cands, 3, prompt, /*restore_tokens=*/4) == 1);
+        }
+
+        // (e) Tier 2 KV-skip (lcp >= restore_tokens) beats empty slot; longer LCP wins.
+        {
+            const std::vector<int32_t> kv4 = {1, 2, 3, 4, 90};
+            const std::vector<int32_t> kv6 = {1, 2, 3, 4, 5, 6, 90};
+            const IdleSlotCandidate cands[] = {
+                {false, &empty_tok, 1},
+                {false, &kv4, 2},
+                {false, &kv6, 50},
+            };
+            CHECK(select_idle_slot(cands, 3, prompt, /*restore_tokens=*/4) == 2);
+        }
+
+        // (f) All idle slots warm and none covers restore_tokens -> picks LRU idle slot.
+        {
+            const std::vector<int32_t> w1 = {1, 2, 99};
+            const std::vector<int32_t> w2 = {1, 2, 3, 99};
+            const std::vector<int32_t> w3 = {1, 99};
+            const IdleSlotCandidate cands[] = {
+                {false, &w1, 30},
+                {false, &w2, 10},
+                {true,  &w3, 1},   // occupied, must be skipped
+                {false, &w3, 20},
+            };
+            CHECK(select_idle_slot(cands, 4, prompt, /*restore_tokens=*/4) == 1);
+        }
+    }
+
     std::printf("OK test_batch_slot_manager (%d checks)\n", g_checks);
     return 0;
 }

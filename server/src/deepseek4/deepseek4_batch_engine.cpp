@@ -15,10 +15,13 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace luce::common {
 
 namespace {
+constexpr DeepSeek4SnapshotAux kPagedAux{nullptr, 0, nullptr, 0};
+
 std::vector<PagedKvTensor> ds4_paged_kv_planes(const DeepSeek4PagedCache & cache) {
     std::vector<PagedKvTensor> planes;
     for (const auto & layer : cache.layers) {
@@ -35,23 +38,26 @@ std::vector<PagedKvTensor> ds4_paged_kv_planes(const DeepSeek4PagedCache & cache
 DeepSeek4BatchEngine::DeepSeek4BatchEngine(
         DeepSeek4Backend & backend, PagedKvPool & pool, int max_ctx,
         uint32_t table_stride)
-    : b_(backend), slots_(pool, max_ctx),
+    : b_(backend), pool_(pool), slots_(pool, max_ctx),
       offload_(slots_, pool, backend.backend_, ds4_paged_kv_planes(backend.paged_cache_)),
       stride_(table_stride),
       host_tables_((size_t)pool.max_sequences() * table_stride, -1),
       slot_has_images_((size_t)pool.max_sequences(), 0),
-      checkpoints_(ModelBackend::kMaxSlots),
+      gpu_prefix_pins_(ModelBackend::kMaxSlots),
+      restored_kv_checkpoint_((size_t)pool.max_sequences(), -1),
+      restored_kv_tokens_((size_t)pool.max_sequences(), 0),
+      restored_kv_generation_((size_t)pool.max_sequences(), 0),
       capture_events_((size_t)pool.max_sequences()),
       slot_spec_((size_t)pool.max_sequences()) {}
 
 DeepSeek4BatchEngine::~DeepSeek4BatchEngine() {
+    unpin_all_gpu_prefixes();
     if (raw_rb_buf_) {
         if (b_.backend_) ggml_backend_synchronize(b_.backend_);
         ggml_backend_buffer_free(raw_rb_buf_);
         raw_rb_buf_ = nullptr;
         raw_rb_base_ = nullptr;
     }
-    for (Checkpoint & checkpoint : checkpoints_) free_deepseek4_snapshot(checkpoint.snap);
 }
 
 bool DeepSeek4BatchEngine::token_is_eos(int32_t token) const {
@@ -121,6 +127,30 @@ BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_text(
     return result;
 }
 
+int DeepSeek4BatchEngine::compute_staged_prefix(
+        const std::vector<int32_t> & prompt,
+        const std::vector<int> & restore_points,
+        int start,
+        std::vector<int> & cuts) const {
+    constexpr int min_rows = DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS;
+    int prefix = int(prompt.size()) - 1;
+    // A chunk ends at every restore point, as in the one-request prefill, so
+    // the chunks after a restore are the ones a cold prefill of the prompt
+    // runs. A point closer than a layer-major chunk to the one kept before it
+    // is skipped: that depends only on the points before it, which the prompt
+    // shares with the one whose checkpoint it restores.
+    cuts.clear();
+    for (int point : restore_points) {
+        if (point < prefix && point - (cuts.empty() ? 0 : cuts.back()) >= min_rows) cuts.push_back(point);
+    }
+    cuts.erase(cuts.begin(), std::lower_bound(cuts.begin(), cuts.end(), start + min_rows));
+    // Rows too few for a chunk after the last cut go to the gathered prefill
+    // with the last token.
+    const int last = cuts.empty() ? start : cuts.back();
+    if (prefix - last < min_rows) prefix = last;
+    return prefix;
+}
+
 bool DeepSeek4BatchEngine::stage_text_prompt(
         uint64_t request_id, int slot, const std::vector<int32_t> & prompt,
         const std::vector<int> & restore_points, const DeepSeek4Snapshot * from,
@@ -129,22 +159,9 @@ bool DeepSeek4BatchEngine::stage_text_prompt(
     // prompt spans many sixteen-row (one-row on the hybrid path) steps.
     constexpr int kMinStagedTextTokens = 64;
     constexpr int min_rows = DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS;
-    int prefix = int(prompt.size()) - 1;
-    // A chunk ends at every restore point, as in the one-request prefill, so
-    // the chunks after a restore are the ones a cold prefill of the prompt
-    // runs. A point closer than a layer-major chunk to the one kept before it
-    // is skipped: that depends only on the points before it, which the prompt
-    // shares with the one whose checkpoint it restores.
     std::vector<int> cuts;
-    for (int point : restore_points) {
-        if (point < prefix && point - (cuts.empty() ? 0 : cuts.back()) >= min_rows) cuts.push_back(point);
-    }
-    const int start = from ? from->cur_pos : 0;
-    cuts.erase(cuts.begin(), std::lower_bound(cuts.begin(), cuts.end(), start + min_rows));
-    // Rows too few for a chunk after the last cut go to the gathered prefill
-    // with the last token.
-    const int last = cuts.empty() ? start : cuts.back();
-    if (prefix - last < min_rows) prefix = last;
+    const int prefix = compute_staged_prefix(
+        prompt, restore_points, from ? from->cur_pos : 0, cuts);
     if (!b_.text_staging_available() || (!from && int(prompt.size()) < kMinStagedTextTokens) ||
         prefix < min_rows || prompt.size() > size_t(b_.cache_.max_ctx) || staging_in_flight(slot)) {
         return false;
@@ -190,8 +207,10 @@ BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_slot(
         uint64_t request_id, const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler) {
     using AdmitStatus = AdmitResult::Status;
-    AdmitResult result = slots_.admit(
-        request_id, prompt, sampler);
+    AdmitResult result = slots_.admit(request_id, prompt, sampler);
+    while (short_of_blocks(result) && evict_one_gpu_prefix()) {
+        result = slots_.admit(request_id, prompt, sampler);
+    }
     if (result.status != AdmitStatus::admitted) return result;
     if (result.slot < 0 || result.slot >= slots_.slot_count()) {
         result.status = AdmitStatus::failed;
@@ -201,7 +220,9 @@ BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_slot(
     std::fill_n(host_tables_.data() + (size_t)result.slot * stride_,
                 stride_, -1);
     reset_deepseek4_paged_slot(b_.paged_cache_, (uint32_t)result.slot);
+    reset_restored_kv_slot(result.slot);
     reset_slot_spec(result.slot);
+    slots_.slot(result.slot).pending_capture = {};
     return result;
 }
 
@@ -273,40 +294,202 @@ BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_images(
 }
 
 bool DeepSeek4BatchEngine::supports_prefix_store() const {
-    return b_.text_staging_available() && b_.snap_backend_;
+    return (b_.text_staging_available() || b_.paged_cache_.buf != nullptr) &&
+           b_.snap_backend_ != nullptr;
 }
 
 size_t DeepSeek4BatchEngine::estimate_prefix_store_bytes(int tokens) const {
     return supports_prefix_store() ? b_.staged_checkpoint_bytes(tokens) : 0;
 }
 
-// The checkpoint `ref` names, if it still holds that many tokens. A restore
-// checks its tokens too: from a capture's save until the scheduler hears of
-// it, the id still names the entry the capture replaced.
-DeepSeek4BatchEngine::Checkpoint * DeepSeek4BatchEngine::find_checkpoint(PrefixStoreRef ref) {
-    if (!ref.valid() || ref.id > checkpoints_.size()) return nullptr;
-    Checkpoint & checkpoint = checkpoints_[size_t(ref.id - 1)];
-    return checkpoint.snap.ctx && checkpoint.snap.cur_pos == ref.tokens &&
-           checkpoint.tokens.size() == size_t(ref.tokens) ? &checkpoint : nullptr;
+bool DeepSeek4BatchEngine::prefix_checkpoint_restorable(PrefixStoreRef ref) const {
+    const int index = checkpoint_index(ref);
+    if (index < 0) return false;
+    const auto & aux = b_.snapshot_aux_[index];
+    const DeepSeek4Snapshot & snap = b_.snapshots_[index];
+    return aux.used && snap.ctx && snap.buf && snap.cur_pos == ref.tokens;
+}
+
+int DeepSeek4BatchEngine::checkpoint_index(PrefixStoreRef ref) const {
+    if (!ref.valid() || ref.id > (uint64_t)DeepSeek4Backend::PREFIX_SLOTS) return -1;
+    return static_cast<int>(ref.id - 1);
+}
+
+void DeepSeek4BatchEngine::unpin_gpu_prefix(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= gpu_prefix_pins_.size()) return;
+    GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(index)];
+    if (!pin.blocks.empty()) {
+        pool_.unpin_prefix_blocks(pin.blocks);
+        pin.blocks.clear();
+    }
+    pin.tokens = 0;
+    pin.last_use = 0;
+    pin.snapshot_generation = 0;
+}
+
+const DeepSeek4BatchEngine::GpuPinnedPrefix * DeepSeek4BatchEngine::live_gpu_prefix(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= gpu_prefix_pins_.size()) return nullptr;
+    const GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(index)];
+    if (pin.blocks.empty() || pin.tokens <= 0) return nullptr;
+    const auto & aux = b_.snapshot_aux_[index];
+    const DeepSeek4Snapshot & snap = b_.snapshots_[index];
+    if (!aux.used || pin.snapshot_generation != aux.gen || snap.state_only) {
+        unpin_gpu_prefix(index);
+        return nullptr;
+    }
+    return &pin;
+}
+
+bool DeepSeek4BatchEngine::pin_gpu_prefix(int index, int slot, int tokens) {
+    if (!b_.paged_cache_.buf || index < 0 || index == ModelBackend::kMaxSlots - 1 ||
+        static_cast<size_t>(index) >= gpu_prefix_pins_.size()) {
+        return false;  // Never pin without paged cache or for disk staging slot 63.
+    }
+    unpin_gpu_prefix(index);
+    const uint32_t full_blocks = static_cast<uint32_t>(std::max(0, tokens)) / pool_.block_size();
+    if (full_blocks == 0) return false;
+    GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(index)];
+    if (pool_.pin_prefix_blocks(slots_.slot(slot).handle, full_blocks,
+                                pin.blocks) != PagedKvStatus::Ok) {
+        return false;
+    }
+    pin.tokens = tokens;
+    pin.last_use = ++gpu_prefix_clock_;
+    pin.snapshot_generation = b_.snapshot_aux_[index].gen;
+    return true;
+}
+
+void DeepSeek4BatchEngine::unpin_all_gpu_prefixes() {
+    for (size_t i = 0; i < gpu_prefix_pins_.size(); ++i) {
+        unpin_gpu_prefix(static_cast<int>(i));
+    }
+}
+
+bool DeepSeek4BatchEngine::evict_one_gpu_prefix(int skip_index) {
+    if (pool_.pinned_only_block_count() == 0) return false;
+    int victim = -1;
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    int shared_victim = -1;
+    uint64_t oldest_shared = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < gpu_prefix_pins_.size(); ++i) {
+        if (static_cast<int>(i) == skip_index) continue;
+        const GpuPinnedPrefix & pin = gpu_prefix_pins_[i];
+        if (pin.blocks.empty()) continue;
+        if (pool_.reclaimable_on_unpin(pin.blocks) > 0) {
+            if (victim < 0 || pin.last_use < oldest) {
+                oldest = pin.last_use;
+                victim = static_cast<int>(i);
+            }
+        } else if (victim < 0 && pool_.pinned_only_in(pin.blocks) > 0) {
+            // Fallback when multiple pins cover the exact same pinned-only
+            // blocks (pin_refcount >= 2): peel the oldest one so a subsequent
+            // eviction pass can free them.
+            if (shared_victim < 0 || pin.last_use < oldest_shared) {
+                oldest_shared = pin.last_use;
+                shared_victim = static_cast<int>(i);
+            }
+        }
+    }
+    const int chosen = victim >= 0 ? victim : shared_victim;
+    if (chosen < 0) return false;
+    unpin_gpu_prefix(chosen);
+    return true;
+}
+
+bool DeepSeek4BatchEngine::short_of_blocks(const AdmitResult & result) const {
+    if (result.status != AdmitResult::Status::busy) return false;
+    bool free_slot = false;
+    for (int i = 0; i < slots_.slot_count(); ++i) {
+        if (!slots_.is_active(i)) free_slot = true;
+        else if (slots_.slot(i).parked()) return false;
+    }
+    return free_slot;
+}
+
+void DeepSeek4BatchEngine::reset_restored_kv_slot(int slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= restored_kv_checkpoint_.size()) return;
+    restored_kv_checkpoint_[static_cast<size_t>(slot)] = -1;
+    restored_kv_tokens_[static_cast<size_t>(slot)] = 0;
+    restored_kv_generation_[static_cast<size_t>(slot)] = 0;
+}
+
+void DeepSeek4BatchEngine::invalidate_restored_kv_checkpoint(int checkpoint, int also_slot) {
+    for (size_t s = 0; s < restored_kv_checkpoint_.size(); ++s) {
+        if (restored_kv_checkpoint_[s] == checkpoint || static_cast<int>(s) == also_slot) {
+            restored_kv_checkpoint_[s] = -1;
+            restored_kv_tokens_[s] = 0;
+            restored_kv_generation_[s] = 0;
+        }
+    }
+}
+
+void DeepSeek4BatchEngine::on_snapshot_changed(int index) {
+    unpin_gpu_prefix(index);
+    invalidate_restored_kv_checkpoint(index);
+}
+
+const DeepSeek4Snapshot * DeepSeek4BatchEngine::active_restored_base_snap(
+        int slot, int target_tokens) const {
+    if (slot < 0 || static_cast<size_t>(slot) >= restored_kv_checkpoint_.size()) return nullptr;
+    const int anc = restored_kv_checkpoint_[static_cast<size_t>(slot)];
+    const int anc_tok = restored_kv_tokens_[static_cast<size_t>(slot)];
+    const uint64_t anc_gen = restored_kv_generation_[static_cast<size_t>(slot)];
+    if (anc < 0 || anc >= DeepSeek4Backend::PREFIX_SLOTS ||
+        anc == ModelBackend::kMaxSlots - 1 || anc_tok <= 0 || anc_gen == 0 ||
+        anc_tok > target_tokens) {
+        return nullptr;
+    }
+    const auto & aux = b_.snapshot_aux_[anc];
+    const DeepSeek4Snapshot & snap = b_.snapshots_[anc];
+    if (!aux.used || aux.gen != anc_gen || !snap.ctx || !snap.buf ||
+        snap.state_only || snap.cur_pos <= 0 || snap.cur_pos > anc_tok) {
+        return nullptr;
+    }
+    return &snap;
+}
+
+bool DeepSeek4BatchEngine::sync_slot_table(int slot) {
+    if (slot < 0 || slot >= slots_.slot_count()) return false;
+    PagedKvSequenceSnapshot seq;
+    if (pool_.sequence(slots_.slot(slot).handle, seq) != PagedKvStatus::Ok ||
+        seq.block_table.size() > stride_) {
+        return false;
+    }
+    int32_t * dst = host_tables_.data() + static_cast<size_t>(slot) * stride_;
+    std::fill_n(dst, stride_, -1);
+    for (size_t i = 0; i < seq.block_table.size(); ++i) {
+        dst[i] = static_cast<int32_t>(seq.block_table[i]);
+    }
+    return true;
 }
 
 void DeepSeek4BatchEngine::discard_prefix_store(PrefixStoreRef ref) {
-    if (Checkpoint * checkpoint = find_checkpoint(ref)) {
-        free_deepseek4_snapshot(checkpoint->snap);
-        std::vector<int32_t>().swap(checkpoint->tokens);
+    const int index = checkpoint_index(ref);
+    if (index < 0) return;
+    const DeepSeek4Snapshot & snap = b_.snapshots_[index];
+    // Allow cleanup when snapshots_[index] was already detached by disk
+    // eviction (snap.ctx == nullptr), while still protecting a live newer
+    // checkpoint with a different token count from a stale discard.
+    if (snap.ctx && snap.cur_pos != ref.tokens) return;
+    on_snapshot_changed(index);
+    if (snap.ctx && snap.cur_pos == ref.tokens) {
+        b_.snapshot_free(index);
     }
 }
 
 size_t DeepSeek4BatchEngine::estimate_prefix_state_bytes(int tokens) const {
     if (!supports_prefix_store() || tokens <= 0) return 0;
     const size_t base = b_.staged_checkpoint_state_bytes();
-    const size_t clamped = static_cast<size_t>(std::min(tokens, std::max(0, b_.cache_.max_ctx)));
+    const size_t clamped = static_cast<size_t>(std::min(tokens, std::max(0, max_context())));
     return base ? (base + clamped * sizeof(int32_t)) : 0;
 }
 
 bool DeepSeek4BatchEngine::drop_prefix_kv(PrefixStoreRef ref) {
-    Checkpoint * checkpoint = find_checkpoint(ref);
-    if (!checkpoint) return false;
+    const int index = checkpoint_index(ref);
+    if (index < 0) return false;
+    DeepSeek4Snapshot & snap = b_.snapshots_[index];
+    const auto & aux = b_.snapshot_aux_[index];
+    if (!aux.used || !snap.ctx || !snap.buf || snap.cur_pos != ref.tokens) return false;
     // Compaction allocates the replacement state-only ggml buffer before freeing
     // the full buffer; check live headroom before allocating.
     const size_t state_buf_bytes = b_.staged_checkpoint_state_bytes();
@@ -314,18 +497,9 @@ bool DeepSeek4BatchEngine::drop_prefix_kv(PrefixStoreRef ref) {
     if (spare != SIZE_MAX && state_buf_bytes > spare) {
         return false;
     }
-    return deepseek4_snapshot_drop_rows(checkpoint->snap);
-}
-
-size_t DeepSeek4BatchEngine::checkpoint_resident_bytes() const {
-    size_t total = 0;
-    for (const Checkpoint & cp : checkpoints_) {
-        if (cp.snap.buf) {
-            total += ggml_backend_buffer_get_size(cp.snap.buf);
-        }
-        total += cp.tokens.capacity() * sizeof(int32_t);
-    }
-    return total;
+    if (!deepseek4_snapshot_drop_rows(snap)) return false;
+    on_snapshot_changed(index);
+    return true;
 }
 
 size_t DeepSeek4BatchEngine::offload_host_bytes() const {
@@ -336,18 +510,20 @@ size_t DeepSeek4BatchEngine::offload_host_bytes() const {
     return total;
 }
 
-void DeepSeek4BatchEngine::append_checkpoint_memory(
-        std::vector<ModelBackend::MemoryReport::Snapshot> & out) const {
-    for (size_t i = 0; i < checkpoints_.size(); ++i) {
-        const Checkpoint & cp = checkpoints_[i];
-        if (!cp.snap.ctx || !cp.snap.buf) continue;
-        ModelBackend::MemoryReport::Snapshot s;
-        s.slot = static_cast<int>(i);
-        s.tokens = cp.snap.cur_pos;
-        s.bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(cp.snap.buf));
-        s.host = ggml_backend_buffer_is_host(cp.snap.buf);
-        s.host_copy_bytes = static_cast<uint64_t>(cp.tokens.capacity() * sizeof(int32_t));
-        out.push_back(s);
+bool DeepSeek4BatchEngine::clear_idle_slot(int slot) {
+    (void)slot;
+    // Idle paged slots hold no per-slot GPU state to clear; warm GPU prefix
+    // blocks are pinned per RAM checkpoint and released via RAM clear /
+    // discard_prefix_store().
+    return false;
+}
+
+void DeepSeek4BatchEngine::append_live_slots(
+        std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const {
+    const int cap = max_context();
+    for (int i = 0; i < slots_.slot_count(); ++i) {
+        const bool busy = slots_.is_active(i);
+        out.push_back({i, busy, busy ? slots_.slot(i).cur_pos : 0, cap});
     }
 }
 
@@ -356,65 +532,393 @@ BatchEngine::AdmitResult DeepSeek4BatchEngine::admit_with_prefix(
         const SamplerCfg & sampler, const PrefixStorePlan & plan) {
     if (!plan.restore.valid()) {
         AdmitResult result = admit_text(request_id, prompt, sampler, plan.restore_points);
-        if (result.status == AdmitResult::Status::admitted && arm_capture(result.slot, plan.capture)) {
+        if (result.status == AdmitResult::Status::admitted &&
+            arm_followup_capture(result.slot, plan.capture, 0)) {
             result.prefix_store.capture = plan.capture;
         }
         return result;
     }
-    AdmitResult result = admit_slot(request_id, prompt, sampler);
+
+    const int restore_index = checkpoint_index(plan.restore);
+    const DeepSeek4Snapshot * snap =
+        restore_index >= 0 ? &b_.snapshots_[restore_index] : nullptr;
+    const auto * aux =
+        restore_index >= 0 ? &b_.snapshot_aux_[restore_index] : nullptr;
+    // Disk-adopted snapshots carry aux.has_tokens == false; accept them when
+    // the snapshot buffer and position match (matching Qwen35BatchEngine).
+    const bool matches = snap && aux && aux->used && snap->ctx && snap->buf &&
+        plan.restore.tokens > 0 && plan.restore.tokens < static_cast<int>(prompt.size()) &&
+        snap->cur_pos == plan.restore.tokens &&
+        (!aux->has_tokens ||
+         (aux->tokens.size() == static_cast<size_t>(plan.restore.tokens) &&
+          std::equal(aux->tokens.begin(), aux->tokens.end(), prompt.begin())));
+
+    // A state-only checkpoint takes its rows from the deeper one the plan
+    // names, which must hold a prompt that extends it.
+    int kv_index = -1;
+    const DeepSeek4Snapshot * rows_snap = nullptr;
+    if (matches && snap->state_only && plan.restore_kv.valid()) {
+        kv_index = checkpoint_index(plan.restore_kv);
+        if (kv_index >= 0 && kv_index != restore_index) {
+            const DeepSeek4Snapshot & ksnap = b_.snapshots_[kv_index];
+            const auto & kaux = b_.snapshot_aux_[kv_index];
+            if (kaux.used && ksnap.ctx && ksnap.buf && !ksnap.state_only &&
+                ksnap.cur_pos >= plan.restore.tokens &&
+                ksnap.cur_pos == plan.restore_kv.tokens &&
+                (!kaux.has_tokens ||
+                 (kaux.tokens.size() == static_cast<size_t>(plan.restore_kv.tokens) &&
+                  static_cast<size_t>(plan.restore.tokens) <= kaux.tokens.size() &&
+                  std::equal(prompt.begin(), prompt.begin() + plan.restore.tokens,
+                             kaux.tokens.begin())))) {
+                rows_snap = &ksnap;
+            }
+        }
+    }
+    const bool can_restore = matches && (!snap->state_only || rows_snap != nullptr);
+
+    // Resolve L1 GPU prefix pin before admission so we reserve only private blocks.
+    int pin_src_idx = -1;
+    uint32_t pre_shared_blocks = 0;
+    if (can_restore) {
+        const uint32_t block_sz = pool_.block_size();
+        const uint32_t full_blocks = static_cast<uint32_t>(plan.restore.tokens) / block_sz;
+        if (full_blocks > 0) {
+            const GpuPinnedPrefix * p = live_gpu_prefix(restore_index);
+            if (p && p->tokens == plan.restore.tokens && p->blocks.size() >= full_blocks) {
+                pin_src_idx = restore_index;
+                pre_shared_blocks = std::min(full_blocks, static_cast<uint32_t>(p->blocks.size()));
+            }
+            if (pin_src_idx < 0 && rows_snap && kv_index >= 0) {
+                p = live_gpu_prefix(kv_index);
+                if (p && p->tokens >= plan.restore.tokens && p->blocks.size() >= full_blocks) {
+                    pin_src_idx = kv_index;
+                    pre_shared_blocks = std::min(full_blocks, static_cast<uint32_t>(p->blocks.size()));
+                }
+            }
+        }
+    }
+
+    AdmitResult result = slots_.admit(request_id, prompt, sampler, pre_shared_blocks);
+    while (short_of_blocks(result) && evict_one_gpu_prefix(pin_src_idx)) {
+        result = slots_.admit(request_id, prompt, sampler, pre_shared_blocks);
+    }
+    if (short_of_blocks(result) && pin_src_idx >= 0) {
+        // Only drop the target pin when unpinning it would strictly free more
+        // blocks than sharing saves.
+        const uint32_t reclaimable = pool_.reclaimable_on_unpin(
+            gpu_prefix_pins_[static_cast<size_t>(pin_src_idx)].blocks);
+        if (reclaimable > pre_shared_blocks) {
+            unpin_gpu_prefix(pin_src_idx);
+            pin_src_idx = -1;
+            pre_shared_blocks = 0;
+            result = slots_.admit(request_id, prompt, sampler, 0);
+        }
+    }
     if (result.status != AdmitResult::Status::admitted) return result;
-    if (staging_in_flight(result.slot) || shared_staging_busy()) {
-        // Restoring needs the staging cache, still in use by another request.
-        retire(result.slot);
+    const int slot = result.slot;
+    if (slot < 0 || slot >= slots_.slot_count()) {
+        result.status = AdmitResult::Status::failed;
+        result.slot = -1;
+        result.error = "invalid DeepSeek4 serving slot";
+        return result;
+    }
+    std::fill_n(host_tables_.data() + static_cast<size_t>(slot) * stride_, stride_, -1);
+    reset_deepseek4_paged_slot(b_.paged_cache_, static_cast<uint32_t>(slot));
+    reset_restored_kv_slot(slot);
+    reset_slot_spec(slot);
+    slots_.slot(slot).pending_capture = {};
+
+    std::vector<int> staged_cuts;
+    const int staged_prefix = b_.text_staging_available()
+        ? compute_staged_prefix(prompt, plan.restore_points, plan.restore.tokens, staged_cuts)
+        : 0;
+    DeepSeek4Cache * staging_cache = b_.shared_text_staging()
+        ? b_.image_staging_cache(0)
+        : b_.image_staging_cache(slot);
+    const bool want_staged = can_restore &&
+        b_.text_staging_available() &&
+        prompt.size() <= static_cast<size_t>(b_.cache_.max_ctx) &&
+        (staged_prefix > plan.restore.tokens || b_.paged_cache_.buf == nullptr) &&
+        staging_cache != nullptr;
+    if (want_staged && (staging_in_flight(slot) || shared_staging_busy())) {
+        // Restoring into staging needs the staging cache, still in use by another request.
+        retire(slot);
         result.status = AdmitResult::Status::busy;
         result.slot = -1;
         result.error = "staging cache is still in use";
         return result;
     }
+
     const auto t0 = std::chrono::steady_clock::now();
-    Checkpoint * from = find_checkpoint(plan.restore);
-    const bool matches = from && plan.restore.tokens < int(prompt.size()) &&
-        std::equal(from->tokens.begin(), from->tokens.end(), prompt.begin());
-    // A state-only checkpoint takes its rows from the deeper one the plan
-    // names, which must hold a prompt that extends it.
-    Checkpoint * rows = matches && from->snap.state_only ? find_checkpoint(plan.restore_kv) : nullptr;
-    if (rows && (rows == from || rows->tokens.size() < from->tokens.size() ||
-                 !std::equal(from->tokens.begin(), from->tokens.end(), rows->tokens.begin()))) {
-        rows = nullptr;
+    bool restored = false;
+    uint32_t shared_blocks_used = 0;
+    std::string restore_err;
+    if (can_restore) {
+        if (want_staged) {
+            // Path B — Staged-Suffix Restore.
+            PendingImage pending;
+            pending.slot = slot;
+            pending.staged.request_id = request_id;
+            pending.staged.prompt = prompt;
+            pending.staged.prefix = staged_prefix;
+            pending.staged.cuts = std::move(staged_cuts);
+            pending.staged.staging = staging_cache;
+
+            BatchSlotManager::PrefillChunk seeded;
+            if (pin_src_idx >= 0 && pre_shared_blocks > 0) {
+                GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(pin_src_idx)];
+                seeded = slots_.seed_shared_prefix(
+                    slot, pin.blocks.data(), pre_shared_blocks, staged_prefix);
+                if (seeded.ok) {
+                    shared_blocks_used = pre_shared_blocks;
+                    pin.last_use = ++gpu_prefix_clock_;
+                }
+            } else {
+                seeded = slots_.seed_restored_prefix(slot, staged_prefix);
+            }
+            bool ok = seeded.ok && slots_.slot(slot).cur_pos == staged_prefix &&
+                      sync_slot_table(slot);
+            if (ok) {
+                trim_decode_graphs_if_low_vram(staged_prefix);
+                if (shared_blocks_used > 0) {
+                    reset_deepseek4_cache(*pending.staged.staging);
+                    pending.staged.staging->prefill_mode = PrefillAttentionMode::Sparse;
+                    pending.staged.staging->max_request_images = b_.cfg_.max_request_images;
+                    pending.staged.done = pending.staged.restored = 0;
+                    const int skip_tokens = static_cast<int>(shared_blocks_used * pool_.block_size());
+                    ok = export_deepseek4_paged_blocks_to_staging(
+                             b_.paged_cache_,
+                             host_tables_.data() + static_cast<size_t>(slot) * stride_, stride_,
+                             0, shared_blocks_used,
+                             *pending.staged.staging, restore_err) &&
+                         deepseek4_snapshot_restore(
+                             *snap, *pending.staged.staging, rows_snap, b_.backend_,
+                             /*skip_prefix_tokens=*/skip_tokens,
+                             &b_.w_.compress_ratios);
+                    if (ok) {
+                        pending.staged.done = pending.staged.restored = snap->cur_pos;
+                    }
+                } else {
+                    ok = b_.begin_staged_prefill(pending.staged, snap, rows_snap);
+                }
+            }
+            if (ok) {
+                pending.imported_blocks = shared_blocks_used;
+                if (shared_blocks_used == 0 &&
+                    restore_index != ModelBackend::kMaxSlots - 1 &&
+                    !snap->state_only) {
+                    pending.restore_pin_index = restore_index;
+                    pending.restore_pin_tokens = plan.restore.tokens;
+                    pending.restore_pin_gen = aux->gen;
+                }
+                pending_images_.push_back(std::move(pending));
+                restored = true;
+            }
+        } else {
+            // Path A — Direct Paged Restore (zero staging copy).
+            BatchSlotManager::PrefillChunk seeded;
+            if (pin_src_idx >= 0 && pre_shared_blocks > 0) {
+                GpuPinnedPrefix & pin = gpu_prefix_pins_[static_cast<size_t>(pin_src_idx)];
+                seeded = slots_.seed_shared_prefix(
+                    slot, pin.blocks.data(), pre_shared_blocks, plan.restore.tokens);
+                if (seeded.ok) {
+                    shared_blocks_used = pre_shared_blocks;
+                    pin.last_use = ++gpu_prefix_clock_;
+                }
+            } else {
+                seeded = slots_.seed_restored_prefix(slot, plan.restore.tokens);
+            }
+            bool ok = seeded.ok && slots_.slot(slot).cur_pos == plan.restore.tokens &&
+                      sync_slot_table(slot);
+            if (ok) {
+                ok = restore_deepseek4_paged_slot(
+                    *snap, rows_snap, b_.paged_cache_, static_cast<uint32_t>(slot),
+                    host_tables_.data() + static_cast<size_t>(slot) * stride_, stride_,
+                    shared_blocks_used, restore_err);
+            }
+            if (ok) {
+                if (shared_blocks_used == 0 &&
+                    restore_index != ModelBackend::kMaxSlots - 1 &&
+                    !snap->state_only) {
+                    (void)pin_gpu_prefix(restore_index, slot, plan.restore.tokens);
+                }
+                restored = true;
+            }
+        }
     }
-    const bool restored = matches && stage_text_prompt(request_id, result.slot, prompt,
-                                                       plan.restore_points, &from->snap,
-                                                       rows ? &rows->snap : nullptr);
     const uint64_t elapsed_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count());
     if (restored) {
+        const int kv_src_idx = (snap->state_only && kv_index >= 0) ? kv_index : restore_index;
+        if (kv_src_idx >= 0 && kv_src_idx != ModelBackend::kMaxSlots - 1 &&
+            !b_.snapshots_[kv_src_idx].state_only &&
+            b_.snapshot_aux_[kv_src_idx].used) {
+            restored_kv_checkpoint_[static_cast<size_t>(slot)] = kv_src_idx;
+            restored_kv_tokens_[static_cast<size_t>(slot)] = plan.restore.tokens;
+            restored_kv_generation_[static_cast<size_t>(slot)] = b_.snapshot_aux_[kv_src_idx].gen;
+        }
         result.prefix_store.restored = plan.restore;
-        std::fprintf(stderr, "[parallel-pc] restored checkpoint=%llu seq_slot=%d tokens=%d time_ms=%.1f\n",
-                     (unsigned long long)plan.restore.id, result.slot, plan.restore.tokens, elapsed_us / 1000.0);
+        const size_t total_blocks =
+            (static_cast<size_t>(plan.restore.tokens) + pool_.block_size() - 1) / pool_.block_size();
+        std::fprintf(stderr,
+            "[parallel-pc] restored checkpoint=%llu seq_slot=%d tokens=%d "
+            "shared_blocks=%u/%zu staged=%d time_ms=%.1f\n",
+            (unsigned long long)plan.restore.id, slot, plan.restore.tokens,
+            shared_blocks_used, total_blocks, want_staged ? 1 : 0,
+            elapsed_us / 1000.0);
     } else {
         // A payload holding other tokens is a newer capture's: keep it.
         if (matches) discard_prefix_store(plan.restore);
-        retire(result.slot);
+        retire(slot);
         result = admit_text(request_id, prompt, sampler, plan.restore_points);
         result.prefix_store.invalidated = plan.restore;
     }
     result.prefix_store.restore_attempted = true;
     result.prefix_store.restore_elapsed_us = elapsed_us;
-    if (restored && arm_capture(result.slot, plan.capture)) result.prefix_store.capture = plan.capture;
+    if (restored && arm_followup_capture(result.slot, plan.capture, plan.restore.tokens)) {
+        result.prefix_store.capture = plan.capture;
+    }
     return result;
 }
 
-bool DeepSeek4BatchEngine::arm_capture(int slot, PrefixCaptureTicket ticket) {
-    PendingImage * pending = pending_image(slot);
-    if (!pending || pending->staged.images || !ticket.valid() ||
-        ticket.checkpoint.id > checkpoints_.size()) return false;
-    // Only where a chunk ends: at a cut or at the end of the staged rows.
-    const DeepSeek4StagedPrefill & staged = pending->staged;
+bool DeepSeek4BatchEngine::arm_followup_capture(
+        int slot, PrefixCaptureTicket ticket, int restored_tokens) {
+    if (slot < 0 || slot >= slots_.slot_count() || !ticket.valid() ||
+        checkpoint_index(ticket.checkpoint) < 0) {
+        return false;
+    }
     const int cut = ticket.checkpoint.tokens;
-    if (cut <= staged.done || (cut != staged.prefix &&
-        !std::binary_search(staged.cuts.begin(), staged.cuts.end(), cut))) return false;
-    pending->capture = ticket;
+    if (PendingImage * pending = pending_image(slot)) {
+        DeepSeek4StagedPrefill & staged = pending->staged;
+        if (staged.images) return false;
+        if (cut > staged.done && cut <= staged.prefix) {
+            if (cut != staged.prefix &&
+                !std::binary_search(staged.cuts.begin(), staged.cuts.end(), cut)) {
+                return false;
+            }
+            pending->capture = ticket;
+            return true;
+        }
+        // Cut lies past the staged prefix (in the gathered suffix tail).
+        const BatchSlot & seq = slots_.slot(slot);
+        if (cut > restored_tokens && cut > staged.prefix && cut <= seq.prompt_len) {
+            slots_.slot(slot).pending_capture = ticket;
+            return true;
+        }
+        return false;
+    }
+    if (!slots_.is_prefilling(slot) || slot_has_images_[static_cast<size_t>(slot)]) {
+        return false;
+    }
+    const BatchSlot & seq = slots_.slot(slot);
+    if (cut <= restored_tokens || cut <= seq.cur_pos || cut > seq.prompt_len) {
+        return false;
+    }
+    slots_.slot(slot).pending_capture = ticket;
     return true;
+}
+
+bool DeepSeek4BatchEngine::slot_committed_history(
+        int slot, std::vector<int32_t> & out) const {
+    out.clear();
+    if (slot < 0 || slot >= slots_.slot_count() || !slots_.is_active(slot) ||
+        slot_has_images_[static_cast<size_t>(slot)] || staging_in_flight(slot)) {
+        return false;
+    }
+    for (const auto & pending : pending_images_) {
+        if (pending.slot == slot) return false;
+    }
+    const BatchSlot & seq = slots_.slot(slot);
+    if (seq.parked() || !seq.staged_tokens.empty() ||
+        seq.cur_pos <= 0 || seq.cur_pos > static_cast<int>(seq.sample_history.size())) {
+        return false;
+    }
+    out.assign(seq.sample_history.begin(),
+               seq.sample_history.begin() + seq.cur_pos);
+    return true;
+}
+
+PrefixStoreEvent DeepSeek4BatchEngine::capture_slot_prefix(
+        int slot, PrefixCaptureTicket ticket) {
+    PrefixStoreEvent event;
+    event.ticket = ticket;
+    event.status = PrefixStoreEvent::Status::failed;
+    const int cp_idx = checkpoint_index(ticket.checkpoint);
+    const int tokens = ticket.checkpoint.tokens;
+    std::vector<int32_t> history;
+    if (!ticket.valid() || cp_idx < 0 || !b_.snap_backend_ ||
+        !slot_committed_history(slot, history) ||
+        history.size() != static_cast<size_t>(tokens)) {
+        event.error = "invalid prefix capture boundary";
+        return event;
+    }
+    // candidate is allocated before snapshots_[cp_idx] is replaced and moved
+    // into displaced_snapshots_[cp_idx], so guard against the full allocation.
+    const size_t need_bytes = b_.staged_checkpoint_bytes(tokens);
+    const size_t spare = b_.live_snapshot_spare_bytes();
+    if (spare != SIZE_MAX && need_bytes > spare) {
+        std::fprintf(stderr,
+            "[parallel-pc] headroom guard skipped checkpoint=%llu tokens=%d need=%zu spare=%zu\n",
+            (unsigned long long)ticket.checkpoint.id, tokens, need_bytes, spare);
+        event.error = "prefix checkpoint headroom exhausted";
+        return event;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const DeepSeek4Snapshot * base_snap = active_restored_base_snap(slot, tokens);
+    if (base_snap == &b_.snapshots_[cp_idx]) base_snap = nullptr;
+    DeepSeek4Snapshot candidate;
+    if (!deepseek4_snapshot_save_paged(
+            b_.w_, b_.paged_cache_, static_cast<uint32_t>(slot),
+            host_tables_.data() + static_cast<size_t>(slot) * stride_, stride_,
+            tokens, b_.snap_backend_, candidate, &kPagedAux, base_snap)) {
+        free_deepseek4_snapshot(candidate);
+        event.elapsed_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        event.error = "prefix checkpoint could not be saved";
+        return event;
+    }
+    try {
+        history.shrink_to_fit();
+    } catch (const std::bad_alloc &) {
+        free_deepseek4_snapshot(candidate);
+        event.error = "prefix checkpoint out of memory";
+        return event;
+    }
+    // Transactional swap: preserve displaced payload for disk eviction.
+    using std::swap;
+    free_deepseek4_snapshot(b_.displaced_snapshots_[cp_idx]);
+    swap(candidate, b_.snapshots_[cp_idx]);
+    if (candidate.ctx) {
+        swap(candidate, b_.displaced_snapshots_[cp_idx]);
+    }
+    free_deepseek4_snapshot(candidate);
+    auto & aux = b_.snapshot_aux_[cp_idx];
+    std::vector<float>().swap(aux.last_logits);
+    std::vector<float>().swap(aux.spec_feat_window);
+    aux.tokens = std::move(history);
+    aux.has_tokens = true;
+    aux.has_images = false;
+    aux.gen = b_.next_snap_gen_++;
+    aux.used = true;
+    on_snapshot_changed(cp_idx);
+    (void)pin_gpu_prefix(cp_idx, slot, tokens);
+    if (cp_idx != ModelBackend::kMaxSlots - 1 &&
+        slot >= 0 && static_cast<size_t>(slot) < restored_kv_checkpoint_.size()) {
+        restored_kv_checkpoint_[static_cast<size_t>(slot)] = cp_idx;
+        restored_kv_tokens_[static_cast<size_t>(slot)] = tokens;
+        restored_kv_generation_[static_cast<size_t>(slot)] = aux.gen;
+    }
+    event.status = PrefixStoreEvent::Status::saved;
+    event.elapsed_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count());
+    event.bytes = (b_.snapshots_[cp_idx].buf
+        ? ggml_backend_buffer_get_size(b_.snapshots_[cp_idx].buf) : 0) +
+        aux.tokens.capacity() * sizeof(int32_t);
+    std::fprintf(stderr,
+        "[parallel-pc] saved checkpoint=%llu seq_slot=%d tokens=%d bytes=%zu time_ms=%.1f\n",
+        (unsigned long long)ticket.checkpoint.id, slot, tokens, event.bytes,
+        event.elapsed_us / 1000.0);
+    return event;
 }
 
 void DeepSeek4BatchEngine::save_capture(PendingImage & pending) {
@@ -426,33 +930,92 @@ void DeepSeek4BatchEngine::save_capture(PendingImage & pending) {
     event.status = PrefixStoreEvent::Status::failed;
     const auto t0 = std::chrono::steady_clock::now();
     const int tokens = ticket.checkpoint.tokens;
-    Checkpoint & checkpoint = checkpoints_[size_t(ticket.checkpoint.id - 1)];
-    if (staged.done != tokens || staged.staging->cur_pos != tokens) {
+    const int cp_idx = checkpoint_index(ticket.checkpoint);
+    if (cp_idx < 0 || !b_.snap_backend_ ||
+        staged.done != tokens || staged.staging->cur_pos != tokens) {
         event.error = "staged prefill did not stop at the capture cut";
     } else {
+        // candidate is allocated before snapshots_[cp_idx] is replaced and moved
+        // into displaced_snapshots_[cp_idx], so guard against the full allocation.
         const size_t need_bytes = b_.staged_checkpoint_bytes(tokens);
-        const size_t old_bytes =
-            (checkpoint.snap.buf ? ggml_backend_buffer_get_size(checkpoint.snap.buf) : 0) +
-            checkpoint.tokens.capacity() * sizeof(int32_t);
-        const size_t net_need = need_bytes > old_bytes ? (need_bytes - old_bytes) : 0;
         const size_t spare = b_.live_snapshot_spare_bytes();
-        if (spare != SIZE_MAX && net_need > spare) {
+        if (spare != SIZE_MAX && need_bytes > spare) {
             std::fprintf(stderr,
-                "[parallel-pc] headroom guard skipped checkpoint=%llu tokens=%d need=%zu old=%zu spare=%zu\n",
-                (unsigned long long)ticket.checkpoint.id, tokens, need_bytes, old_bytes, spare);
+                "[parallel-pc] headroom guard skipped checkpoint=%llu tokens=%d need=%zu spare=%zu\n",
+                (unsigned long long)ticket.checkpoint.id, tokens, need_bytes, spare);
             event.error = "prefix checkpoint headroom exhausted";
         } else {
             ggml_backend_synchronize(b_.backend_);
-            std::vector<int32_t>().swap(checkpoint.tokens);
-            if (deepseek4_snapshot_save(*staged.staging, b_.snap_backend_, checkpoint.snap)) {
-                std::vector<int32_t>(staged.prompt.begin(), staged.prompt.begin() + tokens)
-                    .swap(checkpoint.tokens);
-                checkpoint.tokens.shrink_to_fit();
-                event.status = PrefixStoreEvent::Status::saved;
-                event.bytes = ggml_backend_buffer_get_size(checkpoint.snap.buf) +
-                              checkpoint.tokens.capacity() * sizeof(int32_t);
-            } else {
+            const DeepSeek4Snapshot * base_snap = active_restored_base_snap(pending.slot, tokens);
+            if (base_snap == &b_.snapshots_[cp_idx]) base_snap = nullptr;
+            DeepSeek4Snapshot candidate;
+            if (!deepseek4_snapshot_save(*staged.staging, b_.snap_backend_, candidate,
+                                         &kPagedAux, b_.backend_, base_snap)) {
+                free_deepseek4_snapshot(candidate);
                 event.error = "prefix checkpoint could not be saved";
+            } else {
+                std::vector<int32_t> new_tokens;
+                bool tokens_ok = false;
+                try {
+                    new_tokens.assign(staged.prompt.begin(), staged.prompt.begin() + tokens);
+                    new_tokens.shrink_to_fit();
+                    tokens_ok = true;
+                } catch (const std::bad_alloc &) {
+                    free_deepseek4_snapshot(candidate);
+                    event.error = "prefix checkpoint out of memory";
+                }
+                if (tokens_ok) {
+                    using std::swap;
+                    free_deepseek4_snapshot(b_.displaced_snapshots_[cp_idx]);
+                    swap(candidate, b_.snapshots_[cp_idx]);
+                    if (candidate.ctx) {
+                        swap(candidate, b_.displaced_snapshots_[cp_idx]);
+                    }
+                    free_deepseek4_snapshot(candidate);
+                    auto & aux = b_.snapshot_aux_[cp_idx];
+                    std::vector<float>().swap(aux.last_logits);
+                    std::vector<float>().swap(aux.spec_feat_window);
+                    aux.tokens = std::move(new_tokens);
+                    aux.has_tokens = true;
+                    aux.has_images = false;
+                    aux.gen = b_.next_snap_gen_++;
+                    aux.used = true;
+                    on_snapshot_changed(cp_idx);
+                    // Import sealed blocks [imported_blocks..cut/block_size) into paged_cache_
+                    // BEFORE pinning them as an L1 GPU prefix (never pin uninitialized blocks).
+                    const uint32_t full_cut_blocks =
+                        static_cast<uint32_t>(std::max(0, tokens)) / pool_.block_size();
+                    if (b_.paged_cache_.buf && full_cut_blocks > pending.imported_blocks) {
+                        std::string imp_err;
+                        if (import_deepseek4_paged_blocks(
+                                *staged.staging, pending.imported_blocks, full_cut_blocks,
+                                b_.paged_cache_,
+                                host_tables_.data() + static_cast<size_t>(pending.slot) * stride_,
+                                stride_, imp_err)) {
+                            pending.imported_blocks = full_cut_blocks;
+                        } else {
+                            std::fprintf(stderr,
+                                "[parallel-pc] staged block import skipped before pin slot=%d [%u..%u): %s\n",
+                                pending.slot, pending.imported_blocks, full_cut_blocks,
+                                imp_err.c_str());
+                        }
+                    }
+                    if (b_.paged_cache_.buf && full_cut_blocks > 0 &&
+                        full_cut_blocks <= pending.imported_blocks) {
+                        (void)pin_gpu_prefix(cp_idx, pending.slot, tokens);
+                    }
+                    if (cp_idx != ModelBackend::kMaxSlots - 1 &&
+                        pending.slot >= 0 &&
+                        static_cast<size_t>(pending.slot) < restored_kv_checkpoint_.size()) {
+                        restored_kv_checkpoint_[static_cast<size_t>(pending.slot)] = cp_idx;
+                        restored_kv_tokens_[static_cast<size_t>(pending.slot)] = tokens;
+                        restored_kv_generation_[static_cast<size_t>(pending.slot)] = aux.gen;
+                    }
+                    event.status = PrefixStoreEvent::Status::saved;
+                    event.bytes = (b_.snapshots_[cp_idx].buf
+                        ? ggml_backend_buffer_get_size(b_.snapshots_[cp_idx].buf) : 0) +
+                        aux.tokens.capacity() * sizeof(int32_t);
+                }
             }
         }
     }
@@ -463,7 +1026,7 @@ void DeepSeek4BatchEngine::save_capture(PendingImage & pending) {
                      (unsigned long long)ticket.checkpoint.id, pending.slot, tokens, event.bytes,
                      event.elapsed_us / 1000.0);
     }
-    capture_events_[size_t(pending.slot)] = std::move(event);
+    capture_events_[static_cast<size_t>(pending.slot)] = std::move(event);
 }
 
 void DeepSeek4BatchEngine::report_captures(std::vector<PrefillOutput> & outputs) {
@@ -688,14 +1251,31 @@ void DeepSeek4BatchEngine::advance_pending_images(bool decoding, bool idle) {
         if (staged.done < staged.prefix) continue;
         if (!import_deepseek4_paged_slot(
                 *staged.staging, staged.prefix, b_.paged_cache_, uint32_t(pending.slot),
-                host_tables_.data() + size_t(pending.slot) * stride_, stride_, staged.error) &&
+                host_tables_.data() + size_t(pending.slot) * stride_, stride_, staged.error,
+                /*skip_blocks=*/pending.imported_blocks) &&
             staged.error.empty()) {
             staged.error = "staged image prefill could not be copied into the paged slot";
-        } else if (staged.error.empty() && !staged.captured_features.empty() && spec_active()) {
-            const int feat_row = b_.spec_drafter_->n_target_layers * b_.w_.n_embd;
-            if (feat_row > 0 && staged.captured_features.size() % (size_t) feat_row == 0) {
-                const int n_rows = (int) (staged.captured_features.size() / (size_t) feat_row);
-                append_slot_features(pending.slot, staged.captured_features.data(), n_rows);
+        } else if (staged.error.empty()) {
+            if (pending.restore_pin_index >= 0) {
+                const int pin_idx = pending.restore_pin_index;
+                const int pin_tok = pending.restore_pin_tokens;
+                const uint64_t pin_gen = pending.restore_pin_gen;
+                pending.restore_pin_index = -1;
+                pending.restore_pin_tokens = 0;
+                pending.restore_pin_gen = 0;
+                if (pin_idx < DeepSeek4Backend::PREFIX_SLOTS &&
+                    b_.snapshot_aux_[pin_idx].used &&
+                    b_.snapshot_aux_[pin_idx].gen == pin_gen &&
+                    !b_.snapshots_[pin_idx].state_only) {
+                    (void)pin_gpu_prefix(pin_idx, pending.slot, pin_tok);
+                }
+            }
+            if (!staged.captured_features.empty() && spec_active()) {
+                const int feat_row = b_.spec_drafter_->n_target_layers * b_.w_.n_embd;
+                if (feat_row > 0 && staged.captured_features.size() % (size_t) feat_row == 0) {
+                    const int n_rows = (int) (staged.captured_features.size() / (size_t) feat_row);
+                    append_slot_features(pending.slot, staged.captured_features.data(), n_rows);
+                }
             }
         }
         std::vector<float>().swap(staged.captured_features);
@@ -792,8 +1372,11 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
     for (const StepInput & input : inputs) {
         DecodeOutput out;
         out.slot = input.slot;
-        const BatchSlotManager::StepAppend append =
+        BatchSlotManager::StepAppend append =
             slots_.append_token(input.slot, input.token);
+        while (!append.ok && append.busy && evict_one_gpu_prefix()) {
+            append = slots_.append_token(input.slot, input.token);
+        }
         if (!append.ok) {
             out.failed = true;
             out.error = append.busy
@@ -853,7 +1436,11 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
         }
         const BatchSlot & before = slots_.slot(slice.slot);
         const int remaining = before.prompt_len - before.cur_pos;
-        const int n_rows = std::min(slice.max_tokens, remaining);
+        int n_rows = std::min(slice.max_tokens, remaining);
+        if (before.pending_capture.valid() &&
+            before.cur_pos < before.pending_capture.checkpoint.tokens) {
+            n_rows = std::min(n_rows, before.pending_capture.checkpoint.tokens - before.cur_pos);
+        }
         int first_new_block = -1;
         if (n_rows < 1 ||
             !slots_.append_prefill_into(
@@ -879,6 +1466,11 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
         staged_rollback.prefill(slice.slot, n_rows);
         const BatchSlot & slot = slots_.slot(slice.slot);
         const bool commit = slot.cur_pos == slot.prompt_len;
+        PrefixCaptureTicket lane_capture;
+        if (slot.pending_capture.valid() &&
+            slot.cur_pos == slot.pending_capture.checkpoint.tokens) {
+            lane_capture = slot.pending_capture;
+        }
         // One gathered lane per prompt row, in chronological order. Only the
         // chunk's last row can need logits.
         const int first = slot.cur_pos - n_rows;
@@ -888,7 +1480,7 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
             lane_slots.push_back(slice.slot);
         }
         prefill_lanes.push_back(
-            {slice.slot, (int) lane_tokens.size() - 1, commit});
+            {slice.slot, (int) lane_tokens.size() - 1, commit, lane_capture});
     }
 
     if (lane_tokens.empty()) {
@@ -1001,6 +1593,10 @@ BatchEngine::StepResult DeepSeek4BatchEngine::step(const StepPlan & plan) {
     for (const PrefillLane & prefill : prefill_lanes) {
         PrefillOutput out;
         out.slot = prefill.slot;
+        if (prefill.capture.valid()) {
+            slots_.slot(prefill.slot).pending_capture = {};
+            out.prefix_store = capture_slot_prefix(prefill.slot, prefill.capture);
+        }
         if (prefill.commit) {
             out.status = PrefillOutput::Status::completed;
             out.token = sample_lane(prefill.slot, prefill.lane);
@@ -1036,14 +1632,22 @@ bool DeepSeek4BatchEngine::reserve_decode(const StepPlan & plan) {
             })) {
         return false;
     }
-    if (slots_.reserve_decode(step_scratch_.reserve_growth)) return true;
+    bool ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+    while (!ok && evict_one_gpu_prefix()) {
+        ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+    }
+    if (ok) return true;
     if (spec_growth > 1) {
         if (!build_decode_reserve_growth(
                 plan, slots_, limits, b_.w_.n_vocab, step_scratch_,
                 [](size_t, const StepInput &) { return 1; })) {
             return false;
         }
-        return slots_.reserve_decode(step_scratch_.reserve_growth);
+        ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+        while (!ok && evict_one_gpu_prefix()) {
+            ok = slots_.reserve_decode(step_scratch_.reserve_growth);
+        }
+        return ok;
     }
     return false;
 }
@@ -1559,14 +2163,24 @@ bool DeepSeek4BatchEngine::restore_kv(int slot, std::string & error) {
         // Parked without a checkpoint: resume as an ordinary chunked prefill
         // over the folded history, which rebuilds paged KV and slot-local
         // state together — so it must be reset exactly as at admission.
-        if (!slots_.resume_recompute(slot)) return false;
+        bool ok = slots_.resume_recompute(slot);
+        while (!ok && evict_one_gpu_prefix()) {
+            ok = slots_.resume_recompute(slot);
+        }
+        if (!ok) return false;
         reset_deepseek4_paged_slot(b_.paged_cache_, (uint32_t)slot);
         reset_slot_spec(slot);
         std::fill_n(host_tables_.data() + (size_t)slot * stride_, stride_, -1);
         return true;
     }
     std::vector<int32_t> blocks;
-    if (!offload_.restore(slot, blocks, error)) return false;
+    bool ok = offload_.restore(slot, blocks, error);
+    // Only evict cached prefix pins when restore failed for pool capacity
+    // (offload_.restore leaves `error` empty on BlocksExhausted).
+    while (!ok && error.empty() && evict_one_gpu_prefix()) {
+        ok = offload_.restore(slot, blocks, error);
+    }
+    if (!ok) return false;
     if (blocks.size() > stride_) {
         error = "restored DeepSeek4 KV block table exceeds device capacity";
         return false;
@@ -1605,6 +2219,10 @@ bool DeepSeek4BatchEngine::evict_kv(int slot, int32_t pending_token,
         error = "slot history cannot be re-prefilled within the paged KV pool";
         return false;
     }
+    reset_restored_kv_slot(slot);
+    if (slot >= 0 && slot < slots_.slot_count()) {
+        slots_.slot(slot).pending_capture = {};
+    }
     offload_.discard(slot);
     return true;
 }
@@ -1626,8 +2244,16 @@ void DeepSeek4BatchEngine::retire(int slot) {
         // A capture not yet reported: the scheduler cancels its transaction
         // with the slot, so nothing will commit the payload it saved.
         PrefixStoreEvent & event = capture_events_[size_t(slot)];
-        if (event.status == PrefixStoreEvent::Status::saved) discard_prefix_store(event.ticket.checkpoint);
+        if (event.status == PrefixStoreEvent::Status::saved) {
+            const int cp_idx = checkpoint_index(event.ticket.checkpoint);
+            discard_prefix_store(event.ticket.checkpoint);
+            if (cp_idx >= 0) b_.snapshot_drop_displaced(cp_idx);
+        }
         event = {};
+    }
+    reset_restored_kv_slot(slot);
+    if (slot >= 0 && slot < slots_.slot_count()) {
+        slots_.slot(slot).pending_capture = {};
     }
     offload_.discard(slot);
     reset_slot_spec(slot);

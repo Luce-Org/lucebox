@@ -151,6 +151,8 @@ public:
     // serialize and rebind like the Qwen snapshots do.
     SnapshotRef snapshot_ref(int slot) const override;
     OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
@@ -268,6 +270,7 @@ private:
         bool used = false;
     };
     DeepSeek4Snapshot      snapshots_[PREFIX_SLOTS];
+    DeepSeek4Snapshot      displaced_snapshots_[PREFIX_SLOTS];
     SnapshotAux            snapshot_aux_[PREFIX_SLOTS];
     std::vector<float>     last_logits_;
     // Absolute cache position represented by last_logits_. A snapshot is

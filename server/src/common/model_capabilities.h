@@ -88,9 +88,9 @@ inline constexpr ArchCapabilities kArchCapabilities[] = {
     {"deepseek41", false, false, true,  false,  false,  false,  kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
     {"inkling2_loop", false, false, true,  false, false, true,  kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
     {"inkling2",   false, false, true,  false,  false,  true,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"muse_glimmer", true,  false, false, false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"muse-glimmer", true,  false, false, false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"nemochonk",  false, false, false, false,  false,  true,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
+    {"muse_glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
+    {"muse-glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
+    {"nemochonk",  false, false, true,  false,  false,  true,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
 };
 
 inline constexpr std::size_t kArchCount =
@@ -227,6 +227,10 @@ inline bool arch_is_deepseek4_family(const std::string & arch) {
 
 inline bool arch_is_inkling2_family(const std::string & arch) {
     return arch == "inkling2_loop" || arch == "inkling2";
+}
+
+inline bool arch_is_muse_glimmer_family(const std::string & arch) {
+    return arch == "muse_glimmer" || arch == "muse-glimmer";
 }
 
 inline bool arch_supports_layer_split(const std::string & arch) {

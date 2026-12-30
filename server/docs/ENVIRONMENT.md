@@ -179,6 +179,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 | `LUCE_MULTI_MODEL_GRAPHS` | unset | =1 keeps GPU graph capture on when one process serves several model blocks (`--load-balancing`). By default the server sets `GGML_CUDA_DISABLE_GRAPHS=1` there, because concurrent captures from different model workers invalidate each other. |
 | `LUCE_PC_DEEP_FIRST_MIN` | 4096 | KILL SWITCH (burn-in): tail length, in tokens past a short system/tools head, at which a tool request's first turn is snapshotted whole instead of at the head, so the first follow-up only prefills the new turn. =0 keeps the head pin. Not applied when a forced pin is still ahead of the restored prefix or the whole prompt cannot fit the resident budget. |
 | `LUCE_PC_DEEP_FIRST_MAX_HEAD` | 2048 | Longest system/tools head (tokens) that gives up its own pin for the whole-prompt snapshot above; longer heads keep the head pin. |
+| `LUCE_PC_MIN_CAPTURE_TOKENS` | 512 (0 in embedded `HttpServer` unless configured) | Minimum captured prefix length (tokens) required before an unforced inline prefix snapshot is captured. `0` disables the floor; explicit forced pins bypass it. |
 | `LUCE_KVFLASH_PREFILL_RESELECT` | 5 with `--kvflash` on qwen35, else 0 | Recall mode of the KVFlash pool. `0` off (recency pool only); `5` reselects by the PFlash v3 drafter scorer (requires `--prefill-drafter` and PFlash v3 assets). Standalone modes 1–4 are retired. Disabled by `--kvflash-policy lru` or tensor parallelism. |
 | `LUCE_KVFLASH_RECALL_BLOCKS` | 6 with `--kvflash` on qwen35, else 0 | Recall budget in 10-chunk blocks (10 x N chunks) kept beside the newest chunks; `LUCE_KVFLASH_SELECT_UNIT` sets the size of each picked unit (default unit 2). A pool too small for the preamble pins, recall, and turn runs as a recency pool (logged). |
 | `LUCE_KVFLASH_SELECT_UNIT` | 2 with `--kvflash` on qwen35, else 10 | Chunks per recall unit; total recall budget stays 10 x `LUCE_KVFLASH_RECALL_BLOCKS` chunks. |
@@ -531,6 +532,7 @@ switches are documented in [PFlash configuration](PFLASH_CONFIGURATION.md).
 - `LUCE_MMVQ_MAX_NCOLS` - deepseek4_backend.cpp
 - `LUCE_PC_DEEP_FIRST_MAX_HEAD` - prefix_cache.cpp
 - `LUCE_PC_DEEP_FIRST_MIN` - prefix_cache.cpp
+- `LUCE_PC_MIN_CAPTURE_TOKENS` - http_server.cpp
 - `LUCE_QK_FUSE_LAYERS` - laguna_target_graph.cpp
 - `LUCE_QK_FUSE_MODE` - laguna_target_graph.cpp
 - `TMPDIR` - backend_ipc.cpp, moe_expert_compute_ipc.cpp

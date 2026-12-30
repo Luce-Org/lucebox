@@ -6,6 +6,66 @@
 
 namespace luce::common {
 
+int select_idle_slot(const IdleSlotCandidate * candidates,
+                     int count,
+                     const std::vector<int32_t> & prompt,
+                     int restore_tokens) {
+    if (!candidates || count <= 0) return -1;
+
+    const bool can_reuse =
+        restore_tokens > 0 && static_cast<size_t>(restore_tokens) < prompt.size();
+    const size_t restore_len = can_reuse ? static_cast<size_t>(restore_tokens) : 0;
+
+    int best_exact = -1;
+    uint64_t best_exact_seq = 0;
+    int best_kv = -1;
+    size_t best_kv_lcp = 0;
+    uint64_t best_kv_seq = 0;
+    int first_empty = -1;
+    int best_lru = -1;
+    uint64_t best_lru_seq = 0;
+
+    for (int i = 0; i < count; ++i) {
+        const IdleSlotCandidate & cand = candidates[i];
+        if (cand.occupied) continue;
+
+        const bool is_empty = !cand.committed_tokens || cand.committed_tokens->empty();
+        if (is_empty) {
+            if (first_empty < 0) first_empty = i;
+        } else if (can_reuse) {
+            const std::vector<int32_t> & tok = *cand.committed_tokens;
+            const size_t max_lcp = std::min(prompt.size() - 1, tok.size());
+            size_t lcp = 0;
+            while (lcp < max_lcp && tok[lcp] == prompt[lcp]) {
+                ++lcp;
+            }
+            if (tok.size() == restore_len && lcp == tok.size()) {
+                if (best_exact < 0 || cand.last_used_seq < best_exact_seq) {
+                    best_exact = i;
+                    best_exact_seq = cand.last_used_seq;
+                }
+            } else if (lcp >= restore_len) {
+                if (best_kv < 0 || lcp > best_kv_lcp ||
+                    (lcp == best_kv_lcp && cand.last_used_seq < best_kv_seq)) {
+                    best_kv = i;
+                    best_kv_lcp = lcp;
+                    best_kv_seq = cand.last_used_seq;
+                }
+            }
+        }
+
+        if (best_lru < 0 || cand.last_used_seq < best_lru_seq) {
+            best_lru = i;
+            best_lru_seq = cand.last_used_seq;
+        }
+    }
+
+    if (best_exact >= 0) return best_exact;
+    if (best_kv >= 0) return best_kv;
+    if (first_empty >= 0) return first_empty;
+    return best_lru;
+}
+
 BatchSlotManager::BatchSlotManager(PagedKvPool & pool, int max_ctx)
     : owned_kv_(std::make_unique<PoolSlotKv>(pool)), pool_(&pool), kv_(*owned_kv_), max_ctx_(max_ctx) {
     slots_.assign(pool.max_sequences(), BatchSlot{});
@@ -104,7 +164,8 @@ bool BatchSlotManager::has_prefill_prompt_at_least(int tokens) const {
 
 BatchEngine::AdmitResult BatchSlotManager::admit(
         uint64_t request_id, const std::vector<int32_t> & prompt,
-        const SamplerCfg & sampler, uint32_t pre_shared_blocks) {
+        const SamplerCfg & sampler, uint32_t pre_shared_blocks,
+        int preferred_slot) {
     using AdmitStatus = BatchEngine::AdmitResult::Status;
     BatchEngine::AdmitResult r;
     // Parked requests already own a response and must resume before new
@@ -143,8 +204,13 @@ BatchEngine::AdmitResult BatchSlotManager::admit(
     }
 
     int slot = -1;
-    for (int i = 0; i < (int)slots_.size(); i++) {
-        if (!slots_[(size_t)i].active()) { slot = i; break; }
+    if (preferred_slot >= 0 && preferred_slot < (int)slots_.size() &&
+        !slots_[(size_t)preferred_slot].active()) {
+        slot = preferred_slot;
+    } else {
+        for (int i = 0; i < (int)slots_.size(); i++) {
+            if (!slots_[(size_t)i].active()) { slot = i; break; }
+        }
     }
     if (slot < 0) {
         r.status = AdmitStatus::busy;

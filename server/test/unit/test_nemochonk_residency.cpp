@@ -249,8 +249,9 @@ TEST_CASE(NemochonkResidencyFixture, cpu_cache_snapshot_roundtrip_across_release
     const size_t est = nemochonk_snapshot_bytes_estimate(cache, 10);
     CHECK(est > 0);
 
+    cache.cur_pos = 10;
     NemochonkSnapshot snap;
-    CHECK(save_nemochonk_snapshot(cpu, cache, snap, 10, 7, logits));
+    CHECK(save_nemochonk_snapshot(cache, cpu, snap, logits.data(), (int) logits.size(), 7));
     CHECK(snap.ctx != nullptr);
     CHECK(snap.buf != nullptr);
     CHECK(snap.cur_pos == 10);
@@ -271,15 +272,15 @@ TEST_CASE(NemochonkResidencyFixture, cpu_cache_snapshot_roundtrip_across_release
     CHECK(cache.cur_pos == 0);
 
     CHECK(nemochonk_snapshot_bytes_estimate(cache, 10) == 0);
-    CHECK(!restore_nemochonk_snapshot(cache, snap));
+    CHECK(!restore_nemochonk_snapshot(snap, cache));
     NemochonkSnapshot adopted;
-    CHECK(!adopt_nemochonk_snapshot(snap.ctx, snap.buf, 10, 7, cache, adopted));
+    CHECK(!adopt_nemochonk_snapshot(cache, snap.ctx, snap.buf, 10, 7, adopted));
     CHECK(adopted.ctx == nullptr);
     CHECK(adopted.buf == nullptr);
 
     // Recreate cache and restore bit-exact contents.
     CHECK(create_nemochonk_cache(cpu, w, 256, cache));
-    CHECK(restore_nemochonk_snapshot(cache, snap));
+    CHECK(restore_nemochonk_snapshot(snap, cache));
     CHECK(cache.cur_pos == 10);
     CHECK(read_tensor_bytes(cache.k[0]) == k_exp);
     CHECK(read_tensor_bytes(cache.v[0]) == v_exp);
@@ -293,7 +294,7 @@ TEST_CASE(NemochonkResidencyFixture, cpu_cache_snapshot_roundtrip_across_release
     snap.ctx = nullptr;
     snap.buf = nullptr;
     free_nemochonk_snapshot(snap);
-    CHECK(adopt_nemochonk_snapshot(raw_ctx, raw_buf, 10, 7, cache, adopted));
+    CHECK(adopt_nemochonk_snapshot(cache, raw_ctx, raw_buf, 10, 7, adopted));
     CHECK(adopted.cur_pos == 10);
     CHECK(adopted.last_tok == 7);
     CHECK(adopted.logits == logits);

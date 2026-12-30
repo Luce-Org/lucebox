@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace luce::common {
@@ -100,6 +101,10 @@ public:
     std::optional<SharedPrefixPin> remove(const std::string & id);
     // Drop the pins without a hit for unpin_after seconds (as remove()).
     std::vector<SharedPrefixPin> expire();
+    // Remove every file whose path is in `deleted_paths`, dropping any pin
+    // left with no files. Saves immediately if anything changed. Returns true
+    // if any pin was modified or removed.
+    bool prune_files(const std::unordered_set<std::string> & deleted_paths);
     // Most recently hit first.
     std::vector<SharedPrefixPin> list() const;
     size_t size() const;

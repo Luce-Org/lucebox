@@ -2,6 +2,7 @@
 #include "nemochonk_cache.h"
 
 #include "common/parallel_upload.h"
+#include "common/pinned_transfer.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
@@ -12,11 +13,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 namespace luce::common {
 
 namespace {
+
+constexpr int32_t kSnapMetaVersion = 1;
+constexpr int64_t kSnapMetaElems = 7;
 
 bool same_tensor_layout(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a || !b) return false;
@@ -25,6 +30,21 @@ bool same_tensor_layout(const ggml_tensor * a, const ggml_tensor * b) {
         if (a->ne[d] != b->ne[d]) return false;
         if (a->nb[d] != b->nb[d]) return false;
     }
+    return true;
+}
+
+bool same_row_layout(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) return false;
+    if (a->type != b->type) return false;
+    if (a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3]) return false;
+    if (a->nb[0] != b->nb[0] || a->nb[1] != b->nb[1]) return false;
+    return true;
+}
+
+bool is_f32_col_vec(const ggml_tensor * t, int64_t expected_rows) {
+    if (!t || t->type != GGML_TYPE_F32) return false;
+    if (t->ne[0] != 1 || t->ne[1] != expected_rows || t->ne[2] != 1 || t->ne[3] != 1) return false;
+    if (t->nb[0] != sizeof(float) || t->nb[1] != sizeof(float)) return false;
     return true;
 }
 
@@ -39,11 +59,112 @@ bool parse_layer_name(const char * name, const char * prefix, int & il) {
     return true;
 }
 
-// Validate that a snapshot matches the live cache's per-layer kinds and exact
-// tensor types/shapes/layouts.
-bool snapshot_matches_cache(const NemochonkCache & cache,
-                            const NemochonkSnapshot & snap,
-                            const char ** why) {
+size_t snapshot_tensor_count(const NemochonkCache & cache) {
+    size_t n = 2;  // snap_logits + snap_meta
+    for (int il = 0; il < cache.n_layer; ++il) {
+        if (il < (int) cache.k.size() && cache.k[il]) n += 3;
+        else if (il < (int) cache.state.size() && cache.state[il]) n += 2;
+    }
+    if (cache.mtp_k) n += 4;
+    return n;
+}
+
+// Declares the disk-layout-invariant compact tensor set inside `ctx`.
+bool declare_snapshot_tensors(ggml_context * ctx,
+                              const NemochonkCache & cache,
+                              int kv_rows,
+                              int mtp_rows,
+                              size_t logits_elems,
+                              size_t pending_h_elems,
+                              NemochonkSnapshot & out) {
+    const int n_layer = cache.n_layer;
+    if (!ctx || n_layer <= 0) return false;
+    if ((int) cache.k.size() != n_layer || (int) cache.v.size() != n_layer ||
+        (int) cache.indexer_k.size() != n_layer || (int) cache.state.size() != n_layer ||
+        (int) cache.conv.size() != n_layer) {
+        return false;
+    }
+    const bool cache_has_mtp = cache.mtp_k != nullptr;
+    if (cache_has_mtp && (!cache.mtp_v || !cache.mtp_indexer_k)) return false;
+
+    out.k.assign(n_layer, nullptr);
+    out.v.assign(n_layer, nullptr);
+    out.indexer_k.assign(n_layer, nullptr);
+    out.state.assign(n_layer, nullptr);
+    out.conv.assign(n_layer, nullptr);
+
+    const int64_t kv_alloc = std::max<int64_t>(1, kv_rows);
+    for (int il = 0; il < n_layer; ++il) {
+        char name[64];
+        if (cache.k[il]) {
+            if (!cache.v[il] || !cache.indexer_k[il] || cache.state[il] || cache.conv[il]) {
+                return false;
+            }
+            out.k[il] = ggml_new_tensor_3d(ctx, cache.k[il]->type,
+                                           cache.k[il]->ne[0], kv_alloc, cache.k[il]->ne[2]);
+            out.v[il] = ggml_new_tensor_3d(ctx, cache.v[il]->type,
+                                           cache.v[il]->ne[0], kv_alloc, cache.v[il]->ne[2]);
+            out.indexer_k[il] = ggml_new_tensor_2d(ctx, cache.indexer_k[il]->type,
+                                                   cache.indexer_k[il]->ne[0], kv_alloc);
+            if (!out.k[il] || !out.v[il] || !out.indexer_k[il]) return false;
+            std::snprintf(name, sizeof(name), "snap_k_%03d", il);
+            ggml_set_name(out.k[il], name);
+            std::snprintf(name, sizeof(name), "snap_v_%03d", il);
+            ggml_set_name(out.v[il], name);
+            std::snprintf(name, sizeof(name), "snap_idx_%03d", il);
+            ggml_set_name(out.indexer_k[il], name);
+        } else if (cache.state[il]) {
+            if (!cache.conv[il] || cache.v[il] || cache.indexer_k[il]) {
+                return false;
+            }
+            out.state[il] = ggml_new_tensor_3d(ctx, cache.state[il]->type,
+                                               cache.state[il]->ne[0],
+                                               cache.state[il]->ne[1],
+                                               cache.state[il]->ne[2]);
+            out.conv[il] = ggml_new_tensor_2d(ctx, cache.conv[il]->type,
+                                              cache.conv[il]->ne[0],
+                                              cache.conv[il]->ne[1]);
+            if (!out.state[il] || !out.conv[il]) return false;
+            std::snprintf(name, sizeof(name), "snap_state_%03d", il);
+            ggml_set_name(out.state[il], name);
+            std::snprintf(name, sizeof(name), "snap_conv_%03d", il);
+            ggml_set_name(out.conv[il], name);
+        } else {
+            return false;
+        }
+    }
+
+    if (cache_has_mtp) {
+        const int64_t mtp_alloc = std::max<int64_t>(1, mtp_rows);
+        out.mtp_k_snap = ggml_new_tensor_3d(ctx, cache.mtp_k->type,
+                                            cache.mtp_k->ne[0], mtp_alloc, cache.mtp_k->ne[2]);
+        out.mtp_v_snap = ggml_new_tensor_3d(ctx, cache.mtp_v->type,
+                                            cache.mtp_v->ne[0], mtp_alloc, cache.mtp_v->ne[2]);
+        out.mtp_idx_snap = ggml_new_tensor_2d(ctx, cache.mtp_indexer_k->type,
+                                              cache.mtp_indexer_k->ne[0], mtp_alloc);
+        out.pending_h_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1,
+                                                std::max<int64_t>(1, (int64_t) pending_h_elems));
+        if (!out.mtp_k_snap || !out.mtp_v_snap || !out.mtp_idx_snap || !out.pending_h_snap) {
+            return false;
+        }
+        ggml_set_name(out.mtp_k_snap, "snap_mtp_k");
+        ggml_set_name(out.mtp_v_snap, "snap_mtp_v");
+        ggml_set_name(out.mtp_idx_snap, "snap_mtp_idx");
+        ggml_set_name(out.pending_h_snap, "snap_pending_h");
+    }
+
+    out.logits_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1,
+                                         std::max<int64_t>(1, (int64_t) logits_elems));
+    out.meta_snap = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kSnapMetaElems);
+    if (!out.logits_snap || !out.meta_snap) return false;
+    ggml_set_name(out.logits_snap, "snap_logits");
+    ggml_set_name(out.meta_snap, "snap_meta");
+    return true;
+}
+
+bool validate_state_matches_cache(const NemochonkCache & cache,
+                                  const NemochonkSnapshot & snap,
+                                  const char ** why) {
     if (!cache.ctx || !cache.buf || cache.n_layer <= 0 ||
         cache.k.size() != (size_t) cache.n_layer ||
         cache.v.size() != (size_t) cache.n_layer ||
@@ -55,38 +176,17 @@ bool snapshot_matches_cache(const NemochonkCache & cache,
     }
     const int n_layer = cache.n_layer;
     if (!snap.ctx || !snap.buf) { if (why) *why = "missing context or buffer"; return false; }
-    if ((int) snap.k.size() != n_layer || (int) snap.v.size() != n_layer ||
-        (int) snap.indexer_k.size() != n_layer || (int) snap.state.size() != n_layer ||
-        (int) snap.conv.size() != n_layer) {
-        if (why) *why = "layer vector size";
+    if ((int) snap.state.size() != n_layer || (int) snap.conv.size() != n_layer) {
+        if (why) *why = "state layer vector size";
         return false;
     }
     for (int il = 0; il < n_layer; ++il) {
         const bool live_attn = cache.k[il] != nullptr;
         const bool live_recr = cache.state[il] != nullptr;
         if (live_attn == live_recr) { if (why) *why = "live cache layer kind"; return false; }
-        if (live_attn) {
-            if (!snap.k[il] || !snap.v[il] || !snap.indexer_k[il]) {
-                if (why) *why = "missing attention tensors";
-                return false;
-            }
-            if (snap.state[il] || snap.conv[il]) {
-                if (why) *why = "recurrent tensors on attention layer";
-                return false;
-            }
-            if (!same_tensor_layout(snap.k[il], cache.k[il]) ||
-                !same_tensor_layout(snap.v[il], cache.v[il]) ||
-                !same_tensor_layout(snap.indexer_k[il], cache.indexer_k[il])) {
-                if (why) *why = "attention tensor type/shape";
-                return false;
-            }
-        } else {
+        if (live_recr) {
             if (!snap.state[il] || !snap.conv[il]) {
                 if (why) *why = "missing recurrent tensors";
-                return false;
-            }
-            if (snap.k[il] || snap.v[il] || snap.indexer_k[il]) {
-                if (why) *why = "attention tensors on recurrent layer";
                 return false;
             }
             if (!same_tensor_layout(snap.state[il], cache.state[il]) ||
@@ -96,19 +196,147 @@ bool snapshot_matches_cache(const NemochonkCache & cache,
             }
         }
     }
-    if (snap.logits_tensor) {
-        if (cache.n_vocab <= 0 || snap.logits_tensor->type != GGML_TYPE_F32 ||
-            snap.logits_tensor->ne[0] != cache.n_vocab || snap.logits_tensor->ne[1] != 1 ||
-            snap.logits_tensor->ne[2] != 1 || snap.logits_tensor->ne[3] != 1) {
-            if (why) *why = "logits tensor type/shape";
+    return true;
+}
+
+bool validate_kv_matches_cache(const NemochonkCache & cache,
+                               const NemochonkSnapshot & src,
+                               int rows,
+                               const char ** why) {
+    const int n_layer = cache.n_layer;
+    if (rows < 0 || n_layer <= 0) { if (why) *why = "invalid kv rows"; return false; }
+    if (!src.ctx || !src.buf || src.state_only || src.cur_pos < rows) {
+        if (why) *why = "invalid kv source";
+        return false;
+    }
+    if ((int) src.k.size() != n_layer || (int) src.v.size() != n_layer ||
+        (int) src.indexer_k.size() != n_layer) {
+        if (why) *why = "kv layer vector size";
+        return false;
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        if (!cache.k[il]) continue;
+        if (!src.k[il] || !src.v[il] || !src.indexer_k[il]) {
+            if (why) *why = "missing attention tensors";
+            return false;
+        }
+        if (!same_row_layout(src.k[il], cache.k[il]) ||
+            !same_row_layout(src.v[il], cache.v[il]) ||
+            !same_row_layout(src.indexer_k[il], cache.indexer_k[il])) {
+            if (why) *why = "attention tensor type/shape";
+            return false;
+        }
+        if (src.k[il]->ne[1] < rows || src.v[il]->ne[1] < rows ||
+            src.indexer_k[il]->ne[1] < rows ||
+            cache.k[il]->ne[1] < rows || cache.v[il]->ne[1] < rows ||
+            cache.indexer_k[il]->ne[1] < rows) {
+            if (why) *why = "attention tensor row count";
             return false;
         }
     }
-    if (!snap.logits.empty() && (int) snap.logits.size() != cache.n_vocab) {
-        if (why) *why = "logits size";
-        return false;
-    }
     return true;
+}
+
+void copy_rows_d2h(const ggml_tensor * src,
+                   ggml_tensor * dst,
+                   int rows,
+                   const ggml_tensor * base_t,
+                   int base_rows,
+                   bool dst_is_host,
+                   PinnedTransfer::Scope * xfer,
+                   std::vector<uint8_t> & scratch) {
+    if (rows <= 0) return;
+    const size_t row_bytes = (size_t) rows * (size_t) src->nb[1];
+    const bool use_base = dst_is_host && base_t && base_t->data && base_rows > 0 &&
+                          base_rows <= rows && base_rows <= base_t->ne[1] &&
+                          same_row_layout(base_t, src);
+    const size_t base_bytes = use_base ? (size_t) base_rows * (size_t) src->nb[1] : 0;
+
+    for (int64_t z = 0; z < src->ne[2]; ++z) {
+        const size_t src_z = (size_t) z * (size_t) src->nb[2];
+        const size_t dst_z = (size_t) z * (size_t) dst->nb[2];
+        if (dst_is_host && dst->data) {
+            uint8_t * dst_ptr = static_cast<uint8_t *>(dst->data) + dst_z;
+            size_t copied = 0;
+            if (use_base) {
+                const uint8_t * base_ptr =
+                    static_cast<const uint8_t *>(base_t->data) + (size_t) z * (size_t) base_t->nb[2];
+                std::memcpy(dst_ptr, base_ptr, base_bytes);
+                copied = base_bytes;
+            }
+            if (copied < row_bytes) {
+                if (xfer) {
+                    xfer->d2h(src, src_z + copied, dst_ptr + copied, row_bytes - copied);
+                } else {
+                    ggml_backend_tensor_get(src, dst_ptr + copied, src_z + copied, row_bytes - copied);
+                }
+            }
+        } else {
+            if (scratch.size() < row_bytes) scratch.resize(row_bytes);
+            ggml_backend_tensor_get(src, scratch.data(), src_z, row_bytes);
+            ggml_backend_tensor_set(dst, scratch.data(), dst_z, row_bytes);
+        }
+    }
+}
+
+void copy_rows_h2d(const ggml_tensor * src,
+                   ggml_tensor * dst,
+                   int rows,
+                   bool src_is_host,
+                   PinnedTransfer::Scope * xfer,
+                   std::vector<uint8_t> & scratch) {
+    if (rows <= 0) return;
+    const size_t row_bytes = (size_t) rows * (size_t) dst->nb[1];
+    for (int64_t z = 0; z < dst->ne[2]; ++z) {
+        const size_t src_z = (size_t) z * (size_t) src->nb[2];
+        const size_t dst_z = (size_t) z * (size_t) dst->nb[2];
+        if (src_is_host && src->data) {
+            const uint8_t * src_ptr = static_cast<const uint8_t *>(src->data) + src_z;
+            if (xfer) {
+                xfer->h2d(dst, dst_z, src_ptr, row_bytes);
+            } else {
+                ggml_backend_tensor_set(dst, src_ptr, dst_z, row_bytes);
+            }
+        } else {
+            if (scratch.size() < row_bytes) scratch.resize(row_bytes);
+            ggml_backend_tensor_get(src, scratch.data(), src_z, row_bytes);
+            ggml_backend_tensor_set(dst, scratch.data(), dst_z, row_bytes);
+        }
+    }
+}
+
+void copy_full_d2h(const ggml_tensor * src,
+                   ggml_tensor * dst,
+                   bool dst_is_host,
+                   PinnedTransfer::Scope * xfer) {
+    const size_t bytes = ggml_nbytes(src);
+    if (bytes == 0) return;
+    if (dst_is_host && dst->data) {
+        if (xfer) {
+            xfer->d2h(src, 0, dst->data, bytes);
+        } else {
+            ggml_backend_tensor_get(src, dst->data, 0, bytes);
+        }
+    } else {
+        ggml_backend_tensor_copy(const_cast<ggml_tensor *>(src), dst);
+    }
+}
+
+void copy_full_h2d(const ggml_tensor * src,
+                   ggml_tensor * dst,
+                   bool src_is_host,
+                   PinnedTransfer::Scope * xfer) {
+    const size_t bytes = ggml_nbytes(dst);
+    if (bytes == 0) return;
+    if (src_is_host && src->data) {
+        if (xfer) {
+            xfer->h2d(dst, 0, src->data, bytes);
+        } else {
+            ggml_backend_tensor_set(dst, src->data, 0, bytes);
+        }
+    } else {
+        ggml_backend_tensor_copy(const_cast<ggml_tensor *>(src), dst);
+    }
 }
 
 }  // namespace
@@ -183,6 +411,8 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.mtp_indexer_k = nullptr;
     out.mtp_max_ctx = 0;
     out.mtp_max_ctx_pad = 0;
+    out.mtp_cur_pos = 0;
+    out.last_tok = -1;
     if (w.mtp.present) {
         const int cap = std::min(pad, (NEMOCHONK_MTP_CACHE_TOKENS / 256) * 256);
         if (cap > 0) {
@@ -244,10 +474,13 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.max_ctx = max_ctx;
     out.max_ctx_pad = pad;
     out.cur_pos = 0;
+    out.mtp_cur_pos = 0;
+    out.last_tok = -1;
     out.n_layer = n_layer;
     out.n_attn = count_attn;
     out.n_recr = count_recr;
     out.n_vocab = w.n_vocab;
+    out.n_embd = w.n_embd;
     return true;
 }
 
@@ -298,6 +531,8 @@ void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     c.state.clear(); c.conv.clear();
     c.mtp_k = nullptr; c.mtp_v = nullptr; c.mtp_indexer_k = nullptr;
     c.mtp_max_ctx = 0; c.mtp_max_ctx_pad = 0;
+    c.mtp_cur_pos = 0;
+    c.last_tok = -1;
     c.spec_slot0 = nullptr;
     c.spec_log.clear(); c.spec_conv.clear(); c.spec_conv_rows.clear();
     c.verify_rollback_ok = false;
@@ -311,142 +546,509 @@ void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     c.cur_pos = 0;
 }
 
-size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int tokens) {
-    if (tokens <= 0 || cache.max_ctx <= 0 || cache.n_layer <= 0 || !cache.ctx) return 0;
-    // Snapshots keep the full padded cache tensors, so the cost is the same at
-    // any positive position. Pad each tensor to a conservative alignment margin
-    // to match the CPU buffer allocation closely enough for budget planning.
-    const size_t align = 64;
-    const auto padded = [align](size_t n) { return (n + align - 1) / align * align; };
+size_t nemochonk_snapshot_actual_bytes(const NemochonkSnapshot & s) {
+    return (s.buf ? ggml_backend_buffer_get_size(s.buf) : 0) +
+           (s.logits.capacity() + s.pending_h.capacity()) * sizeof(float) +
+           s.tokens.capacity() * sizeof(int32_t);
+}
+
+size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int tokens,
+                                         bool state_only) {
+    if (tokens < 0 || cache.max_ctx <= 0 || cache.n_layer <= 0 || !cache.ctx) return 0;
+    const int clamped_tokens = std::min(tokens, cache.max_ctx);
+    const int kv_rows = state_only ? 0 : clamped_tokens;
+    const int mtp_rows = (cache.mtp_k && !state_only)
+                             ? std::min(clamped_tokens, cache.mtp_max_ctx)
+                             : 0;
+    const size_t pending_h_elems = (cache.mtp_k && cache.n_embd > 0) ? (size_t) cache.n_embd : 0;
+    const size_t logits_elems = (!state_only && cache.n_vocab > 0) ? (size_t) cache.n_vocab : 0;
+    const size_t n_tensors = snapshot_tensor_count(cache);
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return 0;
+    NemochonkSnapshot layout;
     size_t bytes = 0;
-    for (int il = 0; il < cache.n_layer; ++il) {
-        if (cache.k[il]) {
-            bytes += padded(ggml_nbytes(cache.k[il]));
-            bytes += padded(ggml_nbytes(cache.v[il]));
-            bytes += padded(ggml_nbytes(cache.indexer_k[il]));
-        }
-        if (cache.state[il]) {
-            bytes += padded(ggml_nbytes(cache.state[il]));
-            bytes += padded(ggml_nbytes(cache.conv[il]));
-        }
+    if (declare_snapshot_tensors(ctx, cache, kv_rows, mtp_rows, logits_elems, pending_h_elems, layout)) {
+        bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(
+            ctx, ggml_backend_cpu_buffer_type());
     }
-    if (cache.n_vocab > 0) {
-        bytes += padded((size_t) cache.n_vocab * sizeof(float));
-    }
+    ggml_free(ctx);
+    if (bytes == 0) return 0;
+    bytes += (logits_elems + pending_h_elems) * sizeof(float) +
+             (size_t) clamped_tokens * sizeof(int32_t);
     return bytes;
 }
 
-bool save_nemochonk_snapshot(ggml_backend_t snap_backend, const NemochonkCache & cache,
-                             NemochonkSnapshot & snap, int cur_pos, int32_t last_tok,
-                             const std::vector<float> & logits) {
+bool save_nemochonk_snapshot(const NemochonkCache & cache,
+                             ggml_backend_t snap_backend,
+                             NemochonkSnapshot & out,
+                             const float * logits,
+                             int n_vocab,
+                             int last_tok,
+                             const NemochonkSnapshot * base_snap,
+                             PinnedTransfer * transfer,
+                             const std::vector<float> * pending_h,
+                             bool capture_mtp,
+                             bool state_only) {
     if (!snap_backend || !cache.ctx || !cache.buf || cache.n_layer <= 0) return false;
+    const int cur_pos = cache.cur_pos;
     if (cur_pos < 0 || cur_pos > cache.max_ctx) return false;
+    if (n_vocab < 0) return false;
+    const bool has_logits = logits != nullptr && n_vocab > 0;
+    if (has_logits && cache.n_vocab > 0 && n_vocab != cache.n_vocab) return false;
 
-    // Allocate and fill a fresh snapshot before touching the destination slot:
-    // a failure leaves the existing snapshot intact.
+    const bool cache_has_mtp = cache.mtp_k != nullptr;
+    if (cache_has_mtp && (!cache.mtp_v || !cache.mtp_indexer_k)) return false;
+
+    int mtp_tokens = 0;
+    bool has_mtp = false;
+    if (capture_mtp && cache_has_mtp) {
+        mtp_tokens = (cache.mtp_cur_pos == cur_pos && cache.mtp_cur_pos <= cache.mtp_max_ctx)
+                         ? cache.mtp_cur_pos
+                         : 0;
+        has_mtp = (mtp_tokens > 0);
+    }
+
+    const bool has_pending_h = has_mtp && pending_h != nullptr && !pending_h->empty();
+    if (has_pending_h && pending_h->size() > (size_t) INT_MAX) return false;
+    const size_t pending_h_elems = has_pending_h ? pending_h->size() : 0;
+    const size_t logits_elems = has_logits ? (size_t) n_vocab : 0;
+
+    const int kv_rows = state_only ? 0 : cur_pos;
+    const int mtp_rows = (has_mtp && !state_only) ? mtp_tokens : 0;
+
     const int n_layer = cache.n_layer;
-    const bool with_logits = !logits.empty() && (int) logits.size() == cache.n_vocab;
-    const size_t n_tensors = (size_t) cache.n_attn * 3 + (size_t) cache.n_recr * 2 +
-                             (with_logits ? 1u : 0u);
+    // Validate all layer and MTP row bounds before allocating tmp.buf or
+    // starting async PinnedTransfer D2H copies.
+    for (int il = 0; il < n_layer; ++il) {
+        if (cache.k[il] && kv_rows > 0) {
+            if (!cache.v[il] || !cache.indexer_k[il] ||
+                kv_rows > cache.k[il]->ne[1] ||
+                kv_rows > cache.v[il]->ne[1] ||
+                kv_rows > cache.indexer_k[il]->ne[1]) {
+                return false;
+            }
+        }
+    }
+    if (cache_has_mtp && mtp_rows > 0) {
+        if (mtp_rows > cache.mtp_k->ne[1] ||
+            mtp_rows > cache.mtp_v->ne[1] ||
+            mtp_rows > cache.mtp_indexer_k->ne[1]) {
+            return false;
+        }
+    }
+    const size_t n_tensors = snapshot_tensor_count(cache);
     NemochonkSnapshot tmp;
     ggml_init_params ip{};
     ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
     ip.no_alloc = true;
     tmp.ctx = ggml_init(ip);
     if (!tmp.ctx) return false;
-    auto fail_ctx = [&]() {
-        ggml_free(tmp.ctx);
-        tmp.ctx = nullptr;
+    if (!declare_snapshot_tensors(tmp.ctx, cache, kv_rows, mtp_rows,
+                                  logits_elems, pending_h_elems, tmp)) {
+        free_nemochonk_snapshot(tmp);
         return false;
-    };
-
-    tmp.k.assign(n_layer, nullptr);
-    tmp.v.assign(n_layer, nullptr);
-    tmp.indexer_k.assign(n_layer, nullptr);
-    tmp.state.assign(n_layer, nullptr);
-    tmp.conv.assign(n_layer, nullptr);
-
-    for (int il = 0; il < n_layer; ++il) {
-        char name[64];
-        if (cache.k[il]) {
-            tmp.k[il] = ggml_dup_tensor(tmp.ctx, cache.k[il]);
-            tmp.v[il] = ggml_dup_tensor(tmp.ctx, cache.v[il]);
-            tmp.indexer_k[il] = ggml_dup_tensor(tmp.ctx, cache.indexer_k[il]);
-            if (!tmp.k[il] || !tmp.v[il] || !tmp.indexer_k[il]) return fail_ctx();
-            std::snprintf(name, sizeof(name), "snap_k_%03d", il);
-            ggml_set_name(tmp.k[il], name);
-            std::snprintf(name, sizeof(name), "snap_v_%03d", il);
-            ggml_set_name(tmp.v[il], name);
-            std::snprintf(name, sizeof(name), "snap_idx_%03d", il);
-            ggml_set_name(tmp.indexer_k[il], name);
-        } else if (cache.state[il]) {
-            tmp.state[il] = ggml_dup_tensor(tmp.ctx, cache.state[il]);
-            tmp.conv[il] = ggml_dup_tensor(tmp.ctx, cache.conv[il]);
-            if (!tmp.state[il] || !tmp.conv[il]) return fail_ctx();
-            std::snprintf(name, sizeof(name), "snap_state_%03d", il);
-            ggml_set_name(tmp.state[il], name);
-            std::snprintf(name, sizeof(name), "snap_conv_%03d", il);
-            ggml_set_name(tmp.conv[il], name);
-        } else {
-            return fail_ctx();
-        }
-    }
-    if (with_logits) {
-        tmp.logits_tensor = ggml_new_tensor_1d(tmp.ctx, GGML_TYPE_F32, cache.n_vocab);
-        if (!tmp.logits_tensor) return fail_ctx();
-        ggml_set_name(tmp.logits_tensor, "snap_logits");
     }
 
     tmp.buf = ggml_backend_alloc_ctx_tensors(tmp.ctx, snap_backend);
-    if (!tmp.buf) return fail_ctx();
+    if (!tmp.buf) {
+        free_nemochonk_snapshot(tmp);
+        return false;
+    }
+    ggml_backend_buffer_clear(tmp.buf, 0);
+
+    const bool dst_is_host = ggml_backend_buffer_is_host(tmp.buf);
+    const bool base_valid =
+        !state_only &&
+        base_snap != nullptr &&
+        base_snap != &out &&
+        !base_snap->state_only &&
+        base_snap->ctx != nullptr &&
+        base_snap->buf != nullptr &&
+        ggml_backend_buffer_is_host(base_snap->buf) &&
+        base_snap->cur_pos > 0 &&
+        base_snap->cur_pos <= cur_pos &&
+        (int) base_snap->k.size() == n_layer &&
+        (int) base_snap->v.size() == n_layer &&
+        (int) base_snap->indexer_k.size() == n_layer;
+    const int base_rows = base_valid ? base_snap->cur_pos : 0;
+    const bool base_mtp_valid =
+        base_valid &&
+        cache_has_mtp &&
+        mtp_rows > 0 &&
+        base_snap->has_mtp &&
+        base_snap->mtp_tokens > 0 &&
+        base_snap->mtp_tokens <= mtp_rows &&
+        base_snap->mtp_k_snap != nullptr &&
+        base_snap->mtp_v_snap != nullptr &&
+        base_snap->mtp_idx_snap != nullptr;
+    const int base_mtp_rows = base_mtp_valid ? base_snap->mtp_tokens : 0;
 
     if (cache.backend) ggml_backend_synchronize(cache.backend);
-    for (int il = 0; il < n_layer; ++il) {
-        if (tmp.k[il]) {
-            ggml_backend_tensor_copy(cache.k[il], tmp.k[il]);
-            ggml_backend_tensor_copy(cache.v[il], tmp.v[il]);
-            ggml_backend_tensor_copy(cache.indexer_k[il], tmp.indexer_k[il]);
+    {
+        std::vector<uint8_t> scratch;
+        std::optional<PinnedTransfer::Scope> xfer_opt;
+        PinnedTransfer::Scope * xfer = nullptr;
+        if (transfer && dst_is_host) {
+            xfer_opt.emplace(*transfer, cache.backend);
+            xfer = &(*xfer_opt);
         }
-        if (tmp.state[il]) {
-            ggml_backend_tensor_copy(cache.state[il], tmp.state[il]);
-            ggml_backend_tensor_copy(cache.conv[il], tmp.conv[il]);
+
+        for (int il = 0; il < n_layer; ++il) {
+            if (cache.k[il]) {
+                if (kv_rows > 0) {
+                    const ggml_tensor * bk = base_valid ? base_snap->k[il] : nullptr;
+                    const ggml_tensor * bv = base_valid ? base_snap->v[il] : nullptr;
+                    const ggml_tensor * bi = base_valid ? base_snap->indexer_k[il] : nullptr;
+                    copy_rows_d2h(cache.k[il], tmp.k[il], kv_rows, bk, base_rows,
+                                  dst_is_host, xfer, scratch);
+                    copy_rows_d2h(cache.v[il], tmp.v[il], kv_rows, bv, base_rows,
+                                  dst_is_host, xfer, scratch);
+                    copy_rows_d2h(cache.indexer_k[il], tmp.indexer_k[il], kv_rows, bi, base_rows,
+                                  dst_is_host, xfer, scratch);
+                }
+            } else if (cache.state[il]) {
+                copy_full_d2h(cache.state[il], tmp.state[il], dst_is_host, xfer);
+                copy_full_d2h(cache.conv[il], tmp.conv[il], dst_is_host, xfer);
+            }
+        }
+
+        if (cache_has_mtp && mtp_rows > 0) {
+            copy_rows_d2h(cache.mtp_k, tmp.mtp_k_snap, mtp_rows,
+                          base_mtp_valid ? base_snap->mtp_k_snap : nullptr,
+                          base_mtp_rows, dst_is_host, xfer, scratch);
+            copy_rows_d2h(cache.mtp_v, tmp.mtp_v_snap, mtp_rows,
+                          base_mtp_valid ? base_snap->mtp_v_snap : nullptr,
+                          base_mtp_rows, dst_is_host, xfer, scratch);
+            copy_rows_d2h(cache.mtp_indexer_k, tmp.mtp_idx_snap, mtp_rows,
+                          base_mtp_valid ? base_snap->mtp_idx_snap : nullptr,
+                          base_mtp_rows, dst_is_host, xfer, scratch);
         }
     }
-    if (with_logits) {
-        ggml_backend_tensor_set(tmp.logits_tensor, logits.data(), 0,
-                                logits.size() * sizeof(float));
-        tmp.logits = logits;
+
+    if (has_pending_h) {
+        ggml_backend_tensor_set(tmp.pending_h_snap, pending_h->data(), 0,
+                                pending_h->size() * sizeof(float));
+        tmp.pending_h = *pending_h;
     }
+    if (has_logits) {
+        ggml_backend_tensor_set(tmp.logits_snap, logits, 0,
+                                (size_t) n_vocab * sizeof(float));
+        tmp.logits.assign(logits, logits + n_vocab);
+    }
+
+    const int32_t meta[kSnapMetaElems] = {
+        kSnapMetaVersion,
+        cur_pos,
+        has_logits ? 1 : 0,
+        mtp_tokens,
+        has_pending_h ? 1 : 0,
+        has_logits ? n_vocab : 0,
+        has_pending_h ? (int32_t) pending_h->size() : 0,
+    };
+    ggml_backend_tensor_set(tmp.meta_snap, meta, 0, sizeof(meta));
+
     tmp.cur_pos = cur_pos;
     tmp.last_tok = last_tok;
+    tmp.mtp_tokens = mtp_tokens;
+    tmp.has_mtp = has_mtp;
+    tmp.has_tokens = false;
+    tmp.state_only = state_only;
+    tmp.deferred = false;
+    tmp.live_slot = -1;
+    tmp.stored_bytes = nemochonk_snapshot_actual_bytes(tmp);
 
-    free_nemochonk_snapshot(snap);
-    std::swap(snap, tmp);
+    free_nemochonk_snapshot(out);
+    std::swap(out, tmp);
     return true;
 }
 
-bool restore_nemochonk_snapshot(NemochonkCache & cache, const NemochonkSnapshot & snap) {
+bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
+                                NemochonkCache & cache,
+                                const NemochonkSnapshot * kv_source,
+                                bool skip_kv,
+                                bool skip_mtp_kv,
+                                PinnedTransfer * transfer,
+                                std::vector<float> * out_pending_h,
+                                bool * out_has_mtp) {
     const char * why = nullptr;
     if (snap.cur_pos < 0 || snap.cur_pos > cache.max_ctx) return false;
-    if (!snapshot_matches_cache(cache, snap, &why)) {
+    if (!validate_state_matches_cache(cache, snap, &why)) {
         std::fprintf(stderr, "[nemochonk] snapshot restore rejected: %s\n", why ? why : "mismatch");
         return false;
     }
-    const int n_layer = cache.n_layer;
-    if (cache.backend) ggml_backend_synchronize(cache.backend);
-    for (int il = 0; il < n_layer; ++il) {
-        if (cache.k[il]) {
-            ggml_backend_tensor_copy(snap.k[il], cache.k[il]);
-            ggml_backend_tensor_copy(snap.v[il], cache.v[il]);
-            ggml_backend_tensor_copy(snap.indexer_k[il], cache.indexer_k[il]);
+
+    const int rows = snap.cur_pos;
+    const bool valid_kv_override =
+        kv_source != nullptr &&
+        kv_source != &snap &&
+        !kv_source->state_only &&
+        kv_source->ctx != nullptr &&
+        kv_source->buf != nullptr &&
+        kv_source->cur_pos >= rows;
+
+    if (snap.state_only && !skip_kv && !valid_kv_override) {
+        std::fprintf(stderr,
+                     "[nemochonk] snapshot restore rejected: state-only snapshot without kv_source\n");
+        return false;
+    }
+
+    const NemochonkSnapshot * kv_src = nullptr;
+    if (!skip_kv) {
+        if (kv_source) {
+            if (!valid_kv_override) {
+                std::fprintf(stderr, "[nemochonk] snapshot restore rejected: invalid kv_source\n");
+                return false;
+            }
+            kv_src = kv_source;
+        } else {
+            kv_src = &snap;
         }
-        if (cache.state[il]) {
-            ggml_backend_tensor_copy(snap.state[il], cache.state[il]);
-            ggml_backend_tensor_copy(snap.conv[il], cache.conv[il]);
+        if (!validate_kv_matches_cache(cache, *kv_src, rows, &why)) {
+            std::fprintf(stderr, "[nemochonk] snapshot restore rejected: %s\n",
+                         why ? why : "kv mismatch");
+            return false;
         }
     }
+
+    const bool cache_has_mtp = cache.mtp_k != nullptr;
+    bool restore_mtp = false;
+    const NemochonkSnapshot * mtp_src = nullptr;
+    if (cache_has_mtp && cache.mtp_v && cache.mtp_indexer_k &&
+        snap.has_mtp && snap.mtp_tokens == rows && rows > 0 &&
+        snap.mtp_tokens <= cache.mtp_max_ctx &&
+        (!snap.state_only || skip_mtp_kv ||
+         (kv_source && kv_source != &snap && !kv_source->state_only &&
+          kv_source->ctx && kv_source->buf &&
+          kv_source->has_mtp && kv_source->mtp_tokens >= rows))) {
+        if (skip_mtp_kv) {
+            restore_mtp = true;
+        } else {
+            const NemochonkSnapshot * cand =
+                (kv_source && kv_source->has_mtp && kv_source->mtp_tokens >= rows)
+                    ? kv_source
+                    : (!snap.state_only ? &snap : nullptr);
+            if (cand && cand->mtp_k_snap && cand->mtp_v_snap && cand->mtp_idx_snap &&
+                same_row_layout(cand->mtp_k_snap, cache.mtp_k) &&
+                same_row_layout(cand->mtp_v_snap, cache.mtp_v) &&
+                same_row_layout(cand->mtp_idx_snap, cache.mtp_indexer_k) &&
+                cand->mtp_k_snap->ne[1] >= rows &&
+                cand->mtp_v_snap->ne[1] >= rows &&
+                cand->mtp_idx_snap->ne[1] >= rows &&
+                cache.mtp_k->ne[1] >= rows &&
+                cache.mtp_v->ne[1] >= rows &&
+                cache.mtp_indexer_k->ne[1] >= rows) {
+                mtp_src = cand;
+                restore_mtp = true;
+            }
+        }
+    }
+
+    const bool snap_is_host = ggml_backend_buffer_is_host(snap.buf);
+    const bool kv_is_host = kv_src ? ggml_backend_buffer_is_host(kv_src->buf) : false;
+    const bool mtp_is_host = mtp_src ? ggml_backend_buffer_is_host(mtp_src->buf) : false;
+    bool used_xfer = false;
+
     if (cache.backend) ggml_backend_synchronize(cache.backend);
+    {
+        std::vector<uint8_t> scratch;
+        std::optional<PinnedTransfer::Scope> xfer_opt;
+        PinnedTransfer::Scope * xfer = nullptr;
+        if (transfer && (snap_is_host || kv_is_host || mtp_is_host)) {
+            xfer_opt.emplace(*transfer, cache.backend);
+            xfer = &(*xfer_opt);
+            used_xfer = true;
+        }
+
+        const int n_layer = cache.n_layer;
+        for (int il = 0; il < n_layer; ++il) {
+            if (cache.k[il]) {
+                if (!skip_kv && rows > 0) {
+                    copy_rows_h2d(kv_src->k[il], cache.k[il], rows, kv_is_host,
+                                  kv_is_host ? xfer : nullptr, scratch);
+                    copy_rows_h2d(kv_src->v[il], cache.v[il], rows, kv_is_host,
+                                  kv_is_host ? xfer : nullptr, scratch);
+                    copy_rows_h2d(kv_src->indexer_k[il], cache.indexer_k[il], rows, kv_is_host,
+                                  kv_is_host ? xfer : nullptr, scratch);
+                }
+            }
+            if (cache.state[il]) {
+                copy_full_h2d(snap.state[il], cache.state[il], snap_is_host,
+                              snap_is_host ? xfer : nullptr);
+                copy_full_h2d(snap.conv[il], cache.conv[il], snap_is_host,
+                              snap_is_host ? xfer : nullptr);
+            }
+        }
+
+        if (restore_mtp && !skip_mtp_kv && mtp_src) {
+            copy_rows_h2d(mtp_src->mtp_k_snap, cache.mtp_k, rows, mtp_is_host,
+                          mtp_is_host ? xfer : nullptr, scratch);
+            copy_rows_h2d(mtp_src->mtp_v_snap, cache.mtp_v, rows, mtp_is_host,
+                          mtp_is_host ? xfer : nullptr, scratch);
+            copy_rows_h2d(mtp_src->mtp_idx_snap, cache.mtp_indexer_k, rows, mtp_is_host,
+                          mtp_is_host ? xfer : nullptr, scratch);
+        }
+    }
+    if (cache.backend && !used_xfer) ggml_backend_synchronize(cache.backend);
+
+    if (cache_has_mtp) {
+        if (restore_mtp) {
+            cache.mtp_cur_pos = rows;
+            if (out_pending_h) *out_pending_h = snap.pending_h;
+            if (out_has_mtp) *out_has_mtp = true;
+        } else {
+            cache.mtp_cur_pos = 0;
+            if (out_pending_h) out_pending_h->clear();
+            if (out_has_mtp) *out_has_mtp = false;
+        }
+    } else {
+        cache.mtp_cur_pos = 0;
+        if (out_pending_h) out_pending_h->clear();
+        if (out_has_mtp) *out_has_mtp = false;
+    }
+
     cache.cur_pos = snap.cur_pos;
+    cache.last_tok = snap.last_tok;
+    return true;
+}
+
+bool drop_nemochonk_snapshot_rows(NemochonkSnapshot & snap) {
+    if (!snap.ctx || !snap.buf || snap.state_only || !snap.meta_snap || !snap.logits_snap) {
+        return false;
+    }
+    const size_t n_layer = snap.k.size();
+    if (snap.v.size() != n_layer || snap.indexer_k.size() != n_layer ||
+        snap.state.size() != n_layer || snap.conv.size() != n_layer) {
+        return false;
+    }
+    const bool has_mtp_tensors = snap.mtp_k_snap != nullptr;
+    if (has_mtp_tensors &&
+        (!snap.mtp_v_snap || !snap.mtp_idx_snap || !snap.pending_h_snap)) {
+        return false;
+    }
+
+    size_t n_tensors = 2;
+    for (size_t il = 0; il < n_layer; ++il) {
+        if (snap.k[il]) n_tensors += 3;
+        else if (snap.state[il]) n_tensors += 2;
+    }
+    if (has_mtp_tensors) n_tensors += 4;
+
+    NemochonkSnapshot kept;
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
+    ip.no_alloc = true;
+    kept.ctx = ggml_init(ip);
+    if (!kept.ctx) return false;
+
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> copies;
+    copies.reserve(n_tensors);
+    const auto like = [&](const ggml_tensor * t) -> ggml_tensor * {
+        if (!t) return nullptr;
+        ggml_tensor * dst = ggml_dup_tensor(kept.ctx, t);
+        if (!dst) return nullptr;
+        ggml_set_name(dst, t->name);
+        copies.emplace_back(t, dst);
+        return dst;
+    };
+    const auto shrink_row = [&](const ggml_tensor * t) -> ggml_tensor * {
+        if (!t) return nullptr;
+        ggml_tensor * dst = ggml_new_tensor_3d(kept.ctx, t->type, t->ne[0], 1, t->ne[2]);
+        if (!dst) return nullptr;
+        ggml_set_name(dst, t->name);
+        return dst;
+    };
+    const auto shrink_row_2d = [&](const ggml_tensor * t) -> ggml_tensor * {
+        if (!t) return nullptr;
+        ggml_tensor * dst = ggml_new_tensor_2d(kept.ctx, t->type, t->ne[0], 1);
+        if (!dst) return nullptr;
+        ggml_set_name(dst, t->name);
+        return dst;
+    };
+
+    kept.k.assign(n_layer, nullptr);
+    kept.v.assign(n_layer, nullptr);
+    kept.indexer_k.assign(n_layer, nullptr);
+    kept.state.assign(n_layer, nullptr);
+    kept.conv.assign(n_layer, nullptr);
+
+    for (size_t il = 0; il < n_layer; ++il) {
+        if (snap.k[il]) {
+            kept.k[il] = shrink_row(snap.k[il]);
+            kept.v[il] = shrink_row(snap.v[il]);
+            kept.indexer_k[il] = shrink_row_2d(snap.indexer_k[il]);
+            if (!kept.k[il] || !kept.v[il] || !kept.indexer_k[il]) {
+                free_nemochonk_snapshot(kept);
+                return false;
+            }
+        } else if (snap.state[il]) {
+            kept.state[il] = like(snap.state[il]);
+            kept.conv[il] = like(snap.conv[il]);
+            if (!kept.state[il] || !kept.conv[il]) {
+                free_nemochonk_snapshot(kept);
+                return false;
+            }
+        } else {
+            free_nemochonk_snapshot(kept);
+            return false;
+        }
+    }
+
+    if (has_mtp_tensors) {
+        kept.mtp_k_snap = shrink_row(snap.mtp_k_snap);
+        kept.mtp_v_snap = shrink_row(snap.mtp_v_snap);
+        kept.mtp_idx_snap = shrink_row_2d(snap.mtp_idx_snap);
+        kept.pending_h_snap = like(snap.pending_h_snap);
+        if (!kept.mtp_k_snap || !kept.mtp_v_snap || !kept.mtp_idx_snap || !kept.pending_h_snap) {
+            free_nemochonk_snapshot(kept);
+            return false;
+        }
+    }
+
+    kept.logits_snap = ggml_new_tensor_2d(kept.ctx, GGML_TYPE_F32, 1, 1);
+    if (kept.logits_snap) ggml_set_name(kept.logits_snap, snap.logits_snap->name);
+    kept.meta_snap = ggml_dup_tensor(kept.ctx, snap.meta_snap);
+    if (kept.meta_snap) ggml_set_name(kept.meta_snap, snap.meta_snap->name);
+    if (!kept.logits_snap || !kept.meta_snap) {
+        free_nemochonk_snapshot(kept);
+        return false;
+    }
+
+    kept.buf = ggml_backend_alloc_ctx_tensors_from_buft(
+        kept.ctx, ggml_backend_buffer_get_type(snap.buf));
+    if (!kept.buf) {
+        free_nemochonk_snapshot(kept);
+        return false;
+    }
+    ggml_backend_buffer_clear(kept.buf, 0);
+
+    for (const auto & copy : copies) {
+        ggml_backend_tensor_copy(const_cast<ggml_tensor *>(copy.first), copy.second);
+    }
+
+    int32_t meta[kSnapMetaElems] = {};
+    ggml_backend_tensor_get(snap.meta_snap, meta, 0, sizeof(meta));
+    meta[2] = 0;  // has_logits
+    meta[5] = 0;  // n_vocab
+    ggml_backend_tensor_set(kept.meta_snap, meta, 0, sizeof(meta));
+
+    kept.cur_pos = snap.cur_pos;
+    kept.last_tok = snap.last_tok;
+    kept.mtp_tokens = snap.mtp_tokens;
+    kept.has_mtp = snap.has_mtp;
+    std::vector<float>().swap(kept.logits);
+    kept.pending_h = snap.pending_h;
+    kept.tokens = snap.tokens;
+    kept.has_tokens = snap.has_tokens;
+    kept.state_only = true;
+    kept.deferred = false;
+    kept.live_slot = -1;
+    kept.stored_bytes = nemochonk_snapshot_actual_bytes(kept);
+
+    free_nemochonk_snapshot(snap);
+    std::swap(snap, kept);
     return true;
 }
 
@@ -455,28 +1057,45 @@ void free_nemochonk_snapshot(NemochonkSnapshot & s) {
     if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
     s.k.clear(); s.v.clear(); s.indexer_k.clear();
     s.state.clear(); s.conv.clear();
-    s.logits_tensor = nullptr;
-    s.logits.clear();
+    s.mtp_k_snap = nullptr;
+    s.mtp_v_snap = nullptr;
+    s.mtp_idx_snap = nullptr;
+    s.pending_h_snap = nullptr;
+    s.logits_snap = nullptr;
+    s.meta_snap = nullptr;
+    s.mtp_tokens = 0;
+    s.has_mtp = false;
+    std::vector<float>().swap(s.logits);
+    std::vector<float>().swap(s.pending_h);
+    std::vector<int32_t>().swap(s.tokens);
+    s.has_tokens = false;
+    s.state_only = false;
+    s.deferred = false;
+    s.live_slot = -1;
+    s.stored_bytes = 0;
     s.cur_pos = 0;
     s.last_tok = -1;
 }
 
-bool adopt_nemochonk_snapshot(ggml_context * ctx, ggml_backend_buffer_t buf,
-                              int cur_pos, int32_t last_tok,
-                              const NemochonkCache & cache, NemochonkSnapshot & snap) {
-    free_nemochonk_snapshot(snap);
+bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
+                              ggml_context * ctx,
+                              ggml_backend_buffer_t buf,
+                              int cur_pos,
+                              int last_tok,
+                              NemochonkSnapshot & out) {
     if (!ctx || !buf) return false;
-    if (!cache.ctx || !cache.buf || cache.n_layer <= 0 ||
-        cache.k.size() != (size_t) cache.n_layer) {
+    if (!ref_cache.ctx || !ref_cache.buf || ref_cache.n_layer <= 0 ||
+        ref_cache.k.size() != (size_t) ref_cache.n_layer) {
         std::fprintf(stderr, "[nemochonk] snapshot adopt rejected: cache not allocated\n");
         return false;
     }
-    if (cur_pos < 0 || cur_pos > cache.max_ctx) {
-        std::fprintf(stderr, "[nemochonk] snapshot adopt rejected: position %d out of range (max_ctx=%d)\n",
-                     cur_pos, cache.max_ctx);
+    if (cur_pos < 0 || cur_pos > ref_cache.max_ctx) {
+        std::fprintf(stderr,
+                     "[nemochonk] snapshot adopt rejected: position %d out of range (max_ctx=%d)\n",
+                     cur_pos, ref_cache.max_ctx);
         return false;
     }
-    const int n_layer = cache.n_layer;
+    const int n_layer = ref_cache.n_layer;
 
     NemochonkSnapshot tmp;
     tmp.k.assign(n_layer, nullptr);
@@ -505,41 +1124,185 @@ bool adopt_nemochonk_snapshot(ggml_context * ctx, ggml_backend_buffer_t buf,
         } else if (parse_layer_name(t->name, "snap_conv_", il)) {
             if (il >= n_layer || tmp.conv[il]) { ok = false; why = "conv state layer/duplicate"; break; }
             tmp.conv[il] = t;
+        } else if (std::strcmp(t->name, "snap_mtp_k") == 0) {
+            if (tmp.mtp_k_snap) { ok = false; why = "duplicate mtp_k tensor"; break; }
+            tmp.mtp_k_snap = t;
+        } else if (std::strcmp(t->name, "snap_mtp_v") == 0) {
+            if (tmp.mtp_v_snap) { ok = false; why = "duplicate mtp_v tensor"; break; }
+            tmp.mtp_v_snap = t;
+        } else if (std::strcmp(t->name, "snap_mtp_idx") == 0) {
+            if (tmp.mtp_idx_snap) { ok = false; why = "duplicate mtp_idx tensor"; break; }
+            tmp.mtp_idx_snap = t;
+        } else if (std::strcmp(t->name, "snap_pending_h") == 0) {
+            if (tmp.pending_h_snap) { ok = false; why = "duplicate pending_h tensor"; break; }
+            tmp.pending_h_snap = t;
         } else if (std::strcmp(t->name, "snap_logits") == 0) {
-            if (tmp.logits_tensor) { ok = false; why = "duplicate logits tensor"; break; }
-            tmp.logits_tensor = t;
+            if (tmp.logits_snap) { ok = false; why = "duplicate logits tensor"; break; }
+            tmp.logits_snap = t;
+        } else if (std::strcmp(t->name, "snap_meta") == 0) {
+            if (tmp.meta_snap) { ok = false; why = "duplicate meta tensor"; break; }
+            tmp.meta_snap = t;
         } else {
             ok = false;
             why = "unexpected tensor";
             break;
         }
     }
+
+    int32_t meta[kSnapMetaElems] = {};
+    int mtp_tokens = 0;
+    bool has_logits = false;
+    bool has_pending_h = false;
+    int32_t meta_n_vocab = 0;
+    int32_t meta_n_embd = 0;
+
     if (ok) {
-        tmp.ctx = ctx;
-        tmp.buf = buf;
-        ok = snapshot_matches_cache(cache, tmp, &why);
-        tmp.ctx = nullptr;
-        tmp.buf = nullptr;
+        if (!tmp.meta_snap || tmp.meta_snap->type != GGML_TYPE_I32 ||
+            tmp.meta_snap->ne[0] != kSnapMetaElems || tmp.meta_snap->ne[1] != 1 ||
+            tmp.meta_snap->ne[2] != 1 || tmp.meta_snap->ne[3] != 1) {
+            ok = false;
+            why = "missing or invalid snap_meta";
+        } else {
+            ggml_backend_tensor_get(tmp.meta_snap, meta, 0, sizeof(meta));
+            if (meta[0] != kSnapMetaVersion) { ok = false; why = "unsupported snap_meta version"; }
+            else if (meta[1] != cur_pos) { ok = false; why = "snap_meta cur_pos mismatch"; }
+            else if (meta[2] != 0 && meta[2] != 1) { ok = false; why = "invalid has_logits flag"; }
+            else if (meta[3] < 0 || meta[3] > cur_pos) { ok = false; why = "invalid mtp_tokens"; }
+            else if (meta[4] != 0 && meta[4] != 1) { ok = false; why = "invalid has_pending_h flag"; }
+            else {
+                has_logits = (meta[2] == 1);
+                mtp_tokens = meta[3];
+                has_pending_h = (meta[4] == 1);
+                meta_n_vocab = meta[5];
+                meta_n_embd = meta[6];
+                if (has_logits) {
+                    if (meta_n_vocab <= 0 ||
+                        (ref_cache.n_vocab > 0 && meta_n_vocab != ref_cache.n_vocab)) {
+                        ok = false;
+                        why = "invalid snap_meta n_vocab";
+                    }
+                } else if (meta_n_vocab != 0) {
+                    ok = false;
+                    why = "unexpected snap_meta n_vocab";
+                }
+                if (ok) {
+                    if (has_pending_h) {
+                        if (meta_n_embd <= 0 ||
+                            (ref_cache.n_embd > 0 && meta_n_embd != ref_cache.n_embd)) {
+                            ok = false;
+                            why = "invalid snap_meta n_embd";
+                        }
+                    } else if (meta_n_embd != 0) {
+                        ok = false;
+                        why = "unexpected snap_meta n_embd";
+                    }
+                }
+            }
+        }
     }
-    if (ok && tmp.logits_tensor) {
-        tmp.logits.resize((size_t) cache.n_vocab);
-        ggml_backend_tensor_get(tmp.logits_tensor, tmp.logits.data(), 0,
-                                (size_t) cache.n_vocab * sizeof(float));
+
+    if (ok) {
+        const int64_t expected_kv_rows = std::max<int64_t>(1, cur_pos);
+        for (int il = 0; il < n_layer && ok; ++il) {
+            const bool live_attn = ref_cache.k[il] != nullptr;
+            const bool live_recr = ref_cache.state[il] != nullptr;
+            if (live_attn == live_recr) { ok = false; why = "live cache layer kind"; break; }
+            if (live_attn) {
+                if (!tmp.k[il] || !tmp.v[il] || !tmp.indexer_k[il]) {
+                    ok = false; why = "missing attention tensors"; break;
+                }
+                if (tmp.state[il] || tmp.conv[il]) {
+                    ok = false; why = "recurrent tensors on attention layer"; break;
+                }
+                if (!same_row_layout(tmp.k[il], ref_cache.k[il]) ||
+                    !same_row_layout(tmp.v[il], ref_cache.v[il]) ||
+                    !same_row_layout(tmp.indexer_k[il], ref_cache.indexer_k[il]) ||
+                    tmp.k[il]->ne[1] != expected_kv_rows ||
+                    tmp.v[il]->ne[1] != expected_kv_rows ||
+                    tmp.indexer_k[il]->ne[1] != expected_kv_rows) {
+                    ok = false; why = "attention tensor type/shape"; break;
+                }
+            } else {
+                if (!tmp.state[il] || !tmp.conv[il]) {
+                    ok = false; why = "missing recurrent tensors"; break;
+                }
+                if (tmp.k[il] || tmp.v[il] || tmp.indexer_k[il]) {
+                    ok = false; why = "attention tensors on recurrent layer"; break;
+                }
+                if (!same_tensor_layout(tmp.state[il], ref_cache.state[il]) ||
+                    !same_tensor_layout(tmp.conv[il], ref_cache.conv[il])) {
+                    ok = false; why = "recurrent tensor type/shape"; break;
+                }
+            }
+        }
     }
+
+    if (ok) {
+        if (ref_cache.mtp_k != nullptr) {
+            const int64_t expected_mtp_rows = std::max<int64_t>(1, mtp_tokens);
+            const int64_t expected_embd_rows = std::max<int64_t>(1, meta_n_embd);
+            if (!ref_cache.mtp_v || !ref_cache.mtp_indexer_k) {
+                ok = false; why = "incomplete live cache MTP tensors";
+            } else if (mtp_tokens > ref_cache.mtp_max_ctx) {
+                ok = false; why = "mtp_tokens exceeds cache mtp_max_ctx";
+            } else if (!tmp.mtp_k_snap || !tmp.mtp_v_snap || !tmp.mtp_idx_snap ||
+                       !tmp.pending_h_snap) {
+                ok = false; why = "missing MTP tensors";
+            } else if (!same_row_layout(tmp.mtp_k_snap, ref_cache.mtp_k) ||
+                       !same_row_layout(tmp.mtp_v_snap, ref_cache.mtp_v) ||
+                       !same_row_layout(tmp.mtp_idx_snap, ref_cache.mtp_indexer_k) ||
+                       tmp.mtp_k_snap->ne[1] != expected_mtp_rows ||
+                       tmp.mtp_v_snap->ne[1] != expected_mtp_rows ||
+                       tmp.mtp_idx_snap->ne[1] != expected_mtp_rows) {
+                ok = false; why = "MTP tensor type/shape";
+            } else if (!is_f32_col_vec(tmp.pending_h_snap, expected_embd_rows)) {
+                ok = false; why = "pending_h tensor type/shape";
+            }
+        } else {
+            if (tmp.mtp_k_snap || tmp.mtp_v_snap || tmp.mtp_idx_snap || tmp.pending_h_snap ||
+                mtp_tokens != 0 || has_pending_h) {
+                ok = false; why = "unexpected MTP tensors";
+            }
+        }
+    }
+
+    if (ok) {
+        const int64_t expected_logits_rows = std::max<int64_t>(1, meta_n_vocab);
+        if (!is_f32_col_vec(tmp.logits_snap, expected_logits_rows)) {
+            ok = false; why = "logits tensor type/shape";
+        }
+    }
+
     if (!ok) {
         std::fprintf(stderr, "[nemochonk] snapshot adopt rejected: %s\n", why ? why : "mismatch");
-        // Leave `snap` empty; no vectors point into the caller-owned ctx.
-        tmp.k.clear(); tmp.v.clear(); tmp.indexer_k.clear();
-        tmp.state.clear(); tmp.conv.clear();
-        tmp.logits_tensor = nullptr;
-        tmp.logits.clear();
         return false;
     }
+
+    if (has_logits) {
+        tmp.logits.resize((size_t) meta_n_vocab);
+        ggml_backend_tensor_get(tmp.logits_snap, tmp.logits.data(), 0,
+                                (size_t) meta_n_vocab * sizeof(float));
+    }
+    if (has_pending_h) {
+        tmp.pending_h.resize((size_t) meta_n_embd);
+        ggml_backend_tensor_get(tmp.pending_h_snap, tmp.pending_h.data(), 0,
+                                (size_t) meta_n_embd * sizeof(float));
+    }
+
     tmp.ctx = ctx;
     tmp.buf = buf;
     tmp.cur_pos = cur_pos;
     tmp.last_tok = last_tok;
-    snap = std::move(tmp);
+    tmp.mtp_tokens = mtp_tokens;
+    tmp.has_mtp = (mtp_tokens > 0);
+    tmp.has_tokens = false;
+    tmp.state_only = false;
+    tmp.deferred = false;
+    tmp.live_slot = -1;
+    tmp.stored_bytes = nemochonk_snapshot_actual_bytes(tmp);
+
+    free_nemochonk_snapshot(out);
+    std::swap(out, tmp);
     return true;
 }
 

@@ -39,6 +39,17 @@ enum class BatchSlotPhase {
     recompute, // like suspended, but no checkpoint: resume re-prefills history
 };
 
+struct IdleSlotCandidate {
+    bool occupied = false;
+    const std::vector<int32_t> * committed_tokens = nullptr;
+    uint64_t last_used_seq = 0;
+};
+
+int select_idle_slot(const IdleSlotCandidate * candidates,
+                     int count,
+                     const std::vector<int32_t> & prompt,
+                     int restore_tokens = 0);
+
 struct BatchSlot {
     BatchSlotPhase phase = BatchSlotPhase::free;
     PagedKvSequenceHandle handle;
@@ -138,7 +149,8 @@ public:
     BatchEngine::AdmitResult admit(uint64_t request_id,
                                  const std::vector<int32_t> & prompt,
                                  const SamplerCfg & sampler,
-                                 uint32_t pre_shared_blocks = 0);
+                                 uint32_t pre_shared_blocks = 0,
+                                 int preferred_slot = -1);
 
     struct PrefillChunk {
         bool ok = false;
