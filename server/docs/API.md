@@ -365,10 +365,12 @@ other models the namespace's description goes ahead of its first function's. A
 `function_call` item names the function as the client declared it:
 
 ```json
-{"type": "function_call", "name": "lookup", "namespace": "mcp__tickets", "arguments": "{}"}
+{"type": "function_call", "id": "call_1a2b", "call_id": "call_1a2b", "status": "completed",
+ "name": "lookup", "namespace": "mcp__tickets", "arguments": "{}"}
 ```
 
-Send the item back in `input` with both fields.
+Send the item back in `input` as it is, followed by a `function_call_output`
+with its `call_id`.
 
 ---
 
