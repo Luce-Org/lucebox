@@ -1327,6 +1327,20 @@ bool Qwen35BatchEngine::slot_committed_history(
     return true;
 }
 
+int Qwen35BatchEngine::slot_prefilled_tokens(int slot) const {
+    if (!slots_.is_active(slot)) return 0;
+    if (slot < static_cast<int>(slot_images_.size()) && slot_images_[(size_t)slot].payload) {
+        return 0;
+    }
+    const Qwen35Slot & s = slots_.slot(slot);
+    if (s.parked() || !s.staged_tokens.empty() ||
+        s.cur_pos <= 0 || s.cur_pos >= s.prompt_len ||
+        s.cur_pos > static_cast<int>(s.sample_history.size())) {
+        return 0;
+    }
+    return s.cur_pos;
+}
+
 PrefixStoreEvent Qwen35BatchEngine::capture_slot_prefix(
         int slot, PrefixCaptureTicket ticket) {
     return capture_prefix(slot, ticket);

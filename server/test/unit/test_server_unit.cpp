@@ -33062,3 +33062,627 @@ TEST_CASE(ServerUnitFixture, test_kv_cache_granular_control_api) {
     rm_rf(ddir);
     ggml_backend_free(cpu);
 }
+
+TEST_CASE(ServerUnitFixture, test_server_status_foreground_background_tracking) {
+    static_assert(!std::is_copy_constructible_v<ClientRequestGuard>);
+    static_assert(!std::is_move_constructible_v<ClientRequestGuard>);
+    ServerStatus status;
+    json j0 = status.to_json();
+    TEST_ASSERT(j0["foreground_active_requests"] == 0);
+    TEST_ASSERT(j0["background_active_requests"] == 0);
+    TEST_ASSERT(j0["foreground_idle_s"].is_null());
+
+    {
+        ClientRequestGuard bg(status, /*background=*/true);
+        json j1 = status.to_json();
+        TEST_ASSERT(j1["foreground_active_requests"] == 0);
+        TEST_ASSERT(j1["background_active_requests"] == 1);
+        TEST_ASSERT(j1["foreground_idle_s"].is_null());
+    }
+    json j2 = status.to_json();
+    TEST_ASSERT(j2["background_active_requests"] == 0);
+    TEST_ASSERT(j2["foreground_idle_s"].is_null());
+
+    {
+        ClientRequestGuard fg(status, /*background=*/false);
+        json j3 = status.to_json();
+        TEST_ASSERT(j3["foreground_active_requests"] == 1);
+        TEST_ASSERT(j3["foreground_idle_s"].get<double>() == 0.0);
+    }
+    json j4 = status.to_json();
+    TEST_ASSERT(j4["foreground_active_requests"] == 0);
+    TEST_ASSERT(j4["foreground_idle_s"].is_number());
+    TEST_ASSERT(j4["foreground_idle_s"].get<double>() >= 0.0);
+}
+
+TEST_CASE(ServerUnitFixture, test_evict_prefers_background_and_small_over_graced_large_leaf) {
+    // Older foreground leaf (idx 0) vs newer background leaf (idx 1): background goes first.
+    std::vector<std::vector<int32_t>> ids = {{1, 1}, {2, 2}};
+    std::vector<bool> protect = {false, false};
+    std::vector<bool> bg = {false, true};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&ids[0], &ids[1]}, &protect, -1, nullptr, &bg, nullptr) == 1);
+
+    // Older large foreground leaf with grace vs newer much-smaller foreground leaf (<= 1/4 size):
+    // small leaf goes first.
+    std::vector<int32_t> big(100, 1);
+    std::vector<int32_t> small_v(20, 2);
+    std::vector<bool> no_bg = {false, false};
+    std::vector<int> grace = {2, 0};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&big, &small_v}, &protect, -1, nullptr, &no_bg, &grace) == 1);
+
+    // Once grace reaches 0, normal oldest-first LRU applies.
+    std::vector<int> no_grace = {0, 0};
+    TEST_ASSERT(luce::common::select_inline_evict_victim(
+        {&big, &small_v}, &protect, -1, nullptr, &no_bg, &no_grace) == 0);
+}
+
+TEST_CASE(ServerUnitFixture, test_prefix_cache_hold_slot_prevents_eviction) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(2, tokenizer);
+    TEST_ASSERT(!cache.disabled());
+
+    std::vector<int32_t> p1 = {1, 100, 4, 101};
+    std::vector<int32_t> p2 = {2, 200, 4, 201};
+    std::vector<int32_t> p3 = {3, 300, 4, 301};
+
+    auto r1 = cache.reserve_inline_snap(p1, 0, false, (int)p1.size());
+    TEST_ASSERT(r1.active());
+    const int s1 = r1.slot();
+    TEST_ASSERT(r1.commit(p1));
+
+    auto r2 = cache.reserve_inline_snap(p2, 0, false, (int)p2.size());
+    TEST_ASSERT(r2.active());
+    const int s2 = r2.slot();
+    TEST_ASSERT(r2.commit(p2));
+
+    // Hold s1 (oldest leaf): evicting for p3 must pick s2 instead.
+    cache.hold_slot(s1);
+    auto r3 = cache.reserve_inline_snap(p3, 0, false, (int)p3.size());
+    TEST_ASSERT(r3.active());
+    TEST_ASSERT(r3.slot() == s2);
+    TEST_ASSERT(r3.commit(p3));
+    cache.release_slot(s1);
+
+    TEST_ASSERT(cache.lookup(p1).first == s1);
+
+    // Resident-budget eviction must never evict a held slot and must prefer
+    // background entries ahead of older foreground entries.
+    PrefixCache budgeted(4, tokenizer);
+    budgeted.set_max_resident_bytes(200);
+    auto est100 = [](int) -> size_t { return 100; };
+    std::vector<int32_t> fg = {10, 100, 4, 101};
+    std::vector<int32_t> bg_p = {20, 200, 4, 201};
+    std::vector<int32_t> third = {30, 300, 4, 301};
+    auto rfg = budgeted.reserve_inline_snap(fg, 0, false, (int)fg.size(), -1, est100,
+                                            0, 0, false, -1, nullptr, true, /*background=*/false);
+    TEST_ASSERT(rfg.active());
+    const int s_fg = rfg.slot();
+    TEST_ASSERT(rfg.commit(fg, 100, false));
+
+    auto rbg = budgeted.reserve_inline_snap(bg_p, 0, false, (int)bg_p.size(), -1, est100,
+                                            0, 0, false, -1, nullptr, true, /*background=*/true);
+    TEST_ASSERT(rbg.active());
+    const int s_bg = rbg.slot();
+    TEST_ASSERT(rbg.commit(bg_p, 100, false));
+
+    // Budget is full (200/200) with free slots remaining: pick_single must evict
+    // the newer background entry instead of the older foreground entry.
+    auto r3b = budgeted.reserve_inline_snap(third, 0, false, (int)third.size(), -1, est100,
+                                            0, 0, false, -1, nullptr, true, /*background=*/false);
+    TEST_ASSERT(r3b.active());
+    TEST_ASSERT(r3b.slot() == s_bg);
+    TEST_ASSERT(r3b.commit(third, 100, false));
+    TEST_ASSERT(budgeted.lookup(fg).first == s_fg);
+
+    // Holding s_fg prevents pick_single from evicting it even when it is oldest foreground.
+    budgeted.hold_slot(s_fg);
+    std::vector<int32_t> fourth = {40, 400, 4, 401};
+    auto r4b = budgeted.reserve_inline_snap(fourth, 0, false, (int)fourth.size(), -1, est100,
+                                            0, 0, false, -1, nullptr, true, /*background=*/false);
+    TEST_ASSERT(r4b.active());
+    TEST_ASSERT(r4b.slot() != s_fg);
+    TEST_ASSERT(r4b.commit(fourth, 100, false));
+    budgeted.release_slot(s_fg);
+    TEST_ASSERT(budgeted.lookup(fg).first == s_fg);
+
+    // Superseded-ancestor pruning must not erase a live-held ancestor slot.
+    PrefixCache prune_pc(4, tokenizer);
+    std::vector<int32_t> anc0 = {1, 2};
+    std::vector<int32_t> anc1 = {1, 2, 3, 4};
+    std::vector<int32_t> anc2 = {1, 2, 3, 4, 5, 6};
+    std::vector<int32_t> tip  = {1, 2, 3, 4, 5, 6, 7, 8};
+    prune_pc.confirm_inline_snap(0, (int)anc0.size(), anc0, false, 10);
+    prune_pc.confirm_inline_snap(1, (int)anc1.size(), anc1, false, 10);
+    prune_pc.confirm_inline_snap(2, (int)anc2.size(), anc2, false, 10);
+    prune_pc.confirm_inline_snap(3, (int)tip.size(),  tip,  false, 10);
+    prune_pc.hold_slot(1);
+    const auto pruned = prune_pc.prune_superseded_ancestors(3);
+    TEST_ASSERT(std::find(pruned.begin(), pruned.end(), 1) == pruned.end());
+    TEST_ASSERT(prune_pc.tokens(1) == (int)anc1.size());
+    prune_pc.release_slot(1);
+
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_cancelled_reservation_does_not_age_evict_grace) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    PrefixCache cache(2, tokenizer);
+    // Large foreground leaf (len=10000 -> evict_grace = 1) vs tiny foreground leaf (len=100 <= 1/4).
+    std::vector<int32_t> big(10000, 10);
+    big.front() = 1;
+    big.back() = 4;
+    std::vector<int32_t> small_p(100, 20);
+    small_p.front() = 2;
+    small_p.back() = 4;
+
+    auto r_big = cache.reserve_inline_snap(big, 0, false, (int)big.size());
+    TEST_ASSERT(r_big.active());
+    const int s_big = r_big.slot();
+    TEST_ASSERT(r_big.commit(big));
+
+    auto r_small = cache.reserve_inline_snap(small_p, 0, false, (int)small_p.size());
+    TEST_ASSERT(r_small.active());
+    const int s_small = r_small.slot();
+    TEST_ASSERT(r_small.commit(small_p));
+
+    // Repeated cancelled reservations must never decrement s_big's evict_grace.
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> tmp(100, 30 + i);
+        tmp.front() = 3 + i;
+        tmp.back() = 4;
+        auto r = cache.reserve_inline_snap(tmp, 0, false, (int)tmp.size());
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.slot() == s_small);
+        r.cancel();
+    }
+
+    // First committed eviction still spares s_big (grace 1 -> 0) and evicts s_small.
+    std::vector<int32_t> c1(100, 50);
+    c1.front() = 50;
+    c1.back() = 4;
+    auto r_c1 = cache.reserve_inline_snap(c1, 0, false, (int)c1.size());
+    TEST_ASSERT(r_c1.active());
+    TEST_ASSERT(r_c1.slot() == s_small);
+    TEST_ASSERT(r_c1.commit(c1));
+    // Inspect without lookup() so s_big stays at the LRU head (oldest) with grace == 0.
+    TEST_ASSERT(cache.tokens(s_big) == (int)big.size());
+
+    // Grace is now 0, so the next eviction uses oldest-first LRU and evicts s_big.
+    std::vector<int32_t> c2(100, 60);
+    c2.front() = 60;
+    c2.back() = 4;
+    auto r_c2 = cache.reserve_inline_snap(c2, 0, false, (int)c2.size());
+    TEST_ASSERT(r_c2.active());
+    TEST_ASSERT(r_c2.slot() == s_big);
+    TEST_ASSERT(r_c2.commit(c2));
+    TEST_ASSERT(cache.lookup(c1).first == s_small);
+    TEST_ASSERT(cache.lookup(c2).first == s_big);
+
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture, test_followup_and_post_decode_capture_preserve_background) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    // Part A: plan_post_decode_capture(..., background=true) is evicted before older foreground.
+    {
+        auto backend = std::make_unique<DiskPayloadBackend>();
+        DiskPayloadBackend & raw_backend = *backend;
+        PrefixSnapshotEngine batch_engine;
+        LuceEngine engine(std::move(backend));
+        ServerConfig cfg;
+        cfg.prefix_cache_cap = 2;
+        cfg.concurrent_prefix_cache = true;
+        HttpServer server(engine, tokenizer, cfg);
+        BackendCheckpoints checkpoints(raw_backend);
+        EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+        KvCache & kv = SchedulerTestHarness::kv_cache(server);
+        kv.attach_engine(engine_checkpoints);
+        PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+        std::vector<int32_t> fg = {1, 100, 3, 101};
+        raw_backend.slots[0] = DiskPayloadBackend::make((int)fg.size());
+        pc.confirm_inline_snap(0, (int)fg.size(), fg, /*protect=*/false, 64);
+
+        std::vector<int32_t> bg_full = {2, 200, 3, 201, 202, 203};
+        auto post = kv.plan_post_decode_capture(
+            bg_full, /*prompt_len=*/3, /*keep_slot=*/-1, /*background=*/true);
+        TEST_ASSERT(post.active());
+        const int post_slot = EngineCheckpoints::of(post.ticket().checkpoint).cache_slot();
+        TEST_ASSERT(post_slot != 0);
+        raw_backend.slots[post_slot] = DiskPayloadBackend::make((int)bg_full.size());
+        PrefixStoreEvent ev;
+        ev.ticket = post.ticket();
+        ev.status = PrefixStoreEvent::Status::saved;
+        ev.bytes = 96;
+        kv.captured(post, ev, bg_full, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
+
+        std::vector<int32_t> fg2 = {9, 900, 3, 901};
+        auto est64 = [](int) -> size_t { return 64; };
+        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size(), -1, est64);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.slot() == post_slot);
+        TEST_ASSERT(r.commit(fg2, 64, false));
+        TEST_ASSERT(pc.lookup(fg).first == 0);
+    }
+
+    // Part B: plan_followup_capture(..., background=true) is evicted before older foreground.
+    {
+        auto backend = std::make_unique<DiskPayloadBackend>();
+        DiskPayloadBackend & raw_backend = *backend;
+        PrefixSnapshotEngine batch_engine;
+        LuceEngine engine(std::move(backend));
+        ServerConfig cfg;
+        cfg.prefix_cache_cap = 3;
+        cfg.concurrent_prefix_cache = true;
+        HttpServer server(engine, tokenizer, cfg);
+        BackendCheckpoints checkpoints(raw_backend);
+        EngineCheckpoints engine_checkpoints(batch_engine, checkpoints);
+        KvCache & kv = SchedulerTestHarness::kv_cache(server);
+        kv.attach_engine(engine_checkpoints);
+        PrefixCache & pc = SchedulerTestHarness::prefix_cache(server);
+
+        std::vector<int32_t> fg = {1, 100, 3, 101};
+        raw_backend.slots[0] = DiskPayloadBackend::make((int)fg.size());
+        pc.confirm_inline_snap(0, (int)fg.size(), fg, /*protect=*/false, 64);
+
+        // Slot 1: background base prefix (ancestor of the follow-up capture).
+        std::vector<int32_t> bg_prompt = {2, 200, 3, 201, 4, 202, 2, 3, 203, 4};
+        auto est64 = [](int) -> size_t { return 64; };
+        auto r_base = pc.reserve_inline_snap(
+            bg_prompt, 0, false, /*forced_cut=*/3, -1, est64,
+            0, 0, false, -1, nullptr, true, /*background=*/true);
+        TEST_ASSERT(r_base.active());
+        const int base_slot = r_base.slot();
+        raw_backend.slots[base_slot] = DiskPayloadBackend::make(3);
+        TEST_ASSERT(r_base.commit(bg_prompt, 48, false));
+
+        auto followup = kv.plan_followup_capture(
+            bg_prompt, /*committed_tokens=*/3, base_slot, /*background=*/true);
+        TEST_ASSERT(followup.active());
+        const int fu_slot = EngineCheckpoints::of(followup.ticket().checkpoint).cache_slot();
+        TEST_ASSERT(fu_slot != 0 && fu_slot != base_slot);
+        raw_backend.slots[fu_slot] = DiskPayloadBackend::make(followup.ticket().checkpoint.tokens);
+        PrefixStoreEvent ev;
+        ev.ticket = followup.ticket();
+        ev.status = PrefixStoreEvent::Status::saved;
+        ev.bytes = 128;
+        kv.captured(followup, ev, bg_prompt, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
+
+        // Slot 1 is a strict ancestor of fu_slot, so the leaf candidates are
+        // slot 0 (older foreground) and fu_slot (newer background). fu_slot must go first.
+        std::vector<int32_t> fg2 = {9, 900, 3, 901};
+        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size(), -1, est64);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.slot() == fu_slot);
+        TEST_ASSERT(r.commit(fg2, 64, false));
+        TEST_ASSERT(pc.lookup(fg).first == 0);
+    }
+
+    unlink(path.c_str());
+}
+
+#if !defined(_WIN32)
+TEST_CASE(ServerUnitFixture, test_scheduler_bg_fairness_and_partial_prefill_on_disconnect) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    // Part A: foreground prefill runs ahead of background, but once background
+    // starves for kShortFirstSteps (4) prefill steps it runs before foreground ends.
+    {
+        struct FairnessEngine final : BatchEngine {
+            std::mutex mu;
+            std::condition_variable cv;
+            struct Slot {
+                bool active = false;
+                int prompt_len = 0;
+                int pos = 0;
+                bool is_primer = false;
+                bool is_bg = false;
+            };
+            Slot slots[3];
+            bool hold_primer = true;
+            bool primer_entered = false;
+            std::vector<int> non_primer_steps;  // 0 = fg, 1 = bg
+
+            int slot_count() const override { return 3; }
+            int max_context() const override { return 128; }
+            bool token_is_eos(int32_t token) const override { return token == 2; }
+            StepPlanLimits step_plan_limits(int) const override { return {1, 4, 4, 4}; }
+            AdmitResult admit(uint64_t, const std::vector<int32_t> & prompt,
+                              const SamplerCfg &) override {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int i = 0; i < 3; ++i) {
+                    if (!slots[i].active) {
+                        slots[i].active = true;
+                        slots[i].prompt_len = (int)prompt.size();
+                        slots[i].pos = 0;
+                        slots[i].is_primer = (prompt.size() == 2);
+                        slots[i].is_bg = (prompt.size() == 16);
+                        AdmitResult r;
+                        r.status = AdmitResult::Status::admitted;
+                        r.slot = i;
+                        return r;
+                    }
+                }
+                return {AdmitResult::Status::busy, -1, {}};
+            }
+            StepResult step(const StepPlan & plan) override {
+                std::unique_lock<std::mutex> lk(mu);
+                StepResult res;
+                for (const auto & d : plan.decode) res.decode.push_back({d.slot, 2, false, {}});
+                for (const auto & sl : plan.prefills) {
+                    auto & s = slots[sl.slot];
+                    if (s.is_primer) {
+                        primer_entered = true;
+                        cv.notify_all();
+                        cv.wait(lk, [&] { return !hold_primer; });
+                    } else {
+                        non_primer_steps.push_back(s.is_bg ? 1 : 0);
+                    }
+                    s.pos = std::min(s.prompt_len, s.pos + sl.max_tokens);
+                    PrefillOutput out;
+                    out.slot = sl.slot;
+                    if (s.pos >= s.prompt_len) {
+                        out.status = PrefillOutput::Status::completed;
+                        out.token = 2;
+                    } else {
+                        out.status = PrefillOutput::Status::advanced;
+                    }
+                    res.prefills.push_back(std::move(out));
+                }
+                cv.notify_all();
+                return res;
+            }
+            void retire(int slot) override {
+                std::lock_guard<std::mutex> lk(mu);
+                slots[slot] = Slot{};
+                cv.notify_all();
+            }
+        };
+        struct FairnessBackend final : DiskPayloadBackend {
+            FairnessEngine engine;
+            BatchEngine * batch_engine() override { return &engine; }
+        };
+
+        auto backend_owner = std::make_unique<FairnessBackend>();
+        FairnessBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 128;
+        config.prefix_cache_cap = 0;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+
+        auto make_job = [&](std::vector<int32_t> prompt, bool bg, const char * id, int (&fds)[2]) {
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            auto job = std::make_unique<ServerJob>();
+            job->fd = fds[0];
+            job->req.format = ApiFormat::OPENAI_CHAT;
+            job->req.prompt_tokens = std::move(prompt);
+            job->req.max_output = 1;
+            job->req.stream = false;
+            job->req.background = bg;
+            job->req.model = "scheduler-test";
+            job->req.response_id = id;
+            return job;
+        };
+        int f0[2]{-1, -1}, f1[2]{-1, -1}, f2[2]{-1, -1};
+        auto j_primer = make_job({1, 100}, false, "primer", f0);
+        auto j_bg = make_job(std::vector<int32_t>(16, 200), true, "bg", f1);
+        auto j_fg = make_job(std::vector<int32_t>(24, 300), false, "fg", f2);
+
+        std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+        SchedulerTestHarness::enqueue(server, j_primer.get());
+        {
+            std::unique_lock<std::mutex> lk(backend.engine.mu);
+            TEST_ASSERT(backend.engine.cv.wait_for(lk, std::chrono::seconds(5),
+                [&] { return backend.engine.primer_entered; }));
+        }
+        // Enqueue background before foreground while primer is paused in step(),
+        // so both enter the scheduler cohort together on the very next tick.
+        SchedulerTestHarness::enqueue(server, j_bg.get());
+        SchedulerTestHarness::enqueue(server, j_fg.get());
+        {
+            std::lock_guard<std::mutex> lk(backend.engine.mu);
+            backend.engine.hold_primer = false;
+            backend.engine.cv.notify_all();
+        }
+        for (ServerJob * j : {j_primer.get(), j_bg.get(), j_fg.get()}) {
+            std::unique_lock<std::mutex> lk(j->mu);
+            TEST_ASSERT(j->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j->done; }));
+        }
+        SchedulerTestHarness::stop(server);
+        sched.join();
+        for (int fd : {f0[0], f0[1], f1[0], f1[1], f2[0], f2[1]}) close(fd);
+
+        const auto & steps = backend.engine.non_primer_steps;
+        TEST_ASSERT(steps.size() == 10);  // 6 fg chunks + 4 bg chunks
+        // Foreground takes the first 4 steps (priority over background).
+        TEST_ASSERT(steps[0] == 0 && steps[1] == 0 && steps[2] == 0 && steps[3] == 0);
+        // After kShortFirstSteps (4) starved steps, background runs BEFORE foreground finishes!
+        TEST_ASSERT(steps[4] == 1);
+        auto last_fg = std::find(steps.rbegin(), steps.rend(), 0);
+        TEST_ASSERT(last_fg != steps.rend());
+        const size_t last_fg_idx = (size_t)(steps.rend() - 1 - last_fg);
+        TEST_ASSERT(4u < last_fg_idx);
+    }
+
+    // Part B: disconnecting mid-prefill captures partial KV progress via
+    // slot_prefilled_tokens() + capture_slot_prefix() and restores it on the next request.
+    {
+        struct PartialEngine final : BatchEngine {
+            DiskPayloadBackend & backend;
+            std::mutex mu;
+            ServerJob * disconnect_on_chunk1 = nullptr;
+            bool active = false;
+            int prompt_len = 0;
+            int pos = 0;
+            int capture_calls = 0;
+            int captured_tokens = 0;
+            int restored_on_second = 0;
+            int admits = 0;
+
+            explicit PartialEngine(DiskPayloadBackend & b) : backend(b) {}
+            int slot_count() const override { return 2; }
+            int max_context() const override { return 8192; }
+            bool supports_prefix_store() const override { return true; }
+            bool prefix_store_in_backend_snapshots() const override { return true; }
+            size_t estimate_prefix_store_bytes(int) const override { return 256; }
+            bool token_is_eos(int32_t token) const override { return token == 2; }
+            StepPlanLimits step_plan_limits(int) const override { return {1, 2500, 2500, 2500}; }
+            int slot_prefilled_tokens(int slot) const override {
+                return (slot == 0 && active && pos > 0 && pos < prompt_len) ? pos : 0;
+            }
+            PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override {
+                std::lock_guard<std::mutex> lk(mu);
+                PrefixStoreEvent ev;
+                ev.ticket = ticket;
+                if (slot != 0 || !active || ticket.checkpoint.tokens != pos) {
+                    ev.status = PrefixStoreEvent::Status::failed;
+                    return ev;
+                }
+                const int idx = (int)ticket.checkpoint.id - 1;
+                backend.slots[idx] = DiskPayloadBackend::make(pos);
+                ev.status = PrefixStoreEvent::Status::saved;
+                ev.bytes = 256;
+                ++capture_calls;
+                captured_tokens = pos;
+                return ev;
+            }
+            AdmitResult admit(uint64_t id, const std::vector<int32_t> & p,
+                              const SamplerCfg & s) override {
+                return admit_with_prefix(id, p, s, {});
+            }
+            AdmitResult admit_with_prefix(uint64_t, const std::vector<int32_t> & prompt,
+                                          const SamplerCfg &, const PrefixStorePlan & plan) override {
+                std::lock_guard<std::mutex> lk(mu);
+                if (active) return {AdmitResult::Status::busy, -1, {}};
+                active = true;
+                prompt_len = (int)prompt.size();
+                pos = 0;
+                ++admits;
+                AdmitResult r;
+                r.status = AdmitResult::Status::admitted;
+                r.slot = 0;
+                if (plan.restore.valid()) {
+                    r.prefix_store.restored = plan.restore;
+                    pos = plan.restore.tokens;
+                    if (admits == 2) restored_on_second = plan.restore.tokens;
+                }
+                return r;
+            }
+            StepResult step(const StepPlan & plan) override {
+                std::lock_guard<std::mutex> lk(mu);
+                StepResult res;
+                for (const auto & d : plan.decode) res.decode.push_back({d.slot, 2, false, {}});
+                for (const auto & sl : plan.prefills) {
+                    pos = std::min(prompt_len, pos + sl.max_tokens);
+                    PrefillOutput out;
+                    out.slot = sl.slot;
+                    if (pos >= prompt_len) {
+                        out.status = PrefillOutput::Status::completed;
+                        out.token = 2;
+                    } else {
+                        out.status = PrefillOutput::Status::advanced;
+                        if (disconnect_on_chunk1) {
+                            disconnect_on_chunk1->client_disconnected.store(
+                                true, std::memory_order_release);
+                            disconnect_on_chunk1 = nullptr;
+                        }
+                    }
+                    res.prefills.push_back(std::move(out));
+                }
+                return res;
+            }
+            void retire(int) override {
+                std::lock_guard<std::mutex> lk(mu);
+                active = false;
+                pos = 0;
+                prompt_len = 0;
+            }
+            void discard_prefix_store(PrefixStoreRef cp) override { backend.drop((int)cp.id - 1); }
+        };
+        struct PartialBackend final : DiskPayloadBackend {
+            PartialEngine engine{*this};
+            BatchEngine * batch_engine() override { return &engine; }
+        };
+
+        auto backend_owner = std::make_unique<PartialBackend>();
+        PartialBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "qwen35";
+        config.max_ctx = 8192;
+        config.prefix_cache_cap = 4;
+        config.concurrent_prefix_cache = true;
+        config.concurrent_prefix_cache_max_bytes = 65536;
+        config.admission_coalesce_ms = 0;
+        HttpServer server(engine, tokenizer, config);
+
+        std::vector<int32_t> long_prompt(5000);
+        for (size_t i = 0; i < long_prompt.size(); ++i) {
+            long_prompt[i] = 100 + (int32_t)(i % 50);
+        }
+        long_prompt.front() = 1;
+        long_prompt.back() = 4;
+
+        int f1[2]{-1, -1}, f2[2]{-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, f1) == 0);
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, f2) == 0);
+        auto j1 = std::make_unique<ServerJob>();
+        j1->fd = f1[0];
+        j1->req.format = ApiFormat::OPENAI_CHAT;
+        j1->req.prompt_tokens = long_prompt;
+        j1->req.max_output = 1;
+        j1->req.stream = false;
+        j1->req.model = "scheduler-test";
+        j1->req.response_id = "partial-abort";
+        backend.engine.disconnect_on_chunk1 = j1.get();
+
+        std::thread sched([&] { SchedulerTestHarness::run(server, backend.engine); });
+        SchedulerTestHarness::enqueue(server, j1.get());
+        {
+            std::unique_lock<std::mutex> lk(j1->mu);
+            TEST_ASSERT(j1->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j1->done; }));
+        }
+
+        TEST_ASSERT(backend.engine.capture_calls == 1);
+        TEST_ASSERT(backend.engine.captured_tokens == 2500);
+        TEST_ASSERT(SchedulerTestHarness::prefix_cache(server).fast_cached_prefix_len(long_prompt) == 2500);
+
+        // Second request with the same prompt must restore the 2500-token partial capture.
+        auto j2 = std::make_unique<ServerJob>();
+        j2->fd = f2[0];
+        j2->req.format = ApiFormat::OPENAI_CHAT;
+        j2->req.prompt_tokens = long_prompt;
+        j2->req.max_output = 1;
+        j2->req.stream = false;
+        j2->req.model = "scheduler-test";
+        j2->req.response_id = "partial-restore";
+        SchedulerTestHarness::enqueue(server, j2.get());
+        {
+            std::unique_lock<std::mutex> lk(j2->mu);
+            TEST_ASSERT(j2->cv.wait_for(lk, std::chrono::seconds(5), [&] { return j2->done; }));
+        }
+        TEST_ASSERT(backend.engine.restored_on_second == 2500);
+
+        SchedulerTestHarness::stop(server);
+        sched.join();
+        for (int fd : {f1[0], f1[1], f2[0], f2[1]}) close(fd);
+    }
+
+    unlink(path.c_str());
+}
+#endif

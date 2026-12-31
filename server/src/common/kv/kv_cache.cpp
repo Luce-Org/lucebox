@@ -255,7 +255,8 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
                 return checkpoints_.estimate_bytes(target_cut);
             },
             reachable_from, checkpoints_.restore_point_spacing(), query.learned_cut,
-            lease.using_restore ? lease.restore_kv.cache_slot() : -1);
+            lease.using_restore ? lease.restore_kv.cache_slot() : -1,
+            /*boundaries=*/nullptr, /*credit_superseded=*/true, query.background);
         lease.snap = Checkpoint::of_cache_slot(lease.snap_reservation.slot());
         lease.snap_cut = lease.snap_reservation.target_cut();
     };
@@ -591,7 +592,8 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
             prompt, restored_len, query.prefer_head, forced_cut, out.restore_slot,
             [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
             /*reachable_from=*/0, checkpoints_.restore_point_spacing(), learned,
-            restore_kv_slot, plan_boundaries);
+            restore_kv_slot, plan_boundaries,
+            /*credit_superseded=*/true, query.background);
     };
     PrefixCache::InlineReservation capture =
         reserve_capture(query.forced_cut, query.learned_cut);
@@ -728,7 +730,8 @@ void KvCache::restored(const KvPlan & plan, const PrefixStoreAdmission & prefix,
 }
 
 PrefixCaptureTxn KvCache::plan_followup_capture(
-        const std::vector<int32_t> & prompt, int committed_tokens, int committed_slot) {
+        const std::vector<int32_t> & prompt, int committed_tokens,
+        int committed_slot, bool background) {
     if (!engine_ || !engine_->supported() || committed_tokens <= 0 ||
         committed_tokens >= (int)prompt.size() - 1) {
         return {};
@@ -739,7 +742,8 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
         committed_slot,
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, checkpoints_.restore_point_spacing(),
-        /*learned_cut=*/false, committed_slot, nullptr);
+        /*learned_cut=*/false, committed_slot, nullptr,
+        /*credit_superseded=*/true, background);
     if (!capture.active() || capture.slot() == committed_slot ||
         capture.target_cut() <= committed_tokens) {
         capture.cancel();
@@ -754,7 +758,8 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
 }
 
 PrefixCaptureTxn KvCache::plan_post_decode_capture(
-        const std::vector<int32_t> & full_tokens, int prompt_len, int keep_slot) {
+        const std::vector<int32_t> & full_tokens, int prompt_len,
+        int keep_slot, bool background) {
     if (!engine_ || !engine_->supported() || prompt_len <= 0 ||
         (int)full_tokens.size() <= prompt_len) {
         return {};
@@ -768,9 +773,38 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, /*restore_point_spacing=*/0,
         /*learned_cut=*/false, keep_slot, &bounds,
-        /*credit_superseded=*/false);
+        /*credit_superseded=*/false, background);
     if (!capture.active() || capture.slot() == keep_slot ||
         capture.target_cut() != target) {
+        capture.cancel();
+        return {};
+    }
+    PrefixCaptureTicket ticket;
+    ticket.id = next_capture_id_++;
+    if (next_capture_id_ == 0) next_capture_id_ = 1;
+    ticket.checkpoint = EngineCheckpoints::ref(
+        Checkpoint::of_cache_slot(capture.slot()), capture.target_cut());
+    return PrefixCaptureTxn(std::move(capture), engine.engine(), ticket);
+}
+
+PrefixCaptureTxn KvCache::plan_partial_prefill_capture(
+        const std::vector<int32_t> & prompt, int prefilled_tokens,
+        int restore_slot, bool background) {
+    if (!engine_ || !engine_->supported() || prefilled_tokens <= 0 ||
+        prefilled_tokens >= (int)prompt.size()) {
+        return {};
+    }
+    EngineCheckpoints & engine = *engine_;
+    const std::vector<int> bounds = {prefilled_tokens};
+    PrefixCache::InlineReservation capture = index_.reserve_inline_snap(
+        prompt, /*restored_prefix_len=*/0, /*prefer_tools_boundary=*/false,
+        /*forced_cut=*/prefilled_tokens, restore_slot,
+        [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, restore_slot, &bounds,
+        /*credit_superseded=*/false, background);
+    if (!capture.active() || capture.slot() == restore_slot ||
+        capture.target_cut() != prefilled_tokens) {
         capture.cancel();
         return {};
     }
