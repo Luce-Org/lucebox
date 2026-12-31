@@ -963,13 +963,29 @@ public:
         * replacing each $ref with absolute reference URL and populates _refs with the
         * respective referenced (sub)schema dictionaries.
         */
-        std::function<void(json &)> visit_refs = [&](json & n) {
+        auto is_data_keyword = [](const std::string & key) {
+            return key == "const" || key == "default" || key == "enum" ||
+                   key == "example" || key == "examples";
+        };
+        auto is_schema_map_keyword = [](const std::string & key) {
+            return key == "$defs" || key == "definitions" || key == "properties" ||
+                   key == "patternProperties" || key == "dependentSchemas" ||
+                   key == "dependencies";
+        };
+
+        std::function<void(json &, bool)> visit_refs = [&](json & n, bool in_map) {
             if (n.is_array()) {
                 for (auto & x : n) {
-                    visit_refs(x);
+                    visit_refs(x, false);
                 }
             } else if (n.is_object()) {
-                if (n.contains("$ref")) {
+                if (in_map) {
+                    for (auto & kv : n.items()) {
+                        visit_refs(kv.value(), false);
+                    }
+                    return;
+                }
+                if (n.contains("$ref") && n["$ref"].is_string()) {
                     std::string ref = n["$ref"];
                     if (_refs.find(ref) == _refs.end()) {
                         json target;
@@ -1008,14 +1024,17 @@ public:
                         _refs[ref] = target;
                     }
                 }
-                // Also next to a $ref: a recursive model keeps its $defs there.
+                // Also visit schema-bearing siblings next to a $ref (e.g. a recursive model's $defs),
+                // while skipping literal data keywords like default/examples/const/enum.
                 for (auto & kv : n.items()) {
-                    visit_refs(kv.value());
+                    const std::string & key = kv.key();
+                    if (key == "$ref" || is_data_keyword(key)) continue;
+                    visit_refs(kv.value(), is_schema_map_keyword(key));
                 }
             }
         };
 
-        visit_refs(schema);
+        visit_refs(schema, false);
     }
 
     std::string _generate_constant_rule(const json & value) {

@@ -464,6 +464,28 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_resolves_refs_in_defs_beside_a
     CHECK(!matches(grammar, R"({"center": {"x": 1}, "children": [{"x": 2}]})"));
 }
 
+// Literal "$ref" keys inside data keywords (default, examples, const, enum) must
+// not be treated as schema references, whereas properties literally named "default"
+// or "$ref" inside "properties" still map to real subschemas.
+TEST_CASE(OutputConstraintFixture, schema_grammar_skips_data_keywords_but_resolves_property_names) {
+    const std::string grammar = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
+        "$defs": {
+            "Point": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+        },
+        "type": "object",
+        "properties": {
+            "default": {"$ref": "#/$defs/Point"},
+            "$ref": {"type": "string"}
+        },
+        "required": ["default", "$ref"],
+        "default": {"$ref": "not-a-schema-ref"},
+        "examples": [{"$ref": "#/$defs/DoesNotExist"}]
+    })"));
+    CHECK(matches(grammar, R"({"default": {"x": 7}, "$ref": "ok"})"));
+    CHECK(!matches(grammar, R"({"default": {}, "$ref": "ok"})"));
+    CHECK(!matches(grammar, R"({"default": {"x": 7}, "$ref": 123})"));
+}
+
 // Merging several components copies the referenced properties in, so a model
 // that reaches the same allOf again has no finite grammar: refuse it.
 TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merge) {
