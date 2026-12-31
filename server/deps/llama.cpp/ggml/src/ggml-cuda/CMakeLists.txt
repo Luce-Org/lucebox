@@ -118,6 +118,8 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    file(GLOB   SRCS "template-instances/mmvq*.cu")
+    list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
     # mmb.cu (bf16 WMMA dequant GEMM), hc-mix.cu, and qsa.cu use AMD-specific
     # intrinsics and are only built through the HIP backend (ggml-hip globs

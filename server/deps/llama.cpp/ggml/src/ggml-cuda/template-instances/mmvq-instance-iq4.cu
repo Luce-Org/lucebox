@@ -1,0 +1,4 @@
+#include "../mmvq-case.cuh"
+
+DECL_MMVQ_CASE(GGML_TYPE_IQ4_NL);
+DECL_MMVQ_CASE(GGML_TYPE_IQ4_XS);
