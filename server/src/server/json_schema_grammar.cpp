@@ -1110,7 +1110,54 @@ public:
         return rule;
     }
 
+    // Reject schema keywords this converter cannot enforce in GBNF so a
+    // constrained reply cannot silently violate the caller's schema.
+    // Trivial no-ops (uniqueItems: false, minProperties: 0) are accepted.
+    bool _check_unsupported_constraints(const json & schema) {
+        const size_t errors_before = _errors.size();
+        if (schema.contains("multipleOf")) {
+            const json & val = schema["multipleOf"];
+            bool valid_positive = false;
+            if (val.is_number_unsigned()) {
+                valid_positive = val.get<uint64_t>() > 0;
+            } else if (val.is_number_integer()) {
+                valid_positive = val.get<int64_t>() > 0;
+            } else if (val.is_number_float()) {
+                const double d = val.get<double>();
+                valid_positive = std::isfinite(d) && d > 0.0;
+            }
+            _errors.push_back(valid_positive
+                ? "Unsupported JSON schema keyword 'multipleOf': " + schema.dump()
+                : "multipleOf must be a positive finite number: " + schema.dump());
+        }
+        if (schema.contains("uniqueItems")) {
+            const json & val = schema["uniqueItems"];
+            if (!val.is_boolean()) {
+                _errors.push_back("uniqueItems must be a boolean: " + schema.dump());
+            } else if (val.get<bool>()) {
+                _errors.push_back("Unsupported JSON schema keyword 'uniqueItems': " + schema.dump());
+            }
+        }
+        if (schema.contains("minProperties")) {
+            const json & val = schema["minProperties"];
+            if (!val.is_number_integer()) {
+                _errors.push_back("minProperties must be a non-negative integer: " + schema.dump());
+            } else if (!val.is_number_unsigned() && val.get<int64_t>() < 0) {
+                _errors.push_back("minProperties must be non-negative: " + schema.dump());
+            } else if ((val.is_number_unsigned() ? val.get<uint64_t>() : static_cast<uint64_t>(val.get<int64_t>())) > 0) {
+                _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+            }
+        }
+        if (schema.contains("contains")) {
+            _errors.push_back("Unsupported JSON schema keyword 'contains': " + schema.dump());
+        }
+        return _errors.size() == errors_before;
+    }
+
     std::string visit(const json & schema, const std::string & name) {
+        if (schema.is_object() && !_check_unsupported_constraints(schema)) {
+            return "";
+        }
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1220,6 +1267,9 @@ public:
                     add_component(_refs[ref], is_required);
                     ref_chain.erase(ref);
                 } else {
+                    if (comp_schema.is_object() && !_check_unsupported_constraints(comp_schema)) {
+                        return;
+                    }
                     if (schema_type.is_string()) {
                         if (comp_schema.contains("type") && comp_schema["type"].is_string() &&
                             comp_schema["type"] != schema_type) {
