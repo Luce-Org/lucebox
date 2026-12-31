@@ -373,6 +373,15 @@ std::vector<ChatMessage> normalize_chat_messages(
     return chat_msgs;
 }
 
+// The tags of a tool call. Some vocabularies have them as control tokens, like
+// the chat markers, which are not text.
+static bool is_call_tag(const std::string & raw) {
+    return raw == "<tool_call>" || raw == "</tool_call>" ||
+           raw == "<arg_key>" || raw == "</arg_key>" ||
+           raw == "<arg_value>" || raw == "</arg_value>" ||
+           raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]";
+}
+
 TokenDelivery classify_generated_token(
         Tokenizer & tokenizer, SseEmitter & emitter,
         int32_t token, std::string & text) {
@@ -381,10 +390,12 @@ TokenDelivery classify_generated_token(
     const std::string piece = tokenizer.token_text(token);
     const bool ends_turn = token == tokenizer.eos_id() || token == tokenizer.eos_chat_id();
 
-    // The grammar admits a token in the JSON for its text, also one that would
-    // open a call or the thinking elsewhere. Control tokens are not text.
+    // The grammar admits a token in the JSON for its text, also a tag that would
+    // open a call or the thinking elsewhere. Chat markers are left out: a model
+    // that may not end its turn yet can fall back to one.
     if (emitter.in_json_answer()) {
-        if (ends_turn || tokenizer.is_control_token(token)) return TokenDelivery::kSkip;
+        const bool tag = is_call_tag(raw) || raw == "<think>" || raw == "</think>";
+        if (ends_turn || (tokenizer.is_control_token(token) && !tag)) return TokenDelivery::kSkip;
         text = piece;
         return TokenDelivery::kText;
     }
@@ -445,10 +456,7 @@ TokenDelivery classify_generated_token(
     // added special/control tokens. Keep them so the parser can reconstruct
     // OpenAI `tool_calls` objects (undeclared calls were already suppressed
     // above by suppress_undeclared_tool_protocol_token).
-    if (raw == "<tool_call>" || raw == "</tool_call>" ||
-        raw == "<arg_key>" || raw == "</arg_key>" ||
-        raw == "<arg_value>" || raw == "</arg_value>" ||
-        raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]") {
+    if (is_call_tag(raw)) {
         text = raw;
         return TokenDelivery::kText;
     }

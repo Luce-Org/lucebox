@@ -13492,7 +13492,7 @@ static ChatReply send_chat(HttpServer & server, const json & body) {
 }
 
 // Structured output and forced calls on the models that put a header ahead of each message (Muse,
-// Inkling 2), and on four that do not. A JSON answer is never taken for the arguments of a tool.
+// Inkling 2), and on six that do not. A JSON answer is never taken for the arguments of a tool.
 // LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
 TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
     struct Model {
@@ -13544,6 +13544,16 @@ TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
          "", "", "", "</think>", "", "</assistant>", "",
          "<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>" + command + "</arg_value>\n</tool_call>",
          "<tool_call>"},
+        // Its calls begin with two newlines.
+        {"deepseek4", "deepseek4", "LUCE_CHAT_GOLDEN_DEEPSEEK4_GGUF", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
+         {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"},
+         "", "", "", "</think>", "", "<｜end▁of▁sentence｜>", "",
+         "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">" +
+         command + "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", "<｜DSML｜tool_calls>"},
+        // Its tags are control tokens.
+        {"qwen4exp", "qwen4", "LUCE_CHAT_GOLDEN_QWEN4_GGUF",
+         {"<|endoftext|>", "<|im_end|>", "<|im_start|>", "<tool_call>", "</tool_call>", "<think>", "</think>"}, {},
+         "", "", "", "</think>", "", "<|im_end|>", "", qwen_call, "<tool_call>"},
     };
 
     const json schema = {{"type", "object"}, {"properties", {{"steps", {{"type", "string"}}}}},
@@ -13560,7 +13570,7 @@ TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
     };
     const json list = root_format({{"type", "array"}, {"items", {{"type", "string"}}}});
     const json text_only = root_format({{"type", "string"}});
-    const std::string grammar = R"("{\"steps\":\"" [A-Za-z. ]+ "\"}")";
+    const std::string grammar = R"("{\"steps\":\"" [^"]+ "\"}")";
     enum : unsigned {
         kCalls = 1,         // the model wants to call the tool, not to answer
         kLongAnswer = 2,    // its answer is longer than the thinking budget
@@ -13597,6 +13607,8 @@ TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
         {"grammar", {{"grammar", "root ::= " + grammar}}},
         {"grammar, long answer", {{"grammar", "root ::= " + grammar}}, kLongAnswer},
         {"grammar, short limit", {{"grammar", "root ::= " + grammar}}, kShortLimit},
+        {"grammar, names a tag", {{"grammar", "root ::= " + grammar}}, kNamesTag},
+        {"grammar, no call allowed", {{"grammar", "root ::= " + grammar}, {"tools", clock}, {"tool_choice", "none"}}},
         {"grammar with the header", json::object(), kWithHeader},
         {"grammar of a call with its header", {{"tools", tools}}, kWithHeader | kCalls},
         {"grammar of a thought and an answer", json::object(), kWithHeader | kThinks},
@@ -13620,9 +13632,9 @@ TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
                 return is(kArray) ? "[\"" + value + "\"]" : is(kString) ? "\"" + value + "\""
                                   : "{\"steps\":\"" + value + "\"}";
             };
-            // A control token is no text: the client gets the rest.
-            const bool control = tok.tokenizer.is_control_token(encode(m.tag)[0]);
-            const std::string answer = answer_with(m.tag), delivered = answer_with(control ? "" : m.tag);
+            // Inkling's is a chat marker and no text: the client gets the rest.
+            const bool marker = std::string(m.arch) == "inkling2";
+            const std::string answer = answer_with(m.tag), delivered = answer_with(marker ? "" : m.tag);
             const std::string text = is(kCalls) ? m.call_header + m.call : m.answer + answer;
             const std::string thought = "I should answer in JSON.";
 

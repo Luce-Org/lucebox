@@ -3652,14 +3652,15 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
         req.max_output = std::max(req.max_output, std::min(
             with_header, config_.max_ctx - (int) req.prompt_tokens.size()));
     }
-    req.json_answer = !schema.is_null();
+    // With tools, JSON of a client's grammar can also be the arguments of a call.
+    req.json_answer = !schema.is_null() || (is_custom && !has_tools);
     OutputConstraint::Options options;
     if (req.started_in_thinking) {
         http_detail::configure_thinking_wait(
             options, config_, tokenizer_, chat_codec_ ? chat_codec_->id() : std::string());
     }
-    // Matched behind the output's leading white space, which Muse's header starts with.
-    for (std::string & opener : openers) opener.erase(0, opener.find_first_not_of(' '));
+    // Matched behind the output's leading white space, which some openers start with.
+    for (std::string & opener : openers) opener.erase(0, opener.find_first_not_of(" \t\r\n"));
     options.release_prefixes = std::move(openers);
     options.calls_only = must_call;
     req.sampler.constraint = std::make_shared<OutputConstraint>(

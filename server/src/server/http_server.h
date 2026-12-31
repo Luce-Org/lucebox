@@ -725,7 +725,8 @@ struct ParsedRequest {
     // thinking (e.g. NemoChonk): keeps the force-close guard active without
     // capping total output below max_output.
     bool                      thinking_unbounded_total = false;
-    // response_format asks for JSON: a reply that begins with it is the answer.
+    // A reply that begins with JSON is the answer: response_format asks for it,
+    // or a client's grammar describes it and no tool can be called.
     bool                      json_answer = false;
     // True when apply_request_reasoning applied config.default_reasoning_effort.
     bool                      default_reasoning_applied = false;
