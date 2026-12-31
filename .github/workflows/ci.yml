@@ -62,10 +62,17 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          manual_only=()
+          # TEMPORARY (2026-12-30): dgx-gb10 is offline; keep plan summary honest.
+          # Remove this block alongside the gpu-tests workflow_dispatch guard below
+          # once dgx-gb10 (or lucebox-rtx3090) is back online.
+          if [ "$EVENT" != workflow_dispatch ]; then
+            manual_only+=(--manual-only dgx)
+          fi
           if [ "$EVENT" = pull_request ]; then
-            python3 .github/ci/ci_plan.py --base HEAD^1 --head HEAD >> "$GITHUB_OUTPUT"
+            python3 .github/ci/ci_plan.py --base HEAD^1 --head HEAD "${manual_only[@]}" >> "$GITHUB_OUTPUT"
           else
-            python3 .github/ci/ci_plan.py --full >> "$GITHUB_OUTPUT"
+            python3 .github/ci/ci_plan.py --full "${manual_only[@]}" >> "$GITHUB_OUTPUT"
           fi
 
   uv-workspace:
@@ -79,22 +86,32 @@ jobs:
       # setup-uv reads uv's version list from raw.githubusercontent.com once, with a
       # fixed 5-second timeout and no retry (an exact version still reads it, to find
       # the download), so a slow fetch fails the job before any work. Try it twice.
+      # Disable prune-cache because `uv cache prune --ci` strips pre-built wheels
+      # (leaving an empty ~2 KB cache when all deps are wheels), and only write the
+      # cache from refs/heads/main so off-main runs never write isolated ref-scoped
+      # entries into the 10 GB repo-wide Actions cache quota.
       - id: setup-uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         continue-on-error: true
         with:
           version: "0.11.x"
           enable-cache: true
+          prune-cache: false
+          save-cache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-dependency-glob: "uv.lock"
       - if: steps.setup-uv.outcome == 'failure'
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           version: "0.11.x"
           enable-cache: true
+          prune-cache: false
+          save-cache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-dependency-glob: "uv.lock"
 
       - name: Verify uv lockfile and workspace sync
-        # Installs dev tooling in the same sync pass (skipping the torch wheel;
+        # Installs dev tooling in the same sync pass; check_uv_workspace.sh
+        # expands `--no-install-package torch` from uv.lock to also skip
+        # torch-only transitive GPU wheels (~3.1 GB unused on this CPU runner;
         # build-megakernel below runs the cu128 torch sync).
         env:
           UV_WORKSPACE_SYNC_ARGS: "--extra dev --no-install-package torch"
@@ -120,6 +137,11 @@ jobs:
     timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
+      # Trusted-writer cache policy: only refs/heads/main seeds the shared GHA
+      # sccache that all PRs inherit; PRs, merge_group, and off-main dispatches
+      # stay read-only so they never write isolated ref-scoped objects into the
+      # 10 GB repo quota.
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
@@ -216,18 +238,21 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # Twice, as in uv-workspace: one slow read of uv's version list fails setup-uv.
-      # Omit uv cache here so the ~2.5 GB cu128 torch wheel doesn't compete with
-      # sccache for the 10 GB GHA cache quota (this job only runs when megakernel
-      # or workspace deps change, and downloading torch takes ~25s).
+      # Explicitly disable uv cache (setup-uv v8 enables caching by default) so the
+      # ~2.5 GB cu128 torch wheel never competes with sccache for the 10 GB GHA cache
+      # quota (this job only runs when megakernel or workspace deps change, and
+      # downloading torch takes ~25s).
       - id: setup-uv
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         continue-on-error: true
         with:
           version: "0.11.x"
+          enable-cache: false
       - if: steps.setup-uv.outcome == 'failure'
         uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
           version: "0.11.x"
+          enable-cache: false
 
       - name: Populate venv with cu128 torch + setuptools
         # First pass: install the workspace's default deps. luce declares
@@ -287,8 +312,13 @@ jobs:
     # do not weaken the approval policy while this job runs fork code.
     # Gate only on the fast plan step, not uv-workspace or the hosted CPU build,
     # so NVIDIA verification starts immediately in parallel.
+    # TEMPORARY (2026-12-30): dgx-gb10 has been offline since ~2026-12-17,
+    # leaving every C++ CI run queued for 24h until auto-cancellation. Only
+    # manual dispatch runs until dgx-gb10 (or lucebox-rtx3090) is back; drop
+    # both this event_name check and the `--manual-only dgx` block in `plan`
+    # to restore automatic PR and main verification.
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.dgx != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plan.outputs.dgx != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -903,6 +933,7 @@ jobs:
     timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
@@ -990,6 +1021,7 @@ jobs:
       ROCM_VERSION: 10.0.0
       HIP_ARCH: gfx1201
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
       SCCACHE_CACHE_MULTIARCH: "1"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
