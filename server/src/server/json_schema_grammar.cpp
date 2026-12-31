@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -124,19 +125,8 @@ static int64_t integer_bound(const json & value, bool round_up) {
     return static_cast<int64_t>(round_up ? std::ceil(n) : std::floor(n));
 }
 
-static std::string bounded_integer_rule(const json & schema) {
-    int64_t lower = -kMaxInteger, upper = kMaxInteger;
-    if (schema.contains("minimum")) lower = std::max(lower, integer_bound(schema["minimum"], true));
-    if (schema.contains("maximum")) upper = std::min(upper, integer_bound(schema["maximum"], false));
-    if (schema.contains("exclusiveMinimum")) {
-        lower = std::max(lower, integer_bound(schema["exclusiveMinimum"], false) + 1);
-    }
-    if (schema.contains("exclusiveMaximum")) {
-        upper = std::min(upper, integer_bound(schema["exclusiveMaximum"], true) - 1);
-    }
-    if (lower > upper) throw std::runtime_error("no integer within the schema's bounds and 16-digit limit");
-
-    std::ostringstream out;
+// Appends the alternatives that match the integers from lo to hi, both >= 0.
+static void append_integer_range(std::ostringstream & out, int64_t lo, int64_t hi) {
     auto digit_range = [&](char from, char to) {
         out << "[";
         if (from == to) {
@@ -222,32 +212,272 @@ static std::string bounded_integer_rule(const json & schema) {
 
     // Compare endpoints at their original widths: the suffix of 105 is
     // "05", not "5". All complete widths in between share one repetition.
-    const auto magnitude = [&](int64_t lo, int64_t hi) {
-        const auto from = std::to_string(lo), to = std::to_string(hi);
-        if (from.size() == to.size()) {
-            uniform_range(from, to);
-            return;
-        }
-        uniform_range(from, std::string(from.size(), '9'));
-        const bool full_last = to.find_first_not_of('9') == std::string::npos;
-        const size_t last_width = full_last ? to.size() : to.size() - 1;
-        if (last_width > from.size()) {
-            out << " | [1-9] ";
-            more_digits(from.size(), last_width - 1);
-        }
-        if (!full_last) {
-            out << " | ";
-            uniform_range("1" + std::string(to.size() - 1, '0'), to);
-        }
-    };
+    const auto from = std::to_string(lo), to = std::to_string(hi);
+    if (from.size() == to.size()) {
+        uniform_range(from, to);
+        return;
+    }
+    uniform_range(from, std::string(from.size(), '9'));
+    const bool full_last = to.find_first_not_of('9') == std::string::npos;
+    const size_t last_width = full_last ? to.size() : to.size() - 1;
+    if (last_width > from.size()) {
+        out << " | [1-9] ";
+        more_digits(from.size(), last_width - 1);
+    }
+    if (!full_last) {
+        out << " | ";
+        uniform_range("1" + std::string(to.size() - 1, '0'), to);
+    }
+}
+
+static std::string bounded_integer_rule(const json & schema) {
+    int64_t lower = -kMaxInteger, upper = kMaxInteger;
+    if (schema.contains("minimum")) lower = std::max(lower, integer_bound(schema["minimum"], true));
+    if (schema.contains("maximum")) upper = std::min(upper, integer_bound(schema["maximum"], false));
+    if (schema.contains("exclusiveMinimum")) {
+        lower = std::max(lower, integer_bound(schema["exclusiveMinimum"], false) + 1);
+    }
+    if (schema.contains("exclusiveMaximum")) {
+        upper = std::min(upper, integer_bound(schema["exclusiveMaximum"], true) - 1);
+    }
+    if (lower > upper) throw std::runtime_error("no integer within the schema's bounds and 16-digit limit");
+
+    std::ostringstream out;
     out << "(";
     if (lower <= 0) {
         out << "\"-\" (";
-        magnitude(std::max<int64_t>(0, -upper), -lower);
+        append_integer_range(out, std::max<int64_t>(0, -upper), -lower);
         out << ")";
         if (upper >= 0) out << " | ";
     }
-    if (upper >= 0) magnitude(std::max<int64_t>(0, lower), upper);
+    if (upper >= 0) append_integer_range(out, std::max<int64_t>(0, lower), upper);
+    return out.str() + ") space";
+}
+
+// The number rule writes at most 16 digits on each side of the point. Bounds
+// are compared as fixed-width digit strings, which stay exact where a double
+// would not. One extra leading digit holds the bounds beyond that limit.
+// Precision contract: bounds arrive through nlohmann::ordered_json (IEEE-754
+// binary64 for floats, 64-bit integer for integers), so float bounds are
+// enforced at their shortest round-trip IEEE-754 decimal representation.
+// Exponents are emitted only when every exponent of that sign keeps values
+// within the schema's bounds (sound subset of RFC 8259 scientific notation).
+constexpr size_t kWholeDigits = 17, kFractionDigits = 16;
+
+struct DecimalBound {
+    bool negative = false;
+    bool zero = true;
+    bool exact = true;  // false when digits past the 16th decimal were cut
+    std::string digits = std::string(kWholeDigits + kFractionDigits, '0');
+};
+
+static DecimalBound decimal_bound(const json & value) {
+    if (!value.is_number() || !std::isfinite(value.get<double>())) {
+        throw std::runtime_error("number bounds must be finite numbers");
+    }
+    std::string text;
+    if (value.is_number_float()) {
+        // The shortest form that parses back is the decimal the schema wrote;
+        // dump() may add digits to it (0.09656 -> 0.09656000000000001).
+        char buffer[32];
+        const auto res = std::to_chars(buffer, buffer + sizeof(buffer), value.get<double>());
+        if (res.ec != std::errc{}) {
+            throw std::runtime_error("failed to format finite number bound");
+        }
+        text.assign(buffer, res.ptr);
+    } else {
+        text = value.dump();
+    }
+    DecimalBound bound;
+    std::string digits;
+    int point = 0;
+    bool seen_point = false;
+    for (size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (c == '-') {
+            bound.negative = true;
+        } else if (c == '.') {
+            seen_point = true;
+        } else if (c == 'e' || c == 'E') {
+            point += std::stoi(text.substr(i + 1));
+            break;
+        } else {
+            digits += c;
+            if (!seen_point) point++;
+        }
+    }
+    for (size_t i = 0; i < digits.size(); i++) {
+        if (digits[i] == '0') continue;
+        bound.zero = false;
+        const int at = static_cast<int>(kWholeDigits) - point + static_cast<int>(i);
+        if (at < 0) {
+            bound.digits.assign(bound.digits.size(), '9');
+            break;
+        }
+        if (at < static_cast<int>(bound.digits.size())) {
+            bound.digits[at] = digits[i];
+        } else {
+            bound.exact = false;
+        }
+    }
+    return bound;
+}
+
+// The next representable decimal up or down. Never called on the last one.
+static std::string step_decimal(std::string digits, bool up) {
+    const char wrap = up ? '9' : '0';
+    size_t i = digits.size();
+    while (i > 0 && digits[i - 1] == wrap) {
+        digits[--i] = up ? '0' : '9';
+    }
+    if (i > 0) digits[i - 1] += up ? 1 : -1;
+    return digits;
+}
+
+// The magnitudes allowed for one sign. An empty `high` allows none.
+struct MagnitudeRange {
+    std::string low = std::string(kWholeDigits + kFractionDigits, '0');
+    std::string high = "0" + std::string(kWholeDigits + kFractionDigits - 1, '9');
+    // A negative exponent only moves a value toward zero and a positive one only
+    // away from it, so each is safe unless a bound lies in that direction.
+    bool can_shrink = true, can_grow = true;
+
+    bool empty() const { return high < low; }
+
+    void at_least(const DecimalBound & bound, bool exclusive) {
+        const bool beyond = bound.digits[0] != '0';
+        low = std::max(low, !beyond && (exclusive || !bound.exact) ? step_decimal(bound.digits, true) : bound.digits);
+        can_shrink = can_shrink && bound.zero;
+    }
+    void at_most(const DecimalBound & bound, bool exclusive) {
+        if (exclusive && bound.exact) {
+            if (bound.digits.find_first_not_of('0') == std::string::npos) {
+                high.clear();
+            } else {
+                high = std::min(high, step_decimal(bound.digits, false));
+            }
+        } else {
+            high = std::min(high, bound.digits);
+        }
+        can_grow = false;
+    }
+};
+
+// Applies `value >= bound`. For `value <= bound`, negate the bound and swap the signs.
+static void apply_lower_bound(DecimalBound bound, bool exclusive, MagnitudeRange & positive, MagnitudeRange & negative) {
+    if (bound.negative && !bound.zero) {
+        negative.at_most(bound, exclusive);
+        return;
+    }
+    positive.at_least(bound, exclusive);
+    if (bound.zero && !exclusive) {
+        negative.at_most(bound, false);  // "-0" is still zero
+    } else {
+        negative.high.clear();
+    }
+}
+
+// Appends a rule for the decimals from low to high, digit strings of the same
+// width. Trailing zeros may be left out, down to min_digits.
+static void append_fraction_range(std::ostringstream & out, const std::string & low, const std::string & high, size_t min_digits) {
+    const size_t width = low.size();
+    if (width == 0) return;
+    const bool from_zero = low.find_first_not_of('0') == std::string::npos;
+    const bool only_zeros = high.find_first_not_of('0') == std::string::npos;
+    const bool to_nines = high.find_first_not_of('9') == std::string::npos;
+    if (only_zeros || (from_zero && to_nines)) {
+        out << (only_zeros ? "[0]{" : "[0-9]{") << min_digits << "," << width << "}";
+        return;
+    }
+    const std::string low_rest = low.substr(1), high_rest = high.substr(1);
+    const std::string zeros(width - 1, '0'), nines(width - 1, '9');
+    out << "(";
+    if (low[0] == high[0]) {
+        out << "[" << low[0] << "] ";
+        append_fraction_range(out, low_rest, high_rest, 0);
+    } else {
+        // Digits whose remaining decimals are all allowed share one class.
+        const char first = low_rest == zeros ? low[0] : low[0] + 1;
+        const char last = high_rest == nines ? high[0] : high[0] - 1;
+        const char * separator = "";
+        if (first != low[0]) {
+            out << "[" << low[0] << "] ";
+            append_fraction_range(out, low_rest, nines, 0);
+            separator = " | ";
+        }
+        if (first <= last) {
+            out << separator << "[" << first << "-" << last << "] ";
+            append_fraction_range(out, zeros, nines, 0);
+            separator = " | ";
+        }
+        if (last != high[0]) {
+            out << separator << "[" << high[0] << "] ";
+            append_fraction_range(out, zeros, high_rest, 0);
+        }
+    }
+    out << ")";
+    if (from_zero && min_digits == 0) out << "?";
+}
+
+static void append_decimal_range(std::ostringstream & out, const MagnitudeRange & range) {
+    const std::string zeros(kFractionDigits, '0'), nines(kFractionDigits, '9');
+    const int64_t low = std::stoll(range.low.substr(0, kWholeDigits));
+    const int64_t high = std::stoll(range.high.substr(0, kWholeDigits));
+    const std::string low_fraction = range.low.substr(kWholeDigits);
+    const std::string high_fraction = range.high.substr(kWholeDigits);
+
+    const char * separator = "";
+    const auto append = [&](int64_t from, int64_t to, const std::string & from_fraction, const std::string & to_fraction) {
+        out << separator << "(";
+        append_integer_range(out, from, to);
+        out << ") (\".\" ";
+        append_fraction_range(out, from_fraction, to_fraction, 1);
+        out << ")" << (from_fraction == zeros ? "?" : "");
+        separator = " | ";
+    };
+    out << "(";
+    if (low == high) {
+        append(low, high, low_fraction, high_fraction);
+    } else {
+        // Only the whole parts at either end restrict the decimals.
+        const int64_t first = low_fraction == zeros ? low : low + 1;
+        const int64_t last = high_fraction == nines ? high : high - 1;
+        if (first != low) append(low, low, low_fraction, nines);
+        if (first <= last) append(first, last, zeros, nines);
+        if (last != high) append(high, high, zeros, high_fraction);
+    }
+    out << ")";
+    if (range.can_shrink || range.can_grow) {
+        const char * sign = !range.can_grow ? "\"-\"" : !range.can_shrink ? "\"+\"?" : "[-+]?";
+        out << " ([eE] " << sign << " [0-9]{1,16})?";
+    }
+}
+
+static std::string bounded_number_rule(const json & schema) {
+    MagnitudeRange positive, negative;
+    for (const bool exclusive : {false, true}) {
+        const char * minimum = exclusive ? "exclusiveMinimum" : "minimum";
+        const char * maximum = exclusive ? "exclusiveMaximum" : "maximum";
+        if (schema.contains(minimum)) {
+            apply_lower_bound(decimal_bound(schema[minimum]), exclusive, positive, negative);
+        }
+        if (schema.contains(maximum)) {
+            DecimalBound bound = decimal_bound(schema[maximum]);
+            bound.negative = !bound.negative;
+            apply_lower_bound(bound, exclusive, negative, positive);
+        }
+    }
+    if (positive.empty() && negative.empty()) {
+        throw std::runtime_error("no number within the schema's bounds and 16-digit limits");
+    }
+    std::ostringstream out;
+    out << "(";
+    if (!negative.empty()) {
+        out << "\"-\" ";
+        append_decimal_range(out, negative);
+        if (!positive.empty()) out << " | ";
+    }
+    if (!positive.empty()) append_decimal_range(out, positive);
     return out.str() + ") space";
 }
 
@@ -1375,6 +1605,8 @@ public:
             return _add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, min_len, max_len) + " \"\\\"\" space");
         } else if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
             return _add_rule(rule_name, bounded_integer_rule(schema));
+        } else if (schema_type == "number" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
+            return _add_rule(rule_name, bounded_number_rule(schema));
         } else if (schema_type == "object") {
             return _add_rule(rule_name, _add_primitive("object", PRIMITIVE_RULES.at("object")));
         } else {
@@ -1382,7 +1614,6 @@ public:
                 _errors.push_back("Unrecognized schema: " + schema.dump());
                 return "";
             }
-            // TODO: support minimum, maximum, exclusiveMinimum, exclusiveMaximum at least for zero
             return _add_primitive(rule_name == "root" ? "root" : schema_type.get<std::string>(), PRIMITIVE_RULES.at(schema_type.get<std::string>()));
         }
     }
