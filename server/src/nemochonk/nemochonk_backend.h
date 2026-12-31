@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common/model_backend.h"
+#include "common/paged_attention_config.h"
 #include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
 
@@ -36,11 +37,11 @@ struct NemochonkBackendConfig {
     std::string     mmproj_path;                   // vision projector; empty = text only
     int             mmproj_gpu = -1;               // optional GPU for the projector (-1 = target)
     size_t          max_request_images = MAX_REQUEST_IMAGES;
-    int             chunk     = 512;
-    int             stream_fd = -1;
+    int             chunk         = 512;
+    int             stream_fd     = -1;
     int             max_concurrency = 1;
-    int             pflash_gpu = -1;
-    size_t          pflash_bytes = 0;
+    int             pflash_gpu    = -1;
+    size_t          pflash_bytes  = 0;
     size_t          pflash_bytes_per_token = 0;
 };
 
@@ -231,7 +232,10 @@ private:
     ggml_backend_sched_t   draft_sched_    = nullptr;  // MTP draft graphs (own addresses)
     ggml_backend_sched_t   kv_sched_       = nullptr;  // MTP KV catch-up graphs
     NemoChonkWeights       w_;
+    NemochonkSlotStates    slot_states_;
     NemochonkCache         cache_;
+    int                    n_slots_        = 1;
+    int                    n_mtp_slots_    = 0;
     int                    chunk_          = 512;
     int                    max_ctx_        = 0;
     size_t                 snapshot_bytes_ = 0;

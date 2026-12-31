@@ -8082,9 +8082,12 @@ void HttpServer::publish_memory_report() {
             {"slots", std::move(slots)},
         }},
     };
-    std::lock_guard<std::mutex> lock(memory_report_mu_);
-    memory_report_ = std::move(out);
-    ++memory_report_requests_;
+    {
+        std::lock_guard<std::mutex> lock(memory_report_mu_);
+        memory_report_ = std::move(out);
+        ++memory_report_requests_;
+    }
+    refresh_residency_bytes();
 }
 
 // Resident and peak resident set of this process, read now.

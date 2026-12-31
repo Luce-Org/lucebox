@@ -180,6 +180,7 @@ struct NemoChonkPlacementPlan {
     bool opt_router_exp = false;
     bool tok_embd_gpu = false;
     int  ep_slots = 0;
+    int  n_mtp_slots = 0;
     std::vector<std::string>  shard_paths;
     std::vector<FileIdentity> shard_identities;
 };
@@ -321,6 +322,7 @@ struct NemoChonkWeights {
     std::shared_ptr<NemochonkHotSet> hot;
     NemoChonkKeptTargetPlan kept_target_plan;
 
+    int n_mtp_slots = 0;
     NemoChonkMtpWeights mtp;
 };
 

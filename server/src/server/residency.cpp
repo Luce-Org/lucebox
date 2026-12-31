@@ -45,8 +45,10 @@ json residency_to_json(const ModelBackend::Residency & r) {
 
 }  // namespace
 
-void HttpServer::refresh_residency(const char * last_event, double seconds, const std::string & error) {
-    const ModelBackend::Residency r = backend_.residency();
+void HttpServer::publish_residency_snapshot(const ModelBackend::Residency & r,
+                                            const char * last_event, double seconds,
+                                            const std::string & error) {
+    last_residency_bytes_ = r.bytes;
     residency_released_.store(!r.released.empty(), std::memory_order_release);
     json info = residency_to_json(r);
     info["swap_group"] = swap_group_ ? json(swap_group_->dir()) : json(nullptr);
@@ -64,7 +66,6 @@ void HttpServer::refresh_residency(const char * last_event, double seconds, cons
         info["counts"] = std::move(counts);
         residency_info_ = std::move(info);
     }
-    rebudget_prefix_cache();
     if (swap_group_) {
         luce::server::SwapMember self;
 #if defined(_WIN32)
@@ -82,6 +83,18 @@ void HttpServer::refresh_residency(const char * last_event, double seconds, cons
             std::fprintf(stderr, "[swap] could not write this member's file in %s\n", swap_group_->dir().c_str());
         }
     }
+}
+
+void HttpServer::refresh_residency(const char * last_event, double seconds, const std::string & error) {
+    const ModelBackend::Residency r = backend_.residency();
+    publish_residency_snapshot(r, last_event, seconds, error);
+    rebudget_prefix_cache();
+}
+
+void HttpServer::refresh_residency_bytes() {
+    const ModelBackend::Residency r = backend_.residency();
+    if (!r.supported || r.bytes == last_residency_bytes_) return;
+    publish_residency_snapshot(r, /*last_event=*/nullptr, 0.0, std::string());
 }
 
 bool HttpServer::residency_release(const std::vector<int> & gpus, std::string & error) {

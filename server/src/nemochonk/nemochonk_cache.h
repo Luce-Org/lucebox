@@ -4,6 +4,7 @@
 #include "nemochonk_internal.h"
 #include "common/pinned_stage.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +20,42 @@ constexpr int kNemochonkDraftShortVocab = 32768;
 constexpr int kNemochonkDraftShortBase  = 28672;
 constexpr int kNemochonkDraftShortRing  = kNemochonkDraftShortVocab - kNemochonkDraftShortBase;
 
+struct NemochonkSlotStates {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    std::vector<ggml_tensor *> state; // per layer: F32 [ssm_d_state, ssm_d_state, ssm_n_group, n_slots] for Recr layers, nullptr for Attn
+    int n_slots = 0;
+};
+
+bool create_nemochonk_slot_states(ggml_backend_t backend, const NemoChonkWeights & w,
+                                  int n_slots, NemochonkSlotStates & out);
+void free_nemochonk_slot_states(NemochonkSlotStates & s);
+
+constexpr int kNemochonkMaxBatchedVerifySlots = 4;
+constexpr int kNemochonkMaxBatchedWorkspaces = 6;
+
+inline int nemochonk_batched_workspace_cap(int n_slots) {
+    if (n_slots <= 1) return 0;
+    return std::min(kNemochonkMaxBatchedWorkspaces, std::max(2, n_slots));
+}
+
+int nemochonk_affordable_mtp_slots(int n_slots,
+                                   bool mtp_enabled,
+                                   size_t mtp_extra_bytes_one,
+                                   bool vram_known,
+                                   int64_t avail_for_mtp_bytes,
+                                   int64_t spare_after_all_experts_bytes);
+
+int nemochonk_mtp_depth_env();
+
+bool nemochonk_gdn_verify_rollback_supported(ggml_backend_t backend, int ssm_d_state);
+
+void nemochonk_add_sched_buffer_bytes(ggml_backend_sched_t sched,
+                                      ggml_backend_t target_backend,
+                                      ggml_backend_t expert_backend,
+                                      size_t & target_bytes,
+                                      size_t & expert_bytes);
+
 struct NemochonkCache {
     int max_ctx = 0;
     int max_ctx_pad = 0;
@@ -26,8 +63,10 @@ struct NemochonkCache {
     int n_layer = 0;
     int n_attn = 0;
     int n_recr = 0;
-    int n_vocab = 0;
     int n_embd = 0;
+    int n_vocab = 0;
+    bool model_has_mtp = false;
+    const NemochonkSlotStates * slot_states = nullptr;
 
     ggml_backend_t        backend = nullptr;  // device backend owning buf
     ggml_context *        ctx = nullptr;
@@ -63,7 +102,6 @@ struct NemochonkCache {
         int kind = 0;
         int a = 0;
         int b = 0;
-        int c = 0;
         uint64_t last_use = 0;
         ggml_context * ctx = nullptr;
         ggml_cgraph * gf = nullptr;
@@ -72,8 +110,6 @@ struct NemochonkCache {
         ggml_tensor * in_hidden = nullptr;
         ggml_tensor * in_mask = nullptr;
         ggml_tensor * in_pos = nullptr;
-        ggml_tensor * in_mask2 = nullptr;
-        ggml_tensor * in_pos2 = nullptr;
         ggml_tensor * out_logits = nullptr;
         ggml_tensor * out_logits_expert = nullptr;
         ggml_tensor * out_hidden = nullptr;
@@ -150,8 +186,64 @@ struct NemochonkSnapshot {
     size_t stored_bytes = 0;
 };
 
+struct NemochonkBatchedWorkspace {
+    int batch_slots = 0;
+    int rows_per_slot = 0;
+    bool verify = false;
+    bool want_hidden = false;
+    bool full_logits = false;
+    bool need_greedy = false;
+    uint64_t last_use = 0;
+    std::vector<const NemochonkCache *> caches;
+    std::vector<int> kv_pads;            // per-slot allocated kv_pad span
+    std::vector<size_t> mask_offsets;    // per-slot float offset in in_mask_all (64-float aligned)
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    void * gallocr = nullptr;
+    ggml_backend_sched_t sched = nullptr;
+    ggml_backend_t split_cpu = nullptr;
+    bool direct = false;
+    bool split_cached = false;
+    ggml_tensor * in_embed = nullptr;
+    ggml_tensor * in_mask_all = nullptr;
+    ggml_tensor * in_pos_all = nullptr;
+    ggml_tensor * in_slot_ids = nullptr;
+    ggml_tensor * out_hidden = nullptr;
+    ggml_tensor * out_logits = nullptr;
+    ggml_tensor * out_logits_expert = nullptr;
+    ggml_tensor * out_best = nullptr;
+    ggml_tensor * out_best_val = nullptr;
+    ggml_tensor * out_best_expert = nullptr;
+    ggml_tensor * out_best_val_expert = nullptr;
+    std::vector<ggml_tensor *> expert_nodes;
+    PinnedStage io_stage;
+    PinnedStage io_stage_expert;
+    std::vector<float> scratch_mask;
+    std::vector<int64_t> scratch_pos;
+    std::vector<int32_t> scratch_slots;
+};
+
+void free_nemochonk_batched_workspace(NemochonkBatchedWorkspace & ws,
+                                      ggml_backend_t target_backend,
+                                      ggml_backend_t expert_backend = nullptr);
+
+void nemochonk_add_batched_workspace_bytes(const NemochonkBatchedWorkspace & ws,
+                                           ggml_backend_t target_backend,
+                                           ggml_backend_t expert_backend,
+                                           size_t & target_bytes,
+                                           size_t & expert_bytes);
+
+void nemochonk_add_cache_graph_bytes(const NemochonkCache & c,
+                                     ggml_backend_t target_backend,
+                                     ggml_backend_t expert_backend,
+                                     size_t & target_bytes,
+                                     size_t & expert_bytes);
+
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
-                            int max_ctx, NemochonkCache & out);
+                            int max_ctx, NemochonkCache & out,
+                            bool with_mtp = true,
+                            const NemochonkSlotStates * slot_states = nullptr,
+                            int state_slot = -1);
 void clear_nemochonk_stable_graphs(NemochonkCache & c,
                                    ggml_backend_t target_backend,
                                    ggml_backend_t expert_backend = nullptr);
