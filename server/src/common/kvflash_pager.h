@@ -399,8 +399,8 @@ public:
     void reset() {
 #ifdef KVFLASH_HAS_ASYNC_DMA
         sync_page_stream_();
-        for (auto & st : chunks_) free_host_buffer_(st);
 #endif
+        for (auto & st : chunks_) st.host.reset();
         chunks_.clear();
         free_blocks_.clear();
         pending_free_.clear();
@@ -1677,9 +1677,6 @@ private:
         }
         return true;
     }
-    void free_host_buffer_(ChunkState & st) {
-        st.host.reset();
-    }
 
 #ifdef KVFLASH_HAS_ASYNC_DMA
 
@@ -1841,7 +1838,7 @@ private:
 
     // Free one chunk's host backing store.
     void release_host_(ChunkState & st) {
-        free_host_buffer_(st);
+        st.host.reset();
         st.on_host = false;
     }
 
@@ -1901,8 +1898,8 @@ private:
         page_work_queued_ = false;
         // Free pinned host buffers unconditionally: page_out() may have
         // allocated them even when stream creation failed (default-stream path).
-        for (auto & st : chunks_) free_host_buffer_(st);
 #endif
+        for (auto & st : chunks_) st.host.reset();
         has_pending_page_in_ = false;
     }
 

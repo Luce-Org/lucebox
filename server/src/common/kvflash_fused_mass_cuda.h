@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "ggml-cuda.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -125,7 +127,8 @@ bool kvflash_k2_quantize_paged_q8(
     KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k, size_t pool_nb2,
     int L, int HK, int D, int ct, int block_size,
     const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_k2_slots,
-    void * k2_dev, std::string * err = nullptr, bool * out_synced = nullptr);
+    void * k2_dev, std::string * err = nullptr, bool * out_synced = nullptr,
+    void * fence_stream = nullptr);
 
 // Batch-quantize flat host Q8_0 K archives (`host_q8_k[i]` has L*HK*ct*(D/32)*34 bytes,
 // matching `evict_chunks` host layout) into `dst_k2_slots[i]` on GPU using bounded
@@ -144,5 +147,48 @@ bool kvflash_fused_run_paged(
     const int8_t * q8, const float * qd, const float * qsum,
     size_t max_partial_bytes, float * out_mean, float * out_top, float * out_max,
     KvFlashFusedTiming * tm, std::string * err);
+
+// Zero-copy host allocation mapped to integrated UMA worker GPU (e.g. Strix
+// Halo hip:1) via mmap + MADV_NOHUGEPAGE + hipHostRegisterMapped|Portable.
+// Returns nullptr when unavailable (discrete CUDA / single-GPU).
+uint8_t * kvflash_halo_host_alloc(size_t bytes, const uint8_t ** out_halo_dev_ptr);
+void kvflash_halo_host_free(uint8_t * ptr, size_t bytes);
+
+inline size_t kvflash_dcbox_plane_bytes(int head_dim) {
+    if (head_dim == 128) return sizeof(DcBoxChunkPlane128);
+    if (head_dim == 256) return sizeof(DcBoxChunkPlane);
+    return 0;
+}
+
+inline size_t kvflash_dcbox256_chunk_bytes(int L, int HK, int head_dim = 256) {
+    const size_t pb = kvflash_dcbox_plane_bytes(head_dim);
+    if (L <= 0 || HK <= 0 || pb == 0) return 0;
+    return (size_t)L * (size_t)HK * pb;
+}
+
+// Quantize paged Q8_0 K+V chunks (D in {128, 256}, ct=64, B=16) directly on GPU and copy
+// the resulting L*HK DcBoxChunkPlane / DcBoxChunkPlane128 descriptors into host-accessible
+// `dcbox_host` at slot offsets `dst_slots[i] * kvflash_dcbox256_chunk_bytes(L, HK, head_dim)`.
+bool kvflash_dcbox256_quantize_paged_q8(
+    KvFlashFusedWs * ws,
+    const std::vector<const uint8_t *> & pool_k,
+    const std::vector<const uint8_t *> & pool_v,
+    size_t pool_nb2, int L, int HK, int ct, int block_size,
+    const std::vector<int32_t> & phys_blocks,
+    const std::vector<int32_t> & dst_slots,
+    void * dcbox_host, std::string * err = nullptr,
+    bool * out_synced = nullptr, void * fence_stream = nullptr,
+    int head_dim = 256);
+
+// Quantize flat host Q8_0 K+V chunks (same host layout as evict_chunks) into
+// host-accessible `dcbox_host` at `dst_slots[i]`. Works both on GPU (via `ws`
+// when non-null) and directly on CPU (when `ws == nullptr`, e.g. CoW unit tests).
+bool kvflash_dcbox256_quantize_flat_q8(
+    KvFlashFusedWs * ws, int L, int HK, int ct,
+    const std::vector<const uint8_t *> & host_q8_k,
+    const std::vector<const uint8_t *> & host_q8_v,
+    const std::vector<int32_t> & dst_slots,
+    void * dcbox_host, std::string * err = nullptr,
+    bool * out_synced = nullptr, int head_dim = 256);
 
 }  // namespace luce::common
