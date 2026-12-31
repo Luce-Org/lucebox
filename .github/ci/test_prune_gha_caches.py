@@ -153,6 +153,26 @@ def test_list_caches_paginates_and_aborts_on_malformed_incomplete_or_duplicate()
     ):
         assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
 
+    # Cross-page total_count discrepancy aborts listing.
+    with mock.patch.object(
+        prune_gha_caches,
+        "_api_request",
+        side_effect=[
+            (200, {"total_count": 101, "actions_caches": page1}),
+            (200, {"total_count": 100, "actions_caches": []}),
+        ],
+    ):
+        assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
+
+    # Missing, negative, or boolean total_count aborts listing.
+    for bad_total in (None, -1, True, "1"):
+        with mock.patch.object(
+            prune_gha_caches,
+            "_api_request",
+            return_value=(200, {"total_count": bad_total, "actions_caches": []}),
+        ):
+            assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
+
     # Duplicate IDs across pages abort listing.
     with mock.patch.object(
         prune_gha_caches,

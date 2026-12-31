@@ -176,6 +176,7 @@ def list_caches(
 
     entries: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
+    expected_total: int | None = None
     params: dict[str, str] = {"key": prefix, "per_page": "100"}
     if ref:
         params["ref"] = ref
@@ -195,6 +196,14 @@ def list_caches(
         if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
             print(
                 f"prune_gha_caches: missing/invalid total_count on page {page}; aborting cleanup",
+                file=sys.stderr,
+            )
+            return None
+        if expected_total is None:
+            expected_total = total_count
+        elif total_count != expected_total:
+            print(
+                f"prune_gha_caches: total_count changed from {expected_total} to {total_count} on page {page}; aborting cleanup",
                 file=sys.stderr,
             )
             return None
@@ -221,17 +230,17 @@ def list_caches(
                 return None
             seen_ids.add(cid)
         entries.extend(batch)
-        if len(entries) > total_count:
+        if len(entries) > expected_total:
             print(
-                f"prune_gha_caches: received {len(entries)} entries exceeding total_count={total_count}; aborting cleanup",
+                f"prune_gha_caches: received {len(entries)} entries exceeding total_count={expected_total}; aborting cleanup",
                 file=sys.stderr,
             )
             return None
-        if len(entries) == total_count:
+        if len(entries) == expected_total:
             return entries
         if len(batch) < 100:
             print(
-                f"prune_gha_caches: short page {page} returned {len(entries)}/{total_count} entries; aborting cleanup",
+                f"prune_gha_caches: short page {page} returned {len(entries)}/{expected_total} entries; aborting cleanup",
                 file=sys.stderr,
             )
             return None

@@ -1134,6 +1134,20 @@ struct ggml_cuda_mmvq_moe_launch_opts {
 };
 ggml_cuda_mmvq_moe_launch_opts ggml_cuda_mmvq_parse_moe_launch_opts();
 
+// Externally linked per-specialization cache accessors (reference only
+// external-linkage helpers so ODR is satisfied across translation units).
+template <ggml_type type>
+inline bool ggml_cuda_mmvq_rdna4_moe_enabled_cached() {
+    static const bool enabled = ggml_cuda_mmvq_rdna4_moe_enabled();
+    return enabled;
+}
+
+template <ggml_type type>
+inline const ggml_cuda_mmvq_moe_launch_opts & ggml_cuda_mmvq_moe_launch_opts_cached() {
+    static const ggml_cuda_mmvq_moe_launch_opts opts = ggml_cuda_mmvq_parse_moe_launch_opts();
+    return opts;
+}
+
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
@@ -1493,10 +1507,9 @@ static bool mmvq_moe_matches_single_column(const int cc, const int ncols_x, cons
 }
 
 template <ggml_type type>
-inline bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmvq_parameter_table_id table_id,
+static bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmvq_parameter_table_id table_id,
                                       const int warp_size) {
-    static const bool enabled = ggml_cuda_mmvq_rdna4_moe_enabled();
-    if (!enabled || !GGML_CUDA_CC_IS_RDNA4(cc) || table_id != MMVQ_PARAMETERS_RDNA4 || warp_size != 32) {
+    if (!ggml_cuda_mmvq_rdna4_moe_enabled_cached<type>() || !GGML_CUDA_CC_IS_RDNA4(cc) || table_id != MMVQ_PARAMETERS_RDNA4 || warp_size != 32) {
         return false;
     }
     switch (type) {

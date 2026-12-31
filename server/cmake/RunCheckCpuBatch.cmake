@@ -77,8 +77,12 @@ if(NOT _passed EQUAL EXPECTED_COUNT)
             set(_entered_test "")
         endif()
     endforeach()
-    if(NOT _skipped_cases)
-        # Fallback: re-run all cases from this batch individually.
+    math(EXPR _expected_skips "${EXPECTED_COUNT} - ${_passed}")
+    list(LENGTH _skipped_cases _found_skips)
+    if(NOT _found_skips EQUAL _expected_skips)
+        # Fallback: re-run all cases from this batch individually whenever
+        # verbose parsing could not account for every skipped case (e.g., if a
+        # test printed to stdout without a trailing newline before skipping).
         set(_skipped_cases ${_keywords})
     endif()
     file(WRITE "${SKIP_REPORT_FILE}" "")

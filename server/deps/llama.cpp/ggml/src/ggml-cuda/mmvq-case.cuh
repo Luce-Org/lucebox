@@ -1841,7 +1841,7 @@ static void mul_mat_vec_q_moe_launch_rpb(
 }
 
 template <ggml_type type>
-inline void mul_mat_vec_q_moe_launch(
+static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
@@ -1850,7 +1850,7 @@ inline void mul_mat_vec_q_moe_launch(
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
     const int cc_dev = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    static const ggml_cuda_mmvq_moe_launch_opts opts = ggml_cuda_mmvq_parse_moe_launch_opts();
+    const ggml_cuda_mmvq_moe_launch_opts & opts = ggml_cuda_mmvq_moe_launch_opts_cached<type>();
     const bool sparse_warp_blocks        = opts.sparse_warp_blocks;
     const bool compact_masked_ids        = opts.compact_masked_ids;
     const bool aligned_shared_ids        = ggml_cuda_mmvq_moe_align_shared_ids();
