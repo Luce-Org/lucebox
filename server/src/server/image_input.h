@@ -21,7 +21,6 @@ struct ImageInputLimits {
 };
 
 struct ImageRequestPolicy {
-    bool chat_completions = false;
     bool image_capable = false;
     // Text that stands for one image in the rendered prompt; the backend's
     // chat template maps it to the model's image marker. Users may not send it.
@@ -32,8 +31,14 @@ struct ImageRequestPolicy {
     std::string part_separator;
 };
 
+// Whether a content part is text or an image, in the form of any of the APIs.
+bool is_text_part(const nlohmann::json & part);
+bool is_image_part(const nlohmann::json & part);
 bool parse_image_data_url(std::string_view url, EncodedImage & image,
                           std::string & error, size_t max_bytes = MAX_IMAGE_BYTES);
+// Takes the images out of the messages of any of the APIs, in user messages and
+// in tool results; the placeholder stands in the place of each. A tool result's
+// image that cannot be taken becomes a note to the model instead of an error.
 bool extract_chat_images(const nlohmann::json & messages,
                          std::string_view placeholder,
                          nlohmann::json & normalized,

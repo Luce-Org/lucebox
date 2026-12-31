@@ -150,6 +150,16 @@ The server uses the request's `temperature` when it has one, then the model
 card's sampling defaults (skipped by a card with
 `"default_sampling": "greedy"`), then `0` (greedy).
 
+### Images
+
+With a model that has its [vision projector](../docs/image-input.md), Claude
+Code can look at PNG and JPEG files, at images you paste, and at screenshots
+from MCP servers. The server takes no other formats: when Claude Code reads a
+GIF or WebP file, the model gets a note in place of the picture and has to
+convert the file first. A session sends all of its images with every request,
+and the default limit is 16: start the server with `--max-request-images 0` for
+longer ones.
+
 ## 5. Troubleshooting
 
 ### Claude Code still asks you to log in, or `/status` has no `Anthropic base URL` line

@@ -4031,8 +4031,9 @@ bool HttpServer::render_messages_to_tokens(
         const std::vector<ChatMessage> & chat_messages,
         const ParsedRequest & req, bool add_generation_prompt,
         std::string & rendered, std::vector<int32_t> & tokens,
-        std::string & error, std::string * context) {
+        std::string & error, std::string * context, std::vector<MessageLayout> * layout) {
     if (context) context->clear();
+    if (layout) layout->clear();
     if (!chat_codec_) {
         if (!render_messages_to_text(chat_messages, req, add_generation_prompt, rendered, error)) {
             return false;
@@ -4048,6 +4049,7 @@ bool HttpServer::render_messages_to_tokens(
     rendered = prompt.text();
     tokens = prompt.tokens(tokenizer_);
     if (context) *context = std::move(prompt.context);
+    if (layout) *layout = std::move(prompt.messages);
     return true;
 }
 
@@ -4115,21 +4117,46 @@ bool HttpServer::render_messages_to_text(
     return true;
 }
 
+// The backend takes the images in the order of their placeholders in the
+// prompt. A template can move a message there: DeepSeek's sorts the results of
+// a turn by their calls.
+static void put_images_in_prompt_order(
+        const std::vector<ChatMessage> & chat_messages, const std::vector<MessageLayout> & layout,
+        const std::string & placeholder, std::vector<EncodedImage> & images) {
+    if (images.size() < 2 || layout.size() != chat_messages.size()) return;
+    std::vector<std::pair<size_t, size_t>> order;  // where the message begins, the image
+    for (size_t m = 0; m < chat_messages.size(); ++m) {
+        const ChatMessage & message = chat_messages[m];
+        if (message.role != "user" && message.role != "tool") continue;
+        for (size_t at = 0; (at = message.content.find(placeholder, at)) != std::string::npos;
+             at += placeholder.size()) {
+            order.emplace_back(layout[m].content.begin, order.size());
+        }
+    }
+    if (order.size() != images.size()) return;
+    std::sort(order.begin(), order.end());
+    std::vector<EncodedImage> ordered;
+    for (const auto & [begin, image] : order) ordered.push_back(std::move(images[image]));
+    images = std::move(ordered);
+}
+
 // Render messages to prompt text and tokenize into req.prompt_tokens.
 bool HttpServer::render_and_tokenize_request(
         SocketHandle fd, const std::vector<ChatMessage> & chat_messages,
-        ParsedRequest & req) {
+        ParsedRequest & req, std::vector<EncodedImage> & images) {
     std::string error;
+    std::vector<MessageLayout> layout;
     if (!render_messages_to_tokens(chat_messages, req,
                                    /*add_generation_prompt=*/true,
                                    req.rendered_prompt, req.prompt_tokens, error,
-                                   &req.prompt_context)) {
+                                   &req.prompt_context, &layout)) {
         // The template rejected these messages: a client error, which a
         // client must not retry as it would a server failure.
         send_error(fd, 400, error);
         return false;
     }
     req.started_in_thinking = prompt_ends_in_open_think(req.rendered_prompt, config_.arch);
+    put_images_in_prompt_order(chat_messages, layout, backend_.image_placeholder(), images);
     return true;
 }
 
@@ -4322,7 +4349,6 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
             json normalized;
             std::string extraction_error;
             const ImageRequestPolicy image_policy{
-                req.format == ApiFormat::OPENAI_CHAT,
                 config_.image_input_enabled,
                 backend_.image_placeholder(),
                 backend_.image_part_separator()};
@@ -4384,7 +4410,7 @@ bool HttpServer::handle_model_request(SocketHandle fd, ParsedRequest & req,
             }
         }
 
-        if (!render_and_tokenize_request(fd, render_messages, req)) return true;
+        if (!render_and_tokenize_request(fd, render_messages, req, encoded_images)) return true;
 
         // Overflow-only context pruning (server/context_prune.h): normal turns
         // stay untouched (preserving interleaved thinking and prefix cache hits).

@@ -65,6 +65,68 @@ int main() {
         check(normalized[1]["content"] == mixed[1]["content"], "a message without images was joined");
         check(images.size() == 2, "separator changed the images");
 
+        // The Responses and Messages APIs' image parts, and the images in the
+        // results of tools: an item, blocks of a user message, a message.
+        const auto input_image = [](const std::string & url) {
+            return json{{"type", "input_image"}, {"image_url", url}};
+        };
+        const auto image_block = [](const std::string & type, const std::string & data) {
+            return json{{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", type}, {"data", data}}}};
+        };
+        const auto result_block = [](const json & content) {
+            return json{{"type", "tool_result"}, {"tool_use_id", "c1"}, {"content", content}};
+        };
+        const json agent = json::array({
+            {{"role", "user"}, {"content", json::array({text_part("look"), input_image(jpeg)})}},
+            {{"type", "function_call_output"}, {"call_id", "c1"}, {"output", json::array({input_image(png)})}},
+            {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", json::array({image_part(jpeg)})}},
+            {{"role", "user"}, {"content", json::array({text_part("now"), image_block("image/jpeg", "/9j/"),
+                result_block(json::array({text_part("page"), image_block("image/png", "iVBORw0KGgo=")}))})}}});
+        for (const char * separator : {"", "\n\n"}) {
+            check(extract_chat_images(agent, IMAGE_PLACEHOLDER, normalized, images, error, {}, separator),
+                  "an API's images rejected");
+            // A result goes ahead of the text of its message in the prompt.
+            std::string types;
+            for (const auto & taken : images) types += taken.mime_type.substr(6) + " ";
+            check(types == "jpeg png jpeg png jpeg ", "images out of the prompt's order");
+            check(normalized.dump().find("iVBOR") == std::string::npos, "an API's image stayed in the messages");
+            check(normalized[3].dump().find("\"tool_use_id\":\"c1\"") != std::string::npos, "tool result lost");
+        }
+        check(normalized[1]["output"] == IMAGE_PLACEHOLDER, "call output differs");
+        check(normalized[3]["content"][0]["content"] == "page\n\n" + std::string(IMAGE_PLACEHOLDER), "tool result differs");
+        check(normalized[3]["content"][1]["text"] == "now\n\n" + std::string(IMAGE_PLACEHOLDER), "user text differs");
+        json kept = agent;
+        redact_image_urls(kept);
+        check(kept.dump().find("iVBOR") == std::string::npos && kept.dump().find("/9j/") == std::string::npos,
+              "redaction leaves an API's image data");
+        check(kept[3]["content"][2]["content"][0]["text"] == "page", "redaction alters a tool result");
+
+        // An image that cannot be taken is an error in the user's message. In
+        // a tool's result the model reads why, and the request goes on.
+        ImageInputLimits two;
+        two.image_count = 2;
+        const std::pair<json, std::string> unusable[] = {
+            {json::array({image_block("image/gif", "R0lG")}), "images must be base64 JPEG or PNG data"},
+            {json::array({image_block("image/png", "/9j/")}), "image bytes do not match PNG media type"},
+            {json::array({{{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/a.png"}}}}}),
+             "image source must be base64 data"},
+            {json::array({{{"type", "input_image"}, {"file_id", "file-1"}}}), "input_image must have a string image_url"},
+            {json::array({input_image("https://example.com/a.png")}), "images must be base64 JPEG or PNG data"},
+            {json::array({input_image(png), input_image(png)}), "too many images in request"}};
+        for (const auto & [parts, reason] : unusable) {
+            json content = json::array({input_image(png)});
+            for (const auto & part : parts) content.push_back(part);
+            check(!extract_chat_images(json::array({{{"role", "user"}, {"content", content}}}), IMAGE_PLACEHOLDER,
+                                       normalized, images, error, two), "an unusable image accepted");
+            check(error == reason, "unexpected error for an unusable image");
+            check(extract_chat_images(json::array({{{"role", "user"}, {"content", json::array({result_block(content)})}}}),
+                                      IMAGE_PLACEHOLDER, normalized, images, error, two), "a tool result's image is an error");
+            const json & shown = normalized[0]["content"][0]["content"];
+            check(images.size() == parts.size() && shown[0]["text"] == IMAGE_PLACEHOLDER,
+                  "an unusable image took another with it");
+            check(shown.back()["text"] == "[image omitted: " + reason + "]", "no reason for the model");
+        }
+
         const json plain = json::array({{{"role", "user"}, {"content", "hello"}},
                                        {{"role", "assistant"}, {"content", "hi"}, {"tool_calls", json::array()}}});
         check(extract_chat_images(plain, IMAGE_PLACEHOLDER, normalized, images, error) && normalized == plain && images.empty(), "text-only request changed");

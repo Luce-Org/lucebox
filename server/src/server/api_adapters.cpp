@@ -16,9 +16,11 @@
 
 #include "api_adapters.h"
 
+#include "image_input.h"
 #include "prompt_normalize.h"
 #include "tool_parser.h"
 
+#include <algorithm>
 #include <string_view>
 #include <unordered_map>
 
@@ -92,21 +94,50 @@ nlohmann::ordered_json normalize_tool_arguments(const json * arguments) {
     return nlohmann::ordered_json{{"arguments", *arguments}};
 }
 
-// Text of an Anthropic tool_result block: a string, or the text blocks of an
-// array (images and documents have no text form here).
-std::string anthropic_tool_result_text(const json & block) {
-    if (!block.contains("content")) return {};
-    const auto & content = block["content"];
+// What a model without image input gets for an image: the user may ask about
+// it, and it can be all of a tool's result. Where the model has image input,
+// the image's placeholder is a text part by now (prepare_request_images).
+constexpr const char * kImageOmitted = "[image omitted: no image input for this model]";
+
+// Text of a message's content parts, joined as the model's template joins them.
+// The note for an image gets a line of its own.
+std::string message_text(const json & parts, const char * separator) {
+    std::string text;
+    bool first = true, after_note = false;
+    for (const auto & part : parts) {
+        const bool image = is_image_part(part);
+        if (!image && !is_text_part(part)) continue;
+        if (!first) text += image || after_note ? "\n" : separator;
+        text += image ? kImageOmitted : part.value("text", "");
+        first = false;
+        after_note = image;
+    }
+    return text;
+}
+
+// Text of a tool's result: a string, or the text parts of an array (documents
+// have no text form here).
+std::string tool_result_text(const json & content) {
     if (content.is_string()) return content.get<std::string>();
     std::string text;
     if (content.is_array()) {
         for (const auto & part : content) {
-            if (!part.is_object() || part.value("type", "") != "text") continue;
+            const bool image = is_image_part(part);
+            if (!image && !is_text_part(part)) continue;
             if (!text.empty()) text += "\n";
-            text += part.value("text", "");
+            text += image ? kImageOmitted : part.value("text", "");
         }
     }
     return text;
+}
+
+// The output of a Responses API call: text or content parts. Any other JSON
+// is shown as it is.
+std::string function_call_output_text(const json & output) {
+    const bool parts = output.is_array() && std::any_of(output.begin(), output.end(), [](const json & part) {
+        return is_text_part(part) || is_image_part(part) || tool_json_string(part, "type") == "input_file";
+    });
+    return output.is_string() || parts ? tool_result_text(output) : output.dump();
 }
 
 }  // namespace
@@ -204,11 +235,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                 }
                 if (item_type == "function_call_output") {
                     std::string output;
-                    if (m.contains("output") && m["output"].is_string()) {
-                        output = m["output"].get<std::string>();
-                    } else if (m.contains("output")) {
-                        output = m["output"].dump();
-                    }
+                    if (m.contains("output")) output = function_call_output_text(m["output"]);
                     std::string call_id = tool_json_string(m, "call_id");
                     if (call_id.empty()) call_id = tool_json_string(m, "id");
                     chat_msgs.push_back({"tool", std::move(output),
@@ -252,19 +279,15 @@ std::vector<ChatMessage> normalize_chat_messages(
             // Anthropic tool results precede any user text in the same turn.
             if (anthropic_blocks && cm.role == "user") {
                 bool has_results = false;
-                std::string text;
                 for (const auto & part : m["content"]) {
-                    if (!part.is_object()) continue;
-                    const std::string ptype = part.value("type", "");
-                    if (ptype == "tool_result") {
-                        chat_msgs.push_back({"tool", anthropic_tool_result_text(part),
-                                             part.value("tool_use_id", "")});
-                        has_results = true;
-                    } else if (ptype == "text") {
-                        text += part.value("text", "");
-                    }
+                    if (!part.is_object() || part.value("type", "") != "tool_result") continue;
+                    const auto result = part.find("content");
+                    chat_msgs.push_back({"tool", result == part.end() ? "" : tool_result_text(*result),
+                                         part.value("tool_use_id", "")});
+                    has_results = true;
                 }
                 if (has_results) {
+                    std::string text = message_text(m["content"], "");
                     if (!text.empty()) chat_msgs.push_back({"user", std::move(text)});
                     continue;
                 }
@@ -311,17 +334,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                 if (m.contains("content") && m["content"].is_string()) {
                     text = m["content"].get<std::string>();
                 } else if (m.contains("content") && m["content"].is_array()) {
-                    // Parts joined as the model's template joins them.
-                    bool first = true;
-                    for (const auto & part : m["content"]) {
-                        if (!part.is_object()) continue;
-                        const std::string ptype = part.value("type", "");
-                        if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
-                            if (!first) text += text_part_separator;
-                            text += part.value("text", "");
-                            first = false;
-                        }
-                    }
+                    text = message_text(m["content"], text_part_separator);
                 }
                 if (!text.empty()) {
                     if (cm.content.empty()) {
