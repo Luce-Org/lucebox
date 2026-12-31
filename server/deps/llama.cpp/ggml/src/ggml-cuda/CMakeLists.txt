@@ -115,18 +115,27 @@ if (CUDAToolkit_FOUND)
     file(GLOB   SRCS "template-instances/fattn-mma*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmq*.cu")
+    # RDNA tile twins (*-big, *-rows32, *-rows64) and ROCmFPX MMQ instances
+    # are dispatched only on RDNA 3.5/4 (HIP); ggml-hip globs them directly.
+    list(FILTER SRCS EXCLUDE REGEX "-(big|rows32|rows64)\\.cu$|_rocmfp[0-9a-z_]*\\.cu$")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
+    file(GLOB   SRCS "template-instances/mmvq*.cu")
+    list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    # mmb.cu (bf16 WMMA dequant GEMM), hc-mix.cu, and qsa.cu use AMD-specific
-    # intrinsics and are only built through the HIP backend (ggml-hip globs
-    # ggml-cuda/*.cu). hc-cn.cu (GGML_OP_HC_COMBINE_NORM) is portable CUDA/HIP
-    # and is required by qwen4exp graphs on NVIDIA CUDA as well as HIP.
+    # mmb.cu (bf16 WMMA dequant GEMM), hc-mix.cu, qsa.cu, and the DS4V vision
+    # files (guarded by GGML_HIP_DS4V_VISION) are HIP-only and built through
+    # ggml-hip (which globs ggml-cuda/*.cu). hc-cn.cu (GGML_OP_HC_COMBINE_NORM)
+    # is portable CUDA/HIP and is required by qwen4exp graphs on NVIDIA CUDA too.
     list(REMOVE_ITEM GGML_SOURCES_CUDA
         "${CMAKE_CURRENT_SOURCE_DIR}/mmb.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/hc-mix.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/qsa.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vision-av.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vision-bias.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vision-rotary.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vision-softmax.cu"
     )
 
     if(GGML_CUDA_BLACKWELL_CONSUMER)

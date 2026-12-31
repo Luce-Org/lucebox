@@ -20,6 +20,8 @@
 // to the ROCmFP2/FP3 MIX codebook formats.
 
 #include "mix-wmma-moe.cuh"
+
+#if defined(GGML_USE_HIP)
 #include "unary.cuh"
 #include "mmid.cuh"
 #include "rocmfp2_mix.cuh"
@@ -632,3 +634,35 @@ void ggml_cuda_mix_wmma_moe_pair_glu(ggml_backend_cuda_context & ctx, const ggml
     ggml_tensor * d[2] = {gate_dst, glu_dst};
     mix_wmma_moe_run(ctx, w, d, 2, src1, ids, gate_dst, limit);
 }
+#else
+bool ggml_cuda_mix_wmma_moe_available(int) {
+    return false;
+}
+
+uint64_t ggml_cuda_mix_wmma_moe_launch_count() {
+    return 0;
+}
+
+bool ggml_cuda_mix_wmma_moe_supports_f16_src1(const ggml_tensor *, int64_t, int64_t, int) {
+    return false;
+}
+
+bool ggml_cuda_mix_wmma_moe_enabled(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, int64_t, int) {
+    return false;
+}
+
+void ggml_cuda_mix_wmma_moe(ggml_backend_cuda_context &, const ggml_tensor *,
+                            const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+    GGML_ABORT("mix_wmma_moe is only built for HIP/RDNA");
+}
+
+void ggml_cuda_mix_wmma_moe_pair(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *,
+                                 const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *) {
+    GGML_ABORT("mix_wmma_moe is only built for HIP/RDNA");
+}
+
+void ggml_cuda_mix_wmma_moe_pair_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *,
+                                     const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *, float) {
+    GGML_ABORT("mix_wmma_moe is only built for HIP/RDNA");
+}
+#endif

@@ -12,13 +12,21 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Fat-binary CUDA arch list, semicolon-separated. Pre-Turing arches (sm_60/61/70)
 # are excluded because luce_server's BF16/WMMA kernels require sm_75+.
+# All published arches keep PTX compatibility (notably sm_90 PTX for SM 10.x
+# Blackwell datacenter GPUs and sm_120 PTX for consumer Blackwell+).
 ARG LUCE_CUDA_ARCHES="75;80;86;89;90;120"
+# Full KV-cache FlashAttention quantization matrix (including asymmetric pairs
+# and q4_1/q5_0/q5_1) stays ON by default for published images; reduced smoke
+# builds may override with --build-arg LUCE_FA_ALL_QUANTS=OFF.
+ARG LUCE_FA_ALL_QUANTS=ON
 # Parallel nvcc threads per .cu compile; ninja jobs default to floor(nproc / threads)
-# unless LUCE_BUILD_JOBS overrides it.
-ARG LUCE_NVCC_THREADS=2
+# unless LUCE_BUILD_JOBS overrides it. Defaulting threads=1 lets ninja use all
+# host cores across both C++ and split CUDA translation units.
+ARG LUCE_NVCC_THREADS=1
 ARG LUCE_BUILD_JOBS=0
-# Multi-arch CUDA fat-binary .o trees exceed 2 GB; 6G prevents mid-build eviction.
-ARG LUCE_CCACHE_MAXSIZE=6G
+# Compressed ccache limit; keep bounded so rolling Docker caches fit comfortably
+# alongside hosted CI caches inside the 10 GB GHA repo cache quota.
+ARG LUCE_CCACHE_MAXSIZE=3G
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -59,7 +67,7 @@ RUN test -f /src/server/deps/llama.cpp/ggml/CMakeLists.txt \
 # embeds $ORIGIN-relative rpaths so the binary finds its ggml .so files in runtime.
 RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
     export CCACHE_DIR=/root/.ccache \
-           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-6G}" \
+           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-3G}" \
            CCACHE_COMPRESS=1 \
            CCACHE_NOHASHDIR=true \
            CCACHE_SLOPPINESS=time_macros,include_file_mtime \
@@ -79,6 +87,8 @@ RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
         -DGGML_CCACHE=OFF \
         -DLUCE_TESTS=OFF \
         -DLUCE_SERVER=ON \
+        -DLUCE_FA_ALL_QUANTS="${LUCE_FA_ALL_QUANTS}" \
+        -DLUCE_ENABLE_BSA=OFF \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
         -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \

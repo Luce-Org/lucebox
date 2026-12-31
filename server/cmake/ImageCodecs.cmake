@@ -38,9 +38,28 @@ set(_luce_jpeg_cmake_args
     -DWITH_TESTS=OFF
     -DWITH_SIMD=OFF
     -DWITH_TURBOJPEG=OFF)
+if(WIN32)
+    # Match the parent MSVC runtime library for the active configuration:
+    # default to MultiThreadedDLL (/MD) unless CMAKE_MSVC_RUNTIME_LIBRARY
+    # resolves to a static (/MT) runtime.
+    set(_luce_jpeg_crt_lib "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    if(NOT _luce_jpeg_crt_lib)
+        set(_luce_jpeg_crt_lib "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    list(APPEND _luce_jpeg_cmake_args
+        "-DWITH_CRT_DLL=$<IF:$<OR:$<STREQUAL:${_luce_jpeg_crt_lib},MultiThreadedDLL>,$<STREQUAL:${_luce_jpeg_crt_lib},MultiThreadedDebugDLL>>,ON,OFF>")
+    unset(_luce_jpeg_crt_lib)
+endif()
 if(CMAKE_C_COMPILER_LAUNCHER)
     list(APPEND _luce_jpeg_cmake_args
         "-DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}")
+endif()
+include(ProcessorCount)
+ProcessorCount(_luce_jpeg_jobs)
+if(NOT _luce_jpeg_jobs OR _luce_jpeg_jobs LESS 1)
+    set(_luce_jpeg_jobs 4)
+elseif(_luce_jpeg_jobs GREATER 8)
+    set(_luce_jpeg_jobs 8)
 endif()
 ExternalProject_Add(libjpeg_turbo_external
     URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz
@@ -48,8 +67,9 @@ ExternalProject_Add(libjpeg_turbo_external
     ${_luce_jpeg_download_dir_arg}
     ${IMAGE_CODEC_EXTRACT_TIMESTAMP}
     CMAKE_ARGS ${_luce_jpeg_cmake_args}
-    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --parallel 2
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --parallel ${_luce_jpeg_jobs}
     BUILD_BYPRODUCTS ${IMAGE_CODEC_JPEG_ARCHIVE})
+unset(_luce_jpeg_jobs)
 unset(_luce_jpeg_cmake_args)
 unset(_luce_jpeg_download_dir_arg)
 add_library(image_codec_jpeg STATIC IMPORTED GLOBAL)

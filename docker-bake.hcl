@@ -62,7 +62,8 @@ variable "ROCM_VERSION" { default = "7.2.4" }
 
 # Build tuning overrides.
 variable "LUCE_BUILD_JOBS"     { default = "0" }
-variable "LUCE_NVCC_THREADS"   { default = "2" }
+variable "LUCE_NVCC_THREADS"   { default = "1" }
+variable "LUCE_FA_ALL_QUANTS"  { default = "ON" }
 variable "LUCE_MOSS_IMAGE"     { default = "ON" }
 variable "LUCE_CCACHE_MAXSIZE" { default = "" }
 
@@ -119,6 +120,7 @@ target "_cuda12-base" {
         CUDA_VERSION        = "12.8.1"
         UBUNTU_VERSION      = "22.04"
         LUCE_CUDA_ARCHES    = LUCE_CUDA_ARCHES
+        LUCE_FA_ALL_QUANTS  = LUCE_FA_ALL_QUANTS
         LUCE_NVCC_THREADS   = LUCE_NVCC_THREADS
         LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
         LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE

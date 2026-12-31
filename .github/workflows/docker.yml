@@ -99,17 +99,34 @@ jobs:
         variant: [cuda12, rocm]
     steps:
       - name: Free runner disk space
-        # The default ubuntu-latest image keeps ~25 GB of preinstalled
-        # tooling (Android SDK, .NET, Haskell, ghc, etc.) we don't need.
-        # Pinned action; check upstream releases before bumping.
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false   # slow; preinstalled apt packages we don't need
-          swap-storage: true
+        # Parallel targeted removal of large unused preinstalled SDKs (~25-30 GB
+        # freed in ~20s vs 2.5-3.5m for jlumbroso/free-disk-space).
+        run: |
+          df -h /
+          sudo swapoff -a || true
+          pids=()
+          for d in \
+            /mnt/swapfile \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/node \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/PyPy \
+            /usr/share/swift \
+            /usr/local/share/boost; do
+            sudo rm -rf "$d" &
+            pids+=($!)
+          done
+          status=0
+          for p in "${pids[@]}"; do
+            wait "$p" || status=1
+          done
+          df -h /
+          exit "$status"
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -134,6 +151,7 @@ jobs:
             docker-ccache-${{ matrix.variant }}-
 
       - name: Restore/save ccache for BuildKit mount (main/release)
+        id: docker-ccache
         if: github.event_name != 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -234,12 +252,12 @@ jobs:
           GIT_SHA: ${{ steps.identity.outputs.git_sha }}
           IMAGE_TAG: ${{ steps.meta.outputs.version }}
           BUILD_TIME: ${{ steps.identity.outputs.build_time }}
-          # PR builds compile a single arch (sm_86, the RTX 3090 reference) for
-          # fast feedback (~20 min vs ~2 h for the full fat binary) and to stay
-          # under the concurrency group's pre-emption window. Release / main /
-          # dispatch builds keep the full consumer-GPU list so the published
-          # image runs on every supported card.
-          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86' || '75;80;86;89;90;120' }}
+          # PR builds compile a single arch (sm_86-real) with reduced KV-quant
+          # FlashAttention variants for fast smoke feedback. Main / release /
+          # dispatch builds keep the full PTX-compatible arch matrix and full
+          # KV-quant matrix so published images preserve strict compatibility.
+          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86-real' || '75;80;86;89;90;120' }}
+          LUCE_FA_ALL_QUANTS: ${{ github.event_name == 'pull_request' && 'OFF' || 'ON' }}
           # Same split for HIP: PR builds compile gfx1201 only (the verified
           # R9700); main / release builds widen to consumer
           # RDNA so the published :rocm runs on RX 7900 (gfx1100) and both RDNA4
@@ -271,3 +289,34 @@ jobs:
             ${{ steps.identity.outputs.export_cache_ref != '' && steps.identity.outputs.export_cache_ref != steps.identity.outputs.main_cache_ref && format('{0}.cache-from+=type=registry,ref={1}', matrix.variant, steps.identity.outputs.export_cache_ref) || '' }}
             ${{ matrix.variant }}.cache-from+=type=registry,ref=${{ steps.identity.outputs.main_cache_ref }}
             ${{ steps.identity.outputs.export_cache_ref != '' && format('{0}.cache-to=type=registry,ref={1},mode=max', matrix.variant, steps.identity.outputs.export_cache_ref) || '' }}
+
+  prune-docker-caches:
+    name: Prune superseded docker-ccache entries (main only)
+    # Runs after `build` completes (so buildkit-cache-dance extraction and
+    # actions/cache Post save have finished) with isolated `actions: write`.
+    # Scoped strictly to refs/heads/main and retains 1 fallback snapshot.
+    needs: [build]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          sparse-checkout: |
+            .github/ci/prune_gha_caches.py
+          sparse-checkout-cone-mode: false
+
+      - name: Prune superseded docker-ccache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for variant in cuda12 rocm; do
+            python3 .github/ci/prune_gha_caches.py \
+              --prefix "docker-ccache-${variant}-" \
+              --ref "refs/heads/main" \
+              --keep-key "docker-ccache-${variant}-${{ github.sha }}" \
+              --keep-extra 1
+          done
