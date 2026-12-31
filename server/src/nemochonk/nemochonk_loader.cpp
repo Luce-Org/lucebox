@@ -8,7 +8,7 @@
 #include "nemochonk_graph.h"
 #include "nemochonk_hot.h"
 #include "ggml-cuda.h"
-#include "ggml-cuda-gdn-chain.h"
+#include "nemochonk_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -669,7 +669,46 @@ bool kept_shards_match(const std::string & path,
     return true;
 }
 
+// Geometry-derived estimate of retained batched graph workspaces (not an exact
+// ggml_gallocr dry-run): covers ragged F32/F16 attention masks, representative
+// dense/MoE/attention activation buffers, and LM-head logits for the widest
+// active AR or verify batch across up to kNemochonkMaxBatchedWorkspaces retained
+// LRU workspaces.
+size_t estimate_nemochonk_batched_workspace_bytes(const NemoChonkWeights & w,
+                                                  int max_ctx_pad,
+                                                  int eff_slots,
+                                                  int eff_mtp_slots) {
+    if (eff_slots <= 1) return 0;
+    const size_t t_ar = (size_t) eff_slots;
+    const size_t t_ver = (eff_mtp_slots >= 2)
+        ? (size_t) std::min(eff_mtp_slots, kNemochonkMaxBatchedVerifySlots) * 4
+        : 0;
+    const size_t T = std::max(t_ar, t_ver);
+    const size_t ctx_pad = (size_t) std::max(0, max_ctx_pad);
+    const size_t mask_bytes = T * ctx_pad * (sizeof(float) + sizeof(uint16_t));
+    const size_t n_embd = (size_t) std::max(0, w.n_embd);
+    const size_t n_vocab = (size_t) std::max(0, w.n_vocab);
+    const size_t moe_ff = w.n_ff_exp_layer.empty()
+        ? 0
+        : (size_t) std::max(0, *std::max_element(w.n_ff_exp_layer.begin(), w.n_ff_exp_layer.end()));
+    const size_t moe_bytes = (size_t) std::max(0, w.n_expert_used) * moe_ff * sizeof(float);
+    const size_t act_bytes =
+        T * (16 * n_embd * sizeof(float) + moe_bytes + n_vocab * sizeof(float));
+    const size_t retained = (size_t) nemochonk_batched_workspace_cap(eff_slots);
+    const size_t per_ws_bytes = mask_bytes + act_bytes;
+    // Allow 2x for gallocr double-buffering / cross-backend copy staging.
+    const size_t est = retained * per_ws_bytes * 2;
+    return std::min<size_t>(est, (size_t) 512 << 20);
+}
+
 }  // namespace
+
+bool find_nemochonk_mtp_sidecar(const std::string & model_path,
+                                std::string & out_path,
+                                std::string & err) {
+    const std::vector<std::string> shard_paths = discover_shard_paths(model_path);
+    return find_mtp_sidecar(model_path, shard_paths, out_path, err);
+}
 
 bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t backend,
@@ -677,7 +716,7 @@ bool load_nemochonk_model(const std::string & path,
                           int max_ctx,
                           NemoChonkWeights & out,
                           bool caches_already_allocated,
-                          int num_slots,
+                          int n_slots,
                           size_t target_pflash_reserve_bytes,
                           size_t expert_pflash_reserve_bytes,
                           NemoChonkPlacementPlan * plan) {
@@ -1462,23 +1501,19 @@ bool load_nemochonk_model(const std::string & path,
     const size_t rollback_bytes_one = out.mtp.present
         ? (size_t) n_recr_layers *
               ((size_t) (ssm_conv - 1) * ssm_channels * NEMOCHONK_MTP_MAX_VERIFY * sizeof(float) +
-               (size_t) ((3 * ssm_state + 2) * ssm_grp) * NEMOCHONK_MTP_MAX_VERIFY * 3 * sizeof(float))
+               (size_t) ((2 * ssm_state + 1) * ssm_grp) * NEMOCHONK_MTP_MAX_VERIFY * 3 * sizeof(float))
         : 0;
-    const size_t cache_bytes_one =
+    const size_t cache_bytes_no_mtp =
         (size_t) n_attn_layers *
             ((size_t) (2 * (int) head_k + (int) idx_dim) * ctx_pad * 2) +
         (size_t) n_recr_layers *
             ((size_t) ssm_state * ssm_state * ssm_grp * sizeof(float) +
-             (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float)) +
+             (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float));
+    const size_t mtp_extra_bytes_one =
         (out.mtp.present
             ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
             : 0) +
         rollback_bytes_one;
-    const int slots = std::clamp(num_slots, 1, 2);
-    // Each concurrent serving slot owns a cache. When reloading during
-    // unpark(), those caches are already allocated on `backend` so target_free
-    // already reflects them.
-    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * (size_t) slots;
     // Placement knobs (defaults are the fast/safe automatic config):
     //   NEMOCHONK_TARGET_EXPERT_LAYERS=N  place the first N MoE layers' routed
     //                                    expert stacks on the target (0 = none)
@@ -1498,17 +1533,55 @@ bool load_nemochonk_model(const std::string & path,
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
         ggml_backend_dev_memory(target_dev, &target_free, &target_total);
     }
+    // Concurrent serving slots each own a base KV/recurrent cache. MTP cache +
+    // rollback buffers are sized from actual target VRAM headroom (capped at
+    // kNemochonkMaxBatchedVerifySlots when expert-split competes for target
+    // VRAM, expanding up to eff_slots only when spare headroom remains after
+    // all weights) and frozen in `plan` for exact reinstate replay. When
+    // reloading during unpark(), slot caches are already allocated on `backend`
+    // so `target_free` already reflects them, while batched workspaces were
+    // freed by park().
+    const bool mtp_rollback_ok =
+        nemochonk_gdn_verify_rollback_supported(backend, (int) ssm_state);
+    const bool mtp_enabled =
+        out.mtp.present && mtp_rollback_ok && nemochonk_mtp_depth_env() != 0;
+    const int eff_slots = std::max(1, n_slots);
+    const size_t base_caches_bytes = caches_already_allocated
+        ? 0
+        : (size_t) eff_slots * cache_bytes_no_mtp;
+    int eff_mtp_slots = 0;
+    if (replaying) {
+        eff_mtp_slots = mtp_enabled ? std::clamp(plan->n_mtp_slots, 0, eff_slots) : 0;
+    } else if (mtp_enabled) {
+        const size_t batch_ws_upper = estimate_nemochonk_batched_workspace_bytes(
+            out, (int) ctx_pad, eff_slots, eff_slots);
+        const bool vram_known = (target_free > 0);
+        int64_t avail_for_mtp = 0;
+        int64_t spare_after_all_experts = 0;
+        if (vram_known) {
+            const int64_t mandatory_no_experts =
+                (int64_t) dense_bytes_est + (int64_t) base_caches_bytes +
+                (int64_t) batch_ws_upper + (int64_t) reserve_bytes;
+            avail_for_mtp = (int64_t) target_free - mandatory_no_experts -
+                (expert_backend ? 0 : (int64_t) total_expert_bytes);
+            spare_after_all_experts = avail_for_mtp -
+                (expert_backend ? (int64_t) total_expert_bytes : 0);
+        }
+        eff_mtp_slots = nemochonk_affordable_mtp_slots(
+            eff_slots, /*mtp_enabled=*/true, mtp_extra_bytes_one,
+            vram_known, avail_for_mtp, spare_after_all_experts);
+    }
+    out.n_mtp_slots = eff_mtp_slots;
+    const size_t batch_ws_bytes =
+        estimate_nemochonk_batched_workspace_bytes(out, (int) ctx_pad, eff_slots, eff_mtp_slots);
+    const size_t cache_bytes = batch_ws_bytes + (caches_already_allocated
+        ? 0
+        : (base_caches_bytes + (size_t) eff_mtp_slots * mtp_extra_bytes_one));
     // Optional Q4_0 shadow copy of Q8_0 output.weight for speculative MTP
     // drafting when MTP (including grouped-column rollback) is enabled and
     // target VRAM reports comfortable headroom.
-    const bool mtp_rollback_ok =
-        ggml_backend_is_cuda(backend) &&
-        ggml_backend_cuda_gdn_chain_uses_grouped_cols(target_device, (int) ssm_state);
-    const bool mtp_enabled =
-        out.mtp.present && mtp_rollback_ok &&
-        parse_env_int_or("NEMOCHONK_MTP_DEPTH", 2) > 0;
     const size_t synth_draft_q4_bytes =
-        (mtp_enabled && out.mtp.draft_output == nullptr &&
+        (eff_mtp_slots > 0 && out.mtp.draft_output == nullptr &&
          out.output != nullptr && out.output->type == GGML_TYPE_Q8_0 &&
          (out.n_embd % 32) == 0 && out.n_vocab >= 4096)
         ? ggml_row_size(GGML_TYPE_Q4_0, out.n_embd) * (size_t) out.n_vocab
@@ -2243,7 +2316,7 @@ bool load_nemochonk_model(const std::string & path,
             allocation_size += emb_need;
             dense_alloc_size += emb_need;
         }
-    } else if (mtp_enabled && target_free > 0 && out.mtp.layer.expert_on_target && out.tok_embd &&
+    } else if (eff_mtp_slots > 0 && target_free > 0 && out.mtp.layer.expert_on_target && out.tok_embd &&
         (out.tok_embd->type == GGML_TYPE_Q8_0 || out.tok_embd->type == GGML_TYPE_F16 ||
          out.tok_embd->type == GGML_TYPE_BF16)) {
         ggml_tensor probe_src = *out.tok_embd;
@@ -2620,6 +2693,7 @@ bool load_nemochonk_model(const std::string & path,
         plan->opt_router_exp = opt_router_exp;
         plan->tok_embd_gpu = (out.tok_embd_gpu != nullptr);
         plan->ep_slots = out.hot ? out.hot->slots : 0;
+        plan->n_mtp_slots = eff_mtp_slots;
         plan->shard_paths.clear();
         plan->shard_identities.clear();
         bool plan_ids_ok = true;
@@ -2728,6 +2802,7 @@ void free_nemochonk_weights(NemoChonkWeights & w, bool keep_experts) {
     w.expert_backend = nullptr;
     w.expert_split = false;
     w.expert_mode = NemoChonkExpertMode::LayerSplit;
+    w.n_mtp_slots = 0;
 }
 
 }  // namespace luce::common

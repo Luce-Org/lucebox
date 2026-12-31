@@ -689,6 +689,8 @@ struct ParsedRequest {
     // (tool_checks::with_note). The client never sends that conversation
     // back, so the pass keeps no checkpoint and no generated turn of it.
     bool                      tool_checks_note = false;
+    // Set when the client sent X-Lucebox-Background: 1 (low-priority batch traffic).
+    bool                      background = false;
     // Overflow context pruning (context_prune.h) rewrote prompt_tokens relative
     // to req.messages; agent-turn replay must not re-render raw req.messages.
     bool                      context_pruned = false;
@@ -970,6 +972,7 @@ private:
         bool role_emitted = false;
         bool reasoning_streamed = false;
         std::optional<bool> include_usage;
+        const bool * stream_opened = nullptr;
     };
     struct InnerSseAccumulator;
 
@@ -982,7 +985,8 @@ private:
                                const std::string & client = {},
                                EngineLoad::Place * waiting = nullptr,
                                InnerStreamSink * stream_sink = nullptr,
-                               std::vector<std::string> * dropped_tool_names = nullptr);
+                               std::vector<std::string> * dropped_tool_names = nullptr,
+                               bool background = false);
     json model_routing_status();
 
     // Worker thread: process jobs sequentially. process_job owns the
@@ -1085,7 +1089,8 @@ private:
         const std::vector<int32_t> & prompt,
         const std::vector<int32_t> & generated,
         const std::vector<int32_t> & canonical,
-        const KvLease & cache);
+        const KvLease & cache,
+        bool background = false);
     // Without a chat codec: remember a tool-call turn in tool memory as the
     // text of its generated `tokens`, with the text the generation prompt
     // opened it with, so the next stateless request renders the turn as it was
@@ -1217,6 +1222,7 @@ private:
         std::string query;  // raw query string (after '?')
         std::string body;
         std::string user_agent;
+        bool background = false;
     };
     int read_http_request(SocketHandle fd, HttpRequest & out);
     void send_busy_503(SocketHandle fd);
@@ -1437,6 +1443,7 @@ private:
     std::unique_ptr<ResidencyOp> startup_release_;   // --swap-start released, nobody waits on it
     mutable std::mutex residency_info_mu_;
     nlohmann::json residency_info_;            // GET /v1/residency, refreshed by the serving thread
+    std::vector<size_t> last_residency_bytes_; // serving thread: tracks runtime workspace growth
     void handle_residency_request(SocketHandle fd, const std::string & method, const std::string & body);
     bool run_residency_op(ResidencyOp & op);          // client thread: queue it and wait
     void unlink_residency_op_locked(ResidencyOp ** link);   // queue_mu_ held: takes *link out of the queue
@@ -1448,8 +1455,12 @@ private:
     void service_residency_ops(bool releases_only = false);
     bool ensure_resident(std::string & error);        // serving thread
     bool residency_release(const std::vector<int> & gpus, std::string & error);  // serving thread
+    void publish_residency_snapshot(const ModelBackend::Residency & r,
+                                    const char * last_event, double seconds,
+                                    const std::string & error);
     void refresh_residency(const char * last_event = nullptr, double seconds = 0.0,
                            const std::string & error = std::string());
+    void refresh_residency_bytes();                   // serving thread: publish byte changes without rebudgeting
     bool residency_blocks_admission_locked() const {  // queue_mu_ held
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }

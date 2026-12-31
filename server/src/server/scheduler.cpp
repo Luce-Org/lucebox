@@ -67,6 +67,7 @@ struct SchedSlot {
     int leader_fp_cut = 0;
     uint64_t leader_fp = 0;
     int keep_prefix_slot = -1;
+    int prefill_starved_steps = 0;
     int n_gen_cap = 0;
     int completion_tokens = 0;
     bool client_disconnected = false;
@@ -376,6 +377,17 @@ private:
 
     bool parked(int slot) const {
         return offload_budget_ && engine_.kv_offload_state(slot).parked;
+    }
+
+    void set_keep_prefix_slot(SchedSlot & s, int new_slot) {
+        if (s.keep_prefix_slot == new_slot) return;
+        if (s.keep_prefix_slot >= 0) {
+            server_.kv_cache_.release_prefix_slot(s.keep_prefix_slot);
+        }
+        s.keep_prefix_slot = new_slot;
+        if (s.keep_prefix_slot >= 0) {
+            server_.kv_cache_.hold_prefix_slot(s.keep_prefix_slot);
+        }
     }
 
     void publish_live_count() {
@@ -964,7 +976,7 @@ private:
                                full_tokens.end(), s.gen_tokens.begin());
                 if (suffix_ok) {
                     auto post = server_.kv_cache_.plan_post_decode_capture(
-                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot, req.background);
                     if (post.active()) {
                         // The reply goes out first: the capture is ~70 ms at 32K
                         // and nothing the client reads depends on it. This thread
@@ -990,8 +1002,31 @@ private:
             }
         }
 
+        // Preserve completed partial prefill progress on client disconnect so a
+        // subsequent prompt after abort does not restart from scratch.
+        if (s.client_disconnected && s.prefilling && !s.error && !parked(idx) &&
+            server_.kv_cache_.plans(req.images != nullptr && s.image_prefix_key.empty())) {
+            const int prefilled = engine_.slot_prefilled_tokens(idx);
+            const auto & key_tokens = !s.image_prefix_key.empty()
+                ? s.image_prefix_key : req.prompt_tokens;
+            constexpr int kMinPartialPrefillGain = 2048;
+            if (prefilled >= s.cached_prefix_tokens + kMinPartialPrefillGain &&
+                prefilled < (int)key_tokens.size()) {
+                auto partial = server_.kv_cache_.plan_partial_prefill_capture(
+                    key_tokens, prefilled, s.keep_prefix_slot, req.background);
+                if (partial.active()) {
+                    const PrefixStoreEvent ev =
+                        engine_.capture_slot_prefix(idx, partial.ticket());
+                    server_.kv_cache_.captured(
+                        partial, ev, key_tokens, DiskPrefixCacheMode::Off,
+                        []() { return std::string{}; }, /*trim=*/false);
+                }
+            }
+        }
+
         engine_.retire(idx);
         published_dynamic_memory_bytes_ = engine_.dynamic_memory_bytes();
+        set_keep_prefix_slot(s, -1);
         // A retirement may have released the blocks the head job needs.
         deferred_.clear_backoff();
         // Before the reply goes out: the client's next request finds the
@@ -1325,6 +1360,7 @@ private:
                 ? DiskPrefixCachePolicy{DiskPrefixCacheMode::Off, 0}
                 : req.disk_cache_policy;
             query.max_prefix_tokens = img_prefix_cap;
+            query.background = req.background;
             // The shared-prefix cut, as on the single-sequence path: found
             // once, before this request's own region joins the ring.
             const auto boundaries = find_all_boundaries(
@@ -1489,7 +1525,7 @@ private:
         s.prompt_left = (int)req.prompt_tokens.size() - prefix.restored.tokens;
         s.prompt_new = s.prompt_left;
         s.cache_capture = std::move(prepared_capture);
-        s.keep_prefix_slot = cache_plan.restore_slot;
+        set_keep_prefix_slot(s, cache_plan.restore_slot);
         s.n_gen_cap = std::min(
             n_gen_cap,
             engine_.max_context() - (int)req.prompt_tokens.size() + 1);
@@ -1779,12 +1815,23 @@ private:
             return slots_[(size_t)c.slot].prompt_left <=
                    limits.max_prefill_tokens_per_sequence;
         };
+        const auto is_bg_cand = [&](const PrefillCandidate & c) {
+            const auto & s = slots_[(size_t)c.slot];
+            return s.job && s.job->req.background;
+        };
         long_prompt_waiting_ = !std::all_of(
             prefill_candidates_.begin(), prefill_candidates_.end(), fits_one_step);
+        const bool all_long_are_bg = std::all_of(
+            prefill_candidates_.begin(), prefill_candidates_.end(),
+            [&](const PrefillCandidate & c) {
+                return fits_one_step(c) || is_bg_cand(c);
+            });
         held_long_prompts_ = !decoders_turn && long_prompt_waiting_ &&
             short_first_steps_ < kShortFirstSteps &&
             std::any_of(prefill_candidates_.begin(), prefill_candidates_.end(),
-                        fits_one_step);
+                        [&](const PrefillCandidate & c) {
+                            return fits_one_step(c) && (!is_bg_cand(c) || all_long_are_bg);
+                        });
         if (held_long_prompts_) {
             prefill_candidates_.erase(
                 std::remove_if(prefill_candidates_.begin(), prefill_candidates_.end(),
@@ -1822,9 +1869,17 @@ private:
                     return false;
                 };
                 for (auto & c : prefill_candidates_) {
-                    const uint64_t tier = is_prefix_leader(c.slot) ? 0ULL : 1ULL;
-                    const uint64_t rem =
-                        (uint64_t)std::max(0, slots_[(size_t)c.slot].prompt_left);
+                    const auto & s = slots_[(size_t)c.slot];
+                    const bool is_bg = s.job && s.job->req.background;
+                    const bool starved = s.prefill_starved_steps >= kShortFirstSteps;
+                    const uint64_t tier = is_prefix_leader(c.slot) ? 0ULL
+                        : (!is_bg && starved) ? 1ULL
+                        : starved ? 2ULL
+                        : (!is_bg) ? 3ULL
+                        : 4ULL;
+                    const uint64_t rem = starved
+                        ? 0ULL
+                        : (uint64_t)std::max(0, s.prompt_left);
                     c.order = (tier << 56) | ((rem & 0xFFFFFFULL) << 32) |
                               (c.order & 0xFFFFFFFFULL);
                 }
@@ -1988,6 +2043,20 @@ private:
         if (step_plan_.decode.empty() && step_plan_.prefills.empty()) {
             return false;
         }
+        if (!step_plan_.prefills.empty()) {
+            for (int i = 0; i < n_slots_; ++i) {
+                SchedSlot & s = slots_[(size_t)i];
+                if (!s.job || !s.prefilling || parked(i)) continue;
+                const bool scheduled = std::any_of(
+                    step_plan_.prefills.begin(), step_plan_.prefills.end(),
+                    [i](const PrefillSlice & sl) { return sl.slot == i; });
+                if (scheduled) {
+                    s.prefill_starved_steps = 0;
+                } else {
+                    ++s.prefill_starved_steps;
+                }
+            }
+        }
         if (held_long_prompts_) {
             ++short_first_steps_;
         } else if (long_prompt_in_step_ || !long_prompt_waiting_) {
@@ -2146,8 +2215,9 @@ private:
                     });
                 publish_memory_report();
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved) {
-                    s.keep_prefix_slot =
-                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot();
+                    set_keep_prefix_slot(
+                        s,
+                        EngineCheckpoints::of(out.prefix_store.ticket.checkpoint).cache_slot());
                 }
                 if (out.prefix_store.status == PrefixStoreEvent::Status::saved &&
                     out.status != PrefillStatus::completed &&
@@ -2160,7 +2230,7 @@ private:
                         EngineCheckpoints::of(out.prefix_store.ticket.checkpoint)
                             .cache_slot();
                     auto followup = server_.kv_cache_.plan_followup_capture(
-                        key_tokens, committed_tok, committed_slot);
+                        key_tokens, committed_tok, committed_slot, captured_req.background);
                     if (followup.active() &&
                         engine_.arm_followup_capture(
                             out.slot, followup.ticket(), committed_tok)) {

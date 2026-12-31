@@ -1,0 +1,61 @@
+{
+  "name": "LuceQwen4-35B-Fast",
+  "source": "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF",
+  "verified_at": "2026-12-30",
+  "download_urls": {
+    "IQ4_NL-00001": "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/resolve/main/IQ4_NL/LuceQwen4-35B-Fast-IQ4_NL-00001-of-00002.gguf",
+    "IQ4_NL-00002": "https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/resolve/main/IQ4_NL/LuceQwen4-35B-Fast-IQ4_NL-00002-of-00002.gguf"
+  },
+  "max_tokens": 32768,
+  "complex_problem_max_tokens": 81920,
+  "hard_limit_reply_budget": 8192,
+  "thinking_terminator_hint": "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.</think>",
+  "chat_codec": "qwen4",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "sampling_no_thinking": {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0
+  },
+  "default_profile": [
+    "luceqwen4-35b-r9700-strix-concurrency",
+    "luceqwen4-35b-r9700"
+  ],
+  "profiles": {
+    "luceqwen4-35b-r9700": {
+      "summary": "LuceQwen4-35B-Fast on a single R9700 (gfx1201): full 256K (262,144) Q8_0 KV cache, embedded MTP with HIP graph capture, and zero-syscall mmap engram (leaves Strix Halo free)",
+      "gpus": ["gfx1201"],
+      "min_gpu_memory_gib": [30],
+      "flags": {
+        "--target-device": "hip:0",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0",
+        "--max-ctx": "auto"
+      }
+    },
+    "luceqwen4-35b-r9700-strix-concurrency": {
+      "summary": "LuceQwen4-35B-Fast on a Lucebox (R9700 gfx1201 + Strix Halo gfx1151): R9700 keeps all weights, GDN states, and Slot 0 solo MTP while Strix Halo holds the 68/32 routed-expert replica, LM-head tail, and full-attention KV overflow (runs 10 slots at 256K with --max-ctx auto)",
+      "gpus": ["gfx1201", "gfx1151"],
+      "min_gpu_memory_gib": [30, 64],
+      "flags": {
+        "--target-device": "hip:0",
+        "--expert-device": "hip:1",
+        "--cache-type-k": "q8_0",
+        "--cache-type-v": "q8_0",
+        "--max-ctx": "auto",
+        "--max-concurrency": "10"
+      }
+    }
+  },
+  "notes": "Same Qwen4-35B-A3B defaults and Lucebox launch profiles as qwen4-35b-a3b.json; Lucebox/LuceQwen4-35B-Fast-GGUF reports general.name 'Luceqwen4_Winner_Hf'."
+}

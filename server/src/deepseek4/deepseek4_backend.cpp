@@ -4434,25 +4434,46 @@ bool DeepSeek4Backend::size_hybrid_prefill_chunk() {
 }
 
 // Tokens of a batched prefill chunk at absolute `pos` that stop at the next
-// restore point, so every restore point starts a chunk.
+// restore point without creating a < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS sliver
+// (which would drop off the layer-major DenseFlash path into explicit attention).
+// Restore points fewer than DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS ahead are skipped,
+// and when the next restore point lies 1..4 tokens past `pos + requested_tokens`,
+// this chunk trims slightly so the following chunk up to that restore point
+// stays >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS while preserving the restore point
+// as a chunk start.
 int DeepSeek4Backend::restore_safe_prefill_tokens(int pos, int requested_tokens,
                                                   const std::vector<int> & restore_points) {
-    const auto next = std::upper_bound(restore_points.begin(), restore_points.end(), pos);
-    return next != restore_points.end() && *next < pos + requested_tokens
-        ? *next - pos : requested_tokens;
+    if (requested_tokens < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
+        return requested_tokens;
+    }
+    const auto next = std::lower_bound(
+        restore_points.begin(), restore_points.end(),
+        pos + DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS);
+    if (next == restore_points.end()) {
+        return requested_tokens;
+    }
+    const int dist = *next - pos;
+    if (dist < requested_tokens) {
+        return dist;
+    }
+    return rebalance_prefill_chunk_before_boundary(requested_tokens, dist);
 }
 
-// The first chunk after a restored prefix. A restore point fewer than
-// DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS rows past the restore would leave a chunk
-// for the decode-shaped path, which at a long context runs out of memory beside
-// the model. PFlash re-renders the end of the last turn, so its snapshot can land
-// a few tokens before the next turn's boundary. That chunk runs on to the next
-// restore point instead, and the chunks after it still match a cold prefill.
+// The first chunk after a restored prefix. Shares the same minimum-chunk rule
+// as restore_safe_prefill_tokens so a restore point only a few rows ahead does
+// not split off a decode-shaped sliver; subsequent chunks still align with a
+// cold prefill.
 int DeepSeek4Backend::restored_prefill_first_tokens(int pos, int requested_tokens,
                                                     const std::vector<int> & restore_points) {
-    int n_tok = restore_safe_prefill_tokens(pos, requested_tokens, restore_points);
-    while (n_tok < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS && n_tok < requested_tokens) {
-        n_tok += restore_safe_prefill_tokens(pos + n_tok, requested_tokens - n_tok, restore_points);
+    return restore_safe_prefill_tokens(pos, requested_tokens, restore_points);
+}
+
+int DeepSeek4Backend::rebalance_prefill_chunk_before_boundary(int n_tok,
+                                                              int dist_to_boundary) {
+    if (dist_to_boundary > n_tok &&
+        dist_to_boundary - n_tok < DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS &&
+        n_tok >= 2 * DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS) {
+        return dist_to_boundary - DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS;
     }
     return n_tok;
 }
@@ -5993,10 +6014,15 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             ? deepseek4_hybrid_prefill_step_tokens(chunk_for_pos, pos, n_total - i)
             : std::min(chunk_for_pos, n_total - i);
         // Hard early/late memory boundary: never allow an early-sized chunk to
-        // cross late_begin even when LUCE_DS4_DISABLE_ADAPTIVE_PREFILL=1.
-        if (bound_hybrid_scratch && early_chunk > chunk &&
-            pos < late_begin && pos + n_tok > late_begin) {
-            n_tok = late_begin - pos;
+        // cross late_begin even when LUCE_DS4_DISABLE_ADAPTIVE_PREFILL=1, and
+        // avoid leaving a 1..4-token sliver immediately before late_begin.
+        if (bound_hybrid_scratch && pos < late_begin) {
+            if (early_chunk > chunk && pos + n_tok > late_begin) {
+                n_tok = late_begin - pos;
+            } else if (early_chunk > chunk ||
+                       !env_flag_enabled("LUCE_DS4_DISABLE_ADAPTIVE_PREFILL")) {
+                n_tok = rebalance_prefill_chunk_before_boundary(n_tok, late_begin - pos);
+            }
         }
         // Keep the final heterogeneous band large enough for expert-major
         // execution. A tiny (<512) remainder falls back to grouped
@@ -6010,10 +6036,14 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
             n_tok -= 512 - tail_tokens;
         }
         // A snapshot must represent an exact token boundary. Split a batched
-        // prefill chunk when the requested boundary falls inside it.
-        if (save_snapshot && !snapshot_saved &&
-            snap_pos > pos && snap_pos < pos + n_tok) {
-            n_tok = snap_pos - pos;
+        // prefill chunk when the requested boundary falls inside it, and avoid
+        // leaving a 1..4-token sliver immediately before snap_pos.
+        if (save_snapshot && !snapshot_saved && snap_pos > pos) {
+            if (snap_pos < pos + n_tok) {
+                n_tok = snap_pos - pos;
+            } else {
+                n_tok = rebalance_prefill_chunk_before_boundary(n_tok, snap_pos - pos);
+            }
         }
         // A batched chunk's numerics depend on where it starts. Start one at
         // every position a later request may restore from, so the chunks after
@@ -6021,18 +6051,41 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         n_tok = kv_offset > 0 && i == 0
             ? restored_prefill_first_tokens(pos, n_tok, restore_points)
             : restore_safe_prefill_tokens(pos, n_tok, restore_points);
-        // The replay rows start a chunk of their own.
-        if (replay && i < replay_from && i + n_tok > replay_from) {
-            n_tok = replay_from - i;
+        // The replay rows start a chunk of their own. Avoid leaving a 1..4-token
+        // sliver right before replay_from that would drop off the layer-major
+        // DenseFlash path.
+        if (replay && i < replay_from) {
+            if (i + n_tok > replay_from) {
+                n_tok = replay_from - i;
+            } else {
+                n_tok = rebalance_prefill_chunk_before_boundary(n_tok, replay_from - i);
+            }
         }
+        bool tokenwise_spec_capture = false;
         if (capture_spec) {
             const bool batch_final_capture =
                 supports_batched_spec_feature_capture(
                     w_.moe_hybrid, cache_.prefill_mode, n_tok);
+            tokenwise_spec_capture = !batch_final_capture;
             n_tok = capture_safe_prefill_tokens(
                 i, n_tok, spec_final_from, batch_final_capture,
                 save_snapshot && !snapshot_saved,
                 spec_snap_from, spec_snap_to);
+            if (tokenwise_spec_capture) {
+                if (i < spec_final_from) {
+                    n_tok = rebalance_prefill_chunk_before_boundary(n_tok, spec_final_from - i);
+                }
+                if (save_snapshot && !snapshot_saved && i < spec_snap_from) {
+                    n_tok = rebalance_prefill_chunk_before_boundary(n_tok, spec_snap_from - i);
+                }
+            }
+        }
+        // Avoid leaving a 1..4-token final prompt tail when not stopping at an
+        // earlier snapshot or tokenwise-capture boundary.
+        const bool stops_at_snap = save_snapshot && !snapshot_saved &&
+            snap_pos > pos && snap_pos <= pos + n_tok;
+        if (!replay && !stops_at_snap && !(tokenwise_spec_capture && i < spec_final_from)) {
+            n_tok = rebalance_prefill_chunk_before_boundary(n_tok, n_total - i);
         }
         // The replay rows run as one batch: a split could leave a piece too
         // small for the batched attention that models the floor.
@@ -6174,13 +6227,16 @@ int DeepSeek4Backend::do_prefill(const std::vector<int32_t> & tokens,
         }
 
         int n_tok = plan_chunk(i, pos, snapshot_saved);
-        if (!late_context_chunk_logged && n_tok < chunk &&
-            pos >= 32768 && n_total - i >= chunk) {
+        const int pressure_tok = bound_hybrid_scratch
+            ? deepseek4_hybrid_prefill_step_tokens(chunk, pos, n_total - i)
+            : std::min(chunk, n_total - i);
+        if (!late_context_chunk_logged && pressure_tok < chunk &&
+            pos >= late_begin && n_total - i >= chunk) {
             late_context_chunk_logged = true;
             std::fprintf(stderr,
                          "[deepseek4] late-context prefill pressure bound: "
                          "chunk %d->%d at pos=%d\n",
-                         chunk, n_tok, pos);
+                         chunk, pressure_tok, pos);
         }
         bool chunk_has_image = false;
         if (images) {

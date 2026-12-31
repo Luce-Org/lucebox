@@ -45,7 +45,10 @@ jobs:
       windows: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.windows || '' }}
       dgx: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.dgx || '' }}
       gpu: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.gpu || '' }}
-      qwen38: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.qwen38 || '' }}
+      muse: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.muse || '' }}
+      luceloop: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.luceloop || '' }}
+      qwen4: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.qwen4 || '' }}
+      nemochonk: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.nemochonk || '' }}
       ds41: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.ds41 || '' }}
     steps:
       # A pull request checks out its merge commit: parent 1 is main, so the diff
@@ -517,10 +520,8 @@ jobs:
       CCACHE_MAXSIZE: 30G
       CCACHE_NOHASHDIR: "true"
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
-      # The models this box serves: Qwen 3.8 27B (qwen35 architecture, as the target
-      # loader expects) and DeepSeek V4.1 Flash 1214's DSpark drafter (the 388 GB
-      # model itself runs only across both GPUs; serve-smoke-amd below serves it).
-      LUCE_TEST_MODEL_QWEN35: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
+      # DeepSeek V4.1 Flash 1214's DSpark drafter for the per-device forward check
+      # below (full model serving runs in serve-smoke-amd).
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf
     # Collapse queued main pushes per arch (at most one active + one pending) so
     # rapid merges don't pile redundant ROCm builds, while keeping each PR run
@@ -719,21 +720,12 @@ jobs:
           "$RUNNER_TEMP/rocmfp-build/test_capture_safe_copies"
 
       - name: Model files are on the box
-        # A model-backed test skips, and the step passes, when its file is missing:
-        # Qwen 3.6's smoke load skipped that way on every run once the file was gone.
+        # Fail fast if the DSpark drafter weights are missing or unreadable.
         run: |
-          for model in "$LUCE_TEST_MODEL_QWEN35" "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT"; do
-            [ -r "$model" ] || { echo "::error::$model is missing or not readable by $(id -un)"; exit 1; }
-          done
-
-      - name: Run model-backed ROCm tests
-        if: matrix.arch == 'gfx1151'
-        shell: bash .github/ci/box_step.sh {0}
-        run: |
-          ctest --test-dir "$RUNNER_TEMP/rocmfp-build" \
-            --output-on-failure \
-            -R '^test_model_smoke\.SmokeLoadTarget\.LoadsConfiguredModel$' \
-            --no-tests=error
+          [ -r "$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT" ] || {
+            echo "::error::$LUCE_TEST_MODEL_DEEPSEEK41_DRAFT is missing or not readable by $(id -un)"
+            exit 1
+          }
 
       - name: Load DeepSeek V4.1's DSpark drafter and run its forward
         # The drafter's bindings and a forward that must come out finite, on each GPU.
@@ -788,21 +780,21 @@ jobs:
             -R 'rocmfpx_reference|rocmfpx_mmq|deepseek4_mmid_grouped_cuda'
 
   serve-smoke-amd:
-    name: Serve Qwen 3.8 27B and DeepSeek V4.1 Flash (ROCm)
-    # The two models a ROCm CI box serves, started as Lucebox Manage starts them, each
-    # asked to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
-    # Qwen 3.8 27B runs on the R9700 with the DFlash2 drafter, eight at once. DeepSeek
-    # V4.1 Flash (December 1214 Fast MIX10 build, 388 GB) runs across both GPUs and
-    # the SSD (the ds41-halo profile), with the 1214 DSpark drafter; it replaces the
-    # V4 the per-device job loaded for ds4_load_transactional, a qtype-105 load V4.1
-    # files (qtype 107) cannot run. Uses the `lucebox-rocm-serve` capability label so
-    # only boxes with the full 388 GB DS4.1 weights staged accept this job. Runs after
-    # gpu-tests-amd so a kernel failure stops it before the model loads. Each model's
-    # step runs when plan says the change can affect it.
+    name: Serve supported models (ROCm)
+    # Serves the supported Lucebox models as Lucebox Manage starts them, asking
+    # each to count to 30 with its drafter's drafts accepted (.github/ci/serve_smoke.sh).
+    # Packed into one job so luce_server builds once per run; ordered fastest-first
+    # (Muse 30B -> LuceLoop 26B -> LuceQwen4 35B -> Mistral 5 Nano 95B -> DeepSeek
+    # V4.1 Flash 388 GB) so shared regressions fail fast. Uses `lucebox-rocm-serve`
+    # so only boxes with all staged weights accept this job. Runs after gpu-tests-amd
+    # so kernel failures stop before loading weights. Each model runs only when
+    # ci_plan.py says the change can affect it.
     needs: [gpu-tests-amd, plan]
     if: >-
       ${{ !cancelled() && needs.gpu-tests-amd.result == 'success' &&
-      (needs.plan.outputs.qwen38 != 'false' || needs.plan.outputs.ds41 != 'false') }}
+      (needs.plan.outputs.muse != 'false' || needs.plan.outputs.luceloop != 'false' ||
+       needs.plan.outputs.qwen4 != 'false' || needs.plan.outputs.nemochonk != 'false' ||
+       needs.plan.outputs.ds41 != 'false') }}
     runs-on: [self-hosted, lucebox-rocm-serve]
     # Up to 120 minutes waiting for development work on the box, and room to
     # rerun GPU serve steps stopped for it (.github/ci/box_step.sh).
@@ -814,8 +806,11 @@ jobs:
       CCACHE_MAXSIZE: 30G
       CCACHE_NOHASHDIR: "true"
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
-      LUCE_TEST_MODEL_QWEN38: /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf
-      LUCE_TEST_MODEL_QWEN38_DRAFT: /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      LUCE_TEST_MODEL_MUSE: /opt/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      LUCE_TEST_MODEL_MUSE_DRAFT: /opt/models/muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      LUCE_TEST_MODEL_LUCELOOP: /opt/models/luceloop-26b-fast/LuceLoop-26B-Fast-IQ4_NL.gguf
+      LUCE_TEST_MODEL_QWEN4: /opt/models/luceqwen4-35b-fast/LuceQwen4-35B-Fast-IQ4_NL-00001-of-00002.gguf
+      LUCE_TEST_MODEL_NEMOCHONK: /opt/models/nemochonk-nano-95b/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
       LUCE_TEST_MODEL_DEEPSEEK41: /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf
       LUCE_TEST_MODEL_DEEPSEEK41_DRAFT: /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf
     # No job concurrency group, as in gpu-tests: each runner executes one job at a
@@ -872,9 +867,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build luce_server for the R9700 and the Strix Halo
-        # The build server/docs/DS41.md gives for this recipe. PRs compile with
-        # FA_ALL_QUANTS=OFF for speed; main/merge_group/dispatch keep the default
-        # ON so full mixed-quant HIP FlashAttention retains CI compile coverage.
+        # PRs compile with FA_ALL_QUANTS=OFF for speed; main/merge_group/dispatch
+        # keep ON so full mixed-quant HIP FlashAttention retains CI compile coverage.
         shell: bash .github/ci/box_step.sh {0}
         env:
           FA_ALL_QUANTS: ${{ github.event_name == 'pull_request' && 'OFF' || 'ON' }}
@@ -903,17 +897,47 @@ jobs:
           cmake --build "$RUNNER_TEMP/serve-build" --target luce_server --parallel "$jobs"
           ccache -s
 
-      - name: Serve Qwen 3.8 27B with DFlash2, eight at once
-        # The model card's default profile on the R9700 (qwen38-r9700, a
-        # 204,800-token context) with Lucebox Manage's batching on top.
-        if: needs.plan.outputs.qwen38 != 'false'
+      - name: Serve Muse Glimmer 1.5 30B with DFlash2, eight at once
+        # Concurrent R9700 profile (paged attention + batched DFlash2).
+        if: needs.plan.outputs.muse != 'false'
         shell: bash .github/ci/box_step.sh {0}
         env:
-          SERVE_SMOKE_PROFILE: qwen38-r9700
+          SERVE_SMOKE_PROFILE: muse-r9700-concurrent
         run: |
-          .github/ci/serve_smoke.sh qwen3.8-27b 8 "$RUNNER_TEMP/serve-build/luce_server" \
-            "$LUCE_TEST_MODEL_QWEN38" --draft "$LUCE_TEST_MODEL_QWEN38_DRAFT" \
-            --paged-attention --max-concurrency 8 --kv-pool-tokens 204800
+          .github/ci/serve_smoke.sh muse-glimmer-1.5-30b 8 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_MUSE" --draft "$LUCE_TEST_MODEL_MUSE_DRAFT" \
+            --profile muse-r9700-concurrent
+
+      - name: Serve LuceLoop 26B Fast with DSpark
+        # Default dual-GPU profile (inkling2-r9700-strix) with auto-discovered mtp.safetensors.
+        if: needs.plan.outputs.luceloop != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: inkling2-r9700-strix
+        run: |
+          .github/ci/serve_smoke.sh luceloop-26b-fast 1 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_LUCELOOP"
+
+      - name: Serve LuceQwen4 35B Fast with embedded MTP, ten at once
+        # Default dual-GPU concurrency profile (luceqwen4-35b-r9700-strix-concurrency).
+        if: needs.plan.outputs.qwen4 != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: luceqwen4-35b-r9700-strix-concurrency
+        run: |
+          .github/ci/serve_smoke.sh luceqwen4-35b-fast 10 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_QWEN4"
+
+      - name: Serve Mistral 5 Nano (NemoChonk 95B) with MTP, two at once
+        # Default dual-GPU profile (nemochonk-r9700-strix) with auto-discovered MTP sidecar
+        # and 2-slot concurrent batching on top.
+        if: needs.plan.outputs.nemochonk != 'false'
+        shell: bash .github/ci/box_step.sh {0}
+        env:
+          SERVE_SMOKE_PROFILE: nemochonk-r9700-strix
+        run: |
+          .github/ci/serve_smoke.sh nemochonk-nano-95b 2 "$RUNNER_TEMP/serve-build/luce_server" \
+            "$LUCE_TEST_MODEL_NEMOCHONK" --max-concurrency 2
 
       - name: Serve DeepSeek V4.1 Flash (1214) with DSpark
         # The model card's default profile on the Lucebox (ds41-halo).

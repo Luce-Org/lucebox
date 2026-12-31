@@ -114,6 +114,8 @@ struct KvAdmitQuery {
     // tool results. It continues a generated turn, which the next request
     // continues the same way.
     bool agent_step = false;
+    // True for X-Lucebox-Background: 1 requests (evicted ahead of foreground).
+    bool background = false;
 };
 
 using PrefixCaptureTxn = BasicPrefixCaptureTxn<PrefixCache::InlineReservation, BatchEngine>;
@@ -154,6 +156,8 @@ struct KvPlanQuery {
     // Optional inclusive upper bound on prefix lookup/capture cuts (e.g. first
     // image span start for vision text-head caching). -1 = uncapped.
     int max_prefix_tokens = -1;
+    // True for X-Lucebox-Background: 1 requests (evicted ahead of foreground).
+    bool background = false;
 };
 
 class KvCache {
@@ -239,12 +243,23 @@ public:
                   const std::function<std::string()> & aux,
                   bool trim = true);
     PrefixCaptureTxn plan_followup_capture(const std::vector<int32_t> & prompt,
-                                           int committed_tokens, int committed_slot);
+                                           int committed_tokens, int committed_slot,
+                                           bool background = false);
     // Post-decode capture at retire: snapshot committed prompt+generated tokens
     // while keeping `keep_slot` (the prompt checkpoint) as fallback if the next
     // request strips <think> or diverges inside the generated turn.
     PrefixCaptureTxn plan_post_decode_capture(const std::vector<int32_t> & full_tokens,
-                                              int prompt_len, int keep_slot);
+                                              int prompt_len, int keep_slot,
+                                              bool background = false);
+    // Partial prefill capture on client disconnect so cancelled long prefills
+    // do not throw away completed KV progress.
+    PrefixCaptureTxn plan_partial_prefill_capture(const std::vector<int32_t> & prompt,
+                                                  int prefilled_tokens,
+                                                  int restore_slot,
+                                                  bool background = false);
+    // Pin/unpin a prefix cache slot while a live request uses it.
+    void hold_prefix_slot(int slot) { index_.hold_slot(slot); }
+    void release_prefix_slot(int slot) { index_.release_slot(slot); }
     // The disk read in flight: dropped (its owner left, or another request
     // got the head of the line), reaped once done, joined at shutdown.
     void drop_read(const void * owner = nullptr);

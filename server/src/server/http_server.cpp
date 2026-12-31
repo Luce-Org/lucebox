@@ -3197,6 +3197,10 @@ bool HttpServer::route_model_request(SocketHandle fd, ParsedRequest & req,
                 }
             }
             Reservation reservation{*this, count_only ? nullptr : &model};
+            std::optional<luce::common::ClientRequestGuard> model_req_guard;
+            if (!count_only) {
+                model_req_guard.emplace(model.server->status_, req.background);
+            }
             // Always restart from the endpoint parse, before any model-specific
             // template, tokenizer, reasoning or sampler defaults were applied.
             ParsedRequest attempt = req;
@@ -4256,6 +4260,7 @@ bool HttpServer::route_request(SocketHandle fd, const HttpRequest & hr) {
                  hr.path.c_str(), hr.body.size());
 
     ParsedRequest req;
+    req.background = hr.background;
     bool count_tokens_only = false;
     // "claude-cli/2.1.317 (external, cli)" -> "claude-cli".
     // The User-Agent's product token, kept to token characters (RFC 9110)
@@ -4282,6 +4287,12 @@ bool HttpServer::route_request(SocketHandle fd, const HttpRequest & hr) {
             if (ordered.is_object() && ordered.contains("messages")) {
                 keep_anthropic_input_order(ordered["messages"], req.messages);
             }
+        }
+        if (!count_tokens_only) {
+            luce::common::ClientRequestGuard req_guard(status_, req.background);
+            return models_.empty()
+                ? handle_model_request(fd, req, count_tokens_only)
+                : route_model_request(fd, req, count_tokens_only);
         }
         return models_.empty()
             ? handle_model_request(fd, req, count_tokens_only)
@@ -4884,7 +4895,8 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                                        const std::string & client,
                                        EngineLoad::Place * waiting,
                                        InnerStreamSink * stream_sink,
-                                       std::vector<std::string> * dropped_tool_names) {
+                                       std::vector<std::string> * dropped_tool_names,
+                                       bool background) {
     SocketHandle pair[2];
     if (!create_socket_pair(pair)) {
         status = 500;
@@ -4899,6 +4911,10 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         try {
             char buf[65536];
             auto last_client_check = std::chrono::steady_clock::now();
+            auto last_read_closed_probe = std::chrono::steady_clock::time_point{};
+            bool saw_connected = client_fd != kInvalidSocket &&
+                http_detail::inspect_peer_socket(client_fd) ==
+                    http_detail::PeerSocketState::Connected;
             for (;;) {
                 if (stream_sink && stream_sink->outer_disconnected &&
                     stream_sink->outer_disconnected->load(std::memory_order_acquire)) {
@@ -4915,14 +4931,43 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                     const auto now = std::chrono::steady_clock::now();
                     const auto elapsed = now - last_client_check;
                     if (elapsed >= kClientMonitorInterval) {
-                        if (http_detail::inspect_peer_socket(client_fd) ==
-                            http_detail::PeerSocketState::Disconnected) {
+                        const auto peer_state = http_detail::inspect_peer_socket(client_fd);
+                        if (peer_state == http_detail::PeerSocketState::Disconnected) {
                             if (stream_sink && stream_sink->outer_disconnected) {
                                 stream_sink->outer_disconnected->store(
                                     true, std::memory_order_release);
                             }
                             ::shutdown(in, SHUT_RDWR);
                             break;
+                        } else if (peer_state == http_detail::PeerSocketState::Connected) {
+                            saw_connected = true;
+                        } else {
+                            // PeerSocketState::ReadClosed: probe open SSE streams at 1s
+                            // (instead of waiting for the 15s SseKeepAlive tick).
+                            if (stream_sink && stream_sink->outer_write_mu &&
+                                stream_sink->stream_opened) {
+                                std::lock_guard<std::mutex> lock(*stream_sink->outer_write_mu);
+                                if (*stream_sink->stream_opened) {
+                                    if (last_read_closed_probe ==
+                                            std::chrono::steady_clock::time_point{} ||
+                                        now - last_read_closed_probe >=
+                                            kReadClosedProbeInterval) {
+                                        last_read_closed_probe = now;
+                                        if (!send_all(client_fd, kSseHeartbeat,
+                                                      sizeof(kSseHeartbeat) - 1)) {
+                                            if (stream_sink->outer_disconnected) {
+                                                stream_sink->outer_disconnected->store(
+                                                    true, std::memory_order_release);
+                                            }
+                                            ::shutdown(in, SHUT_RDWR);
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if (!stream_sink && saw_connected) {
+                                ::shutdown(in, SHUT_RDWR);
+                                break;
+                            }
                         }
                         last_client_check = now;
                     } else {
@@ -4983,6 +5028,7 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
         inner.tool_checks_pass = true;
         inner.tool_checks_note = note_pass;
         inner.tool_checks_place = waiting;
+        inner.background = background;
         handle_model_request(pair[0], inner, false, admission ? &outcome : nullptr);
         dropped_here = *dropped;
         if (dropped_tool_call) *dropped_tool_call = dropped_here;
@@ -5071,6 +5117,7 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     sink.outer_disconnected = &outer_disconnected;
     sink.on_stream_open = open_stream;
     sink.include_usage = include_usage;
+    sink.stream_opened = &stream_opened;
 
     // Accumulate completion/reasoning usage across all passes in a multi-pass
     // tool-checks turn (both streaming and non-streaming) while keeping
@@ -5121,7 +5168,7 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
         if (!inner_chat_completion(body, nullptr, status, raw, fd, &dropped_here,
                                    note_pass, &req.ordered_tools, req.client,
                                    &waiting, stream ? &sink : nullptr,
-                                   &dropped_names_here) ||
+                                   &dropped_names_here, req.background) ||
             status != 200) {
             return false;
         }
@@ -5141,7 +5188,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
     std::vector<std::string> dropped_names;
     if (!inner_chat_completion(request, admission, status, raw, fd, &dropped_call,
                                /*note_pass=*/false, &req.ordered_tools, req.client,
-                               &waiting, stream ? &sink : nullptr, &dropped_names)) {
+                               &waiting, stream ? &sink : nullptr, &dropped_names,
+                               req.background)) {
         return true;
     }
     json response = json::parse(raw, nullptr, false);
@@ -7840,6 +7888,7 @@ KvLease HttpServer::prepare_generation_cache(
     admit.learned_cut = learned_cut;
     admit.keep_checkpoints = !req.tool_checks_note;
     admit.agent_step = !req.tool_checks_pass && req.ends_with_tool_result;
+    admit.background = req.background;
     kv_cache_.admit(cache, effective_prompt, client_key, admit, generate_request);
 
     if (cache.using_restore && disk_cache_digest_enabled()) {
@@ -8082,9 +8131,12 @@ void HttpServer::publish_memory_report() {
             {"slots", std::move(slots)},
         }},
     };
-    std::lock_guard<std::mutex> lock(memory_report_mu_);
-    memory_report_ = std::move(out);
-    ++memory_report_requests_;
+    {
+        std::lock_guard<std::mutex> lock(memory_report_mu_);
+        memory_report_ = std::move(out);
+        ++memory_report_requests_;
+    }
+    refresh_residency_bytes();
 }
 
 // Resident and peak resident set of this process, read now.
@@ -8505,7 +8557,8 @@ bool HttpServer::save_generated_turn(
         const std::vector<int32_t> & prompt,
         const std::vector<int32_t> & generated,
         const std::vector<int32_t> & canonical,
-        const KvLease & cache) {
+        const KvLease & cache,
+        bool background) {
     // The live state after generation holds the prompt and the generated
     // tokens (the last one sampled may not be decoded yet). It is reusable
     // up to where those tokens stop matching the turn the next request
@@ -8534,7 +8587,10 @@ bool HttpServer::save_generated_turn(
         canonical, prompt_len, false, matched, keep_slot,
         [this](int target_cut) {
             return checkpoints_.estimate_bytes(target_cut);
-        });
+        },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, /*restore_kv_slot=*/-1,
+        /*boundaries=*/nullptr, /*credit_superseded=*/true, background);
     if (!reservation.active() || reservation.target_cut() != matched) {
         const auto stats = prefix_cache_.stats();
         std::fprintf(stderr,
@@ -8740,7 +8796,7 @@ void HttpServer::remember_agent_turn(
         }
     }
     if (save_generated_turn(prepared.tokens, result.tokens, canonical_tokens,
-                            cache)) {
+                            cache, req.background)) {
         return;
     }
     if (!config_.agent_turn_cache || has_pending_jobs()) return;
@@ -8782,7 +8838,10 @@ void HttpServer::remember_agent_turn(
         canonical_tokens, source_pos, false, canonical_end, source_slot,
         [this](int target_cut) {
             return checkpoints_.estimate_bytes(target_cut);
-        });
+        },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, /*restore_kv_slot=*/-1,
+        /*boundaries=*/nullptr, /*credit_superseded=*/true, req.background);
     // No safe victim (only the restore source and/or protected pins remain)
     // or no useful boundary: nothing to replay into.
     if (!reservation.active() ||
@@ -10140,6 +10199,18 @@ int HttpServer::read_http_request(SocketHandle fd, HttpRequest & out) {
             while (start < headers.size() && headers[start] == ' ') ++start;
             const size_t end = headers.find("\r\n", start);
             out.user_agent = headers.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        }
+        const size_t bg_pos = lower_headers.find("\nx-lucebox-background:");
+        if (bg_pos != std::string::npos) {
+            size_t start = bg_pos + 22;
+            while (start < lower_headers.size() &&
+                   (lower_headers[start] == ' ' || lower_headers[start] == '\t')) ++start;
+            size_t end = lower_headers.find('\n', start);
+            std::string val = lower_headers.substr(
+                start, end == std::string::npos ? std::string::npos : end - start);
+            while (!val.empty() &&
+                   (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) val.pop_back();
+            out.background = (val == "1" || val == "true" || val == "yes");
         }
         size_t cl_pos = lower_headers.find("content-length:");
         if (cl_pos != std::string::npos) {

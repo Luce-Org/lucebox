@@ -25,6 +25,8 @@ args = sys.argv[1:]
 host = args[args.index("--host") + 1]
 port = int(args[args.index("--port") + 1])
 port_file = Path(args[args.index("--port-file") + 1])
+slots = int(args[args.index("--stub-slots") + 1]) if "--stub-slots" in args else 1
+finish_reason = args[args.index("--stub-finish") + 1] if "--stub-finish" in args else "stop"
 with port_file.open("a") as fh:
     fh.write(f"{{port}}\\n")
 
@@ -53,6 +55,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/v1/models":
             self._send({{"data": []}})
+        elif self.path == "/props":
+            self._send({{"load": {{"slots": slots}}}})
         elif self.path == "/status/json":
             self._send(
                 {{
@@ -68,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if length:
             self.rfile.read(length)
-        self._send({{"choices": [{{"message": {{"content": COUNT_TO_30}}}}]}})
+        self._send({{"choices": [{{"finish_reason": finish_reason, "message": {{"content": COUNT_TO_30}}}}]}})
 
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -151,7 +155,7 @@ def test_picks_free_port_when_unset(tmp_path: Path) -> None:
             # 8098 is already held on this host, which exercises the same path.
             pass
 
-        res, port_file = _run_serve_smoke(tmp_path, at_once=2)
+        res, port_file = _run_serve_smoke(tmp_path, at_once=2, extra_args=["--stub-slots", "2"])
     finally:
         blocker.close()
 
@@ -159,7 +163,7 @@ def test_picks_free_port_when_unset(tmp_path: Path) -> None:
     bound_ports = [int(line) for line in port_file.read_text().splitlines() if line.strip()]
     assert len(bound_ports) == 1
     assert bound_ports[0] != 8098
-    assert "2 at once: 2 of 2 counted to 30" in res.stdout
+    assert "2 at once (slots=2): 2 of 2 counted to 30 with finish=stop" in res.stdout
 
 
 def test_retries_on_bind_collision(tmp_path: Path) -> None:
@@ -191,3 +195,17 @@ def test_respects_explicit_serve_smoke_port(tmp_path: Path) -> None:
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     bound_ports = [int(line) for line in port_file.read_text().splitlines() if line.strip()]
     assert bound_ports == [explicit_port]
+
+
+def test_rejects_truncated_reply(tmp_path: Path) -> None:
+    """A reply that hits max_tokens (finish_reason=length) fails even if 1..30 appear."""
+    res, _ = _run_serve_smoke(tmp_path, at_once=1, extra_args=["--stub-finish", "length"])
+    assert res.returncode != 0
+    assert "finished with 'length' instead of 'stop'" in res.stdout
+
+
+def test_rejects_undersized_slot_pool(tmp_path: Path) -> None:
+    """Concurrent smoke runs must fail if the server only configured fewer slots than requested."""
+    res, _ = _run_serve_smoke(tmp_path, at_once=2, extra_args=["--stub-slots", "1"])
+    assert res.returncode != 0
+    assert "server configured 1 slot(s), expected at least 2" in res.stdout

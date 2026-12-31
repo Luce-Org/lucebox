@@ -82,6 +82,7 @@ public:
                                   const SamplerCfg & sampler, const PrefixStorePlan & plan) override;
     bool arm_followup_capture(int slot, PrefixCaptureTicket ticket, int restored_tokens) override;
     bool slot_committed_history(int slot, std::vector<int32_t> & out) const override;
+    int slot_prefilled_tokens(int slot) const override;
     PrefixStoreEvent capture_slot_prefix(int slot, PrefixCaptureTicket ticket) override;
     bool drop_prefix_kv(PrefixStoreRef ref) override;
     void discard_prefix_store(PrefixStoreRef ref) override;

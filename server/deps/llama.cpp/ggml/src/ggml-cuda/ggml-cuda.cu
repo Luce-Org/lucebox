@@ -640,7 +640,7 @@ static bool ggml_cuda_uma_ram_admits(int device, size_t size) {
 #endif // defined(__linux__)
 }
 
-static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device, bool * out_managed = nullptr) {
+static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device, bool * out_managed = nullptr, bool allow_managed_overflow = true) {
     ggml_cuda_set_device(device);
     cudaError_t err;
     bool managed = false;
@@ -693,7 +693,7 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device,
         // device heap mid-load while host RAM still has room. Retry as managed
         // memory so the carve and GTT are usable together; same opt-out as
         // the auto-UMA path above.
-        if (err != cudaSuccess && !ggml_cuda_qwen4exp_enabled() && getenv("LUCE_HIP_NO_AUTO_UMA") == nullptr &&
+        if (err != cudaSuccess && allow_managed_overflow && !ggml_cuda_qwen4exp_enabled() && getenv("LUCE_HIP_NO_AUTO_UMA") == nullptr &&
             ggml_cuda_device_is_integrated(device) &&
             (out_managed == nullptr || ggml_cuda_uma_ram_admits(device, size))) {
             (void)hipGetLastError();
@@ -710,6 +710,8 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device,
                 }
             }
         }
+#else
+        GGML_UNUSED(allow_managed_overflow);
 #endif // defined(GGML_USE_HIP)
     }
     if (out_managed != nullptr) {
@@ -936,6 +938,8 @@ static thread_local size_t g_lutvq_graph_retries = 0;
 // and restart eagerly (outside capture) before any device sync / cuMem* / cudaFree.
 struct ggml_cuda_capture_abort_retry {};
 
+static void ggml_cuda_sync_device_contexts(int device);
+
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     // Free buffers keyed by size. alloc() takes the smallest cached buffer
     // that fits when it is not much larger than the request (serves() below),
@@ -995,7 +999,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+        // If cached blocks exist, try device memory first so trim() can reclaim
+        // them before overflowing an integrated GPU into managed memory.
+        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device, nullptr, free_buffers.empty());
         if (err != cudaSuccess) {
             if (ggml_cuda_thread_capture_depth > 0) {
                 // Never call trim()/cudaFree() during an active capture: abandon
@@ -1013,7 +1019,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 // give them back, then try once more before failing.
                 (void) cudaGetLastError();
                 cached = trim();
-                err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+                err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device, nullptr, true);
             }
             // What this pool held says where the memory went: blocks in use
             // cannot be returned, cached ones just were.
@@ -1046,6 +1052,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         ggml_cuda_capture_quiesce_enter();
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+        // Drain in-flight kernels on this device before unmapping a pool block:
+        // temporary pool allocations are returned on host scope exit while
+        // asynchronous kernels on non-blocking streams may still read them.
+        ggml_cuda_sync_device_contexts(device);
         ggml_cuda_set_device(device);
         reclaim_gen.fetch_add(1, std::memory_order_acq_rel);
         CUDA_CHECK(cudaFree(ptr));
@@ -1067,6 +1077,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         GGML_ASSERT(ggml_cuda_thread_capture_depth == 0 && "trim() must not run during active graph capture");
         ggml_cuda_capture_quiesce_enter();
+        // Synchronize active streams on this device before freeing cached blocks
+        // (OOM trim runs mid-graph when earlier nodes' async kernels may still
+        // read blocks they just returned to free_buffers).
+        ggml_cuda_sync_device_contexts(device);
         ggml_cuda_set_device(device);
         size_t freed = 0;
         reclaim_gen.fetch_add(1, std::memory_order_acq_rel);
@@ -1763,12 +1777,13 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ctx->is_managed) {
-        // Unified/managed memory is CPU-addressable: copy weights straight in with a
-        // host memcpy, skipping the pageable host->device staged copy + per-tensor
-        // synchronize that dominate large-model load on shared-memory (integrated)
-        // GPUs. GPU visibility is established by the backend synchronize before the
-        // first graph compute.
+    if (ctx->is_managed && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        // Unified/managed weight memory is CPU-addressable: copy weights straight in
+        // with a host memcpy, skipping the pageable host->device staged copy +
+        // per-tensor synchronize that dominate large-model load on shared-memory
+        // (integrated) GPUs. Non-weight (compute/scratch) buffers keep the stream
+        // copy path below so runtime writes never race with in-flight GPU/peer DMA
+        // or trigger CPU SVM faults on coarse-grain managed memory.
         char * dst = (char *) tensor->data + offset;
         const char * src = (const char *) data;
         const size_t par_threshold = (size_t) 16 * 1024 * 1024;
@@ -1904,25 +1919,42 @@ static void ggml_cuda_sync_stream_if_not_capturing(cudaStream_t stream) {
 }
 
 static void ggml_cuda_sync_device_contexts(int device) {
-    std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
-    for (ggml_backend_cuda_context * ctx : ggml_cuda_live_ctxs) {
-        if (ctx->device != device) {
-            continue;
-        }
-        ggml_cuda_set_device(device);
-        if (ctx->hold_active) {
-            CUDA_CHECK(cudaEventSynchronize(ctx->hold_event));
-        } else {
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_live_ctxs_mutex);
+        for (ggml_backend_cuda_context * ctx : ggml_cuda_live_ctxs) {
+            bool has_stream = false;
             for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
                 if (ctx->streams[device][s] != nullptr) {
-                    ggml_cuda_sync_stream_if_not_capturing(ctx->streams[device][s]);
+                    has_stream = true;
+                    break;
                 }
             }
-        }
-        if (ctx->side_copy_stream != nullptr) {
-            ggml_cuda_sync_stream_if_not_capturing(ctx->side_copy_stream);
+            const bool owns_dev = (ctx->device == device);
+            if (!owns_dev && !has_stream) {
+                continue;
+            }
+            ggml_cuda_set_device(device);
+            if (owns_dev && ctx->hold_active) {
+                CUDA_CHECK(cudaEventSynchronize(ctx->hold_event));
+                for (int s = 1; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                    if (ctx->streams[device][s] != nullptr) {
+                        ggml_cuda_sync_stream_if_not_capturing(ctx->streams[device][s]);
+                    }
+                }
+            } else {
+                for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                    if (ctx->streams[device][s] != nullptr) {
+                        ggml_cuda_sync_stream_if_not_capturing(ctx->streams[device][s]);
+                    }
+                }
+            }
+            if (owns_dev && ctx->side_copy_stream != nullptr) {
+                ggml_cuda_sync_stream_if_not_capturing(ctx->side_copy_stream);
+            }
         }
     }
+    ggml_cuda_set_device(device);
+    ggml_cuda_sync_stream_if_not_capturing(cudaStreamPerThread);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -6967,7 +6999,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 // src->data, so a strided copy joins the batch too (a verify's top-k ids, a view of the router's
                 // sorted rows). A hop whose copies all join leaves as the producer graph's tail instead of a copy
                 // kernel, a runtime blit and a second copy kernel, each followed by a launch gap.
-                if (ggml_cuda_peer_copy_kernel_enabled()) {
+                if (ggml_cuda_peer_copy_kernel_enabled() &&
+                    !buf_ctx_src->is_managed && !buf_ctx_dst->is_managed) {
                     if (batch.n_descs == ggml_cuda_copy_batch_max) {
                         ggml_cuda_backend_entry(cuda_ctx_src);
                         ggml_cuda_set_device(cuda_ctx_src->device);

@@ -271,7 +271,7 @@ static void print_usage(const char * prog) {
         "  --decode-kv-offload-mb <auto|N> RAM budget for active KV suspension (default: auto)\n"
         "                              N is MiB; 0 disables.\n"
         "  --max-concurrency <N>  Maximum concurrent decode sequences (1..10)\n"
-        "                         (default: 1; qwen4exp: 2..10 full-cache slots;\n"
+        "                         (default: 1; qwen4exp/nemochonk: 2..10 full-cache slots;\n"
         "                          other models: N > 1 enables paged attention)\n"
         "  --admission-coalesce-ms <N>  Idle-to-busy batching window\n"
         "                               (default: 20; 0 disables)\n"
@@ -3504,6 +3504,10 @@ static bool expand_launch_profile(std::vector<char *> & block,
     const std::vector<std::string> given(kept.begin() + 1, kept.end());
     const std::vector<std::string> args =
         luce::server::launch_profile_args(*profile, given, dropped, by_default);
+    if (by_default && luce::server::profile_is_multi_gpu(*profile) &&
+        luce::server::launch_profile_drops_auto_split(*profile, given, by_default)) {
+        profile->env.clear();
+    }
     std::vector<char *> expanded(kept.begin(), kept.end());
     const size_t insert_at = has_model ? 2 : 1;
     std::vector<char *> inserted;

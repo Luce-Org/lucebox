@@ -65,20 +65,47 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
                                 std::vector<int32_t> * out_top_ids = nullptr,
                                 std::vector<float> * out_top_vals = nullptr);
 
-// Batched two-slot speculative verify: processes `n_per_slot` verify tokens
-// for both `cache0` and `cache1` in a single dual-GPU trunk pass (T = 2 * R),
-// sharing all dense and routed-MoE weight reads across both concurrent users.
-bool nemochonk_graph_verify_batch2(ggml_backend_t target_backend,
-                                   ggml_backend_t expert_backend,
-                                   ggml_backend_sched_t sched,
-                                   const NemoChonkWeights & w,
-                                   NemochonkCache & cache0,
-                                   NemochonkCache & cache1,
-                                   int pos0, int pos1, int n_per_slot,
-                                   const float * embed,
-                                   std::vector<float> & out_logits,
-                                   std::vector<float> & out_hidden,
-                                   int32_t * out_greedy_tok = nullptr);
+// Batched N-slot decode (`n_slots` in [1, LUCE_MAX_CONCURRENCY]): runs one token
+// per active slot through a single trunk pass using `slot_states` for GDN
+// recurrence and 4 packed graph inputs (O(1) scheduler split inputs).
+// `logits_row_mask` requests full vocab logits only for rows `r` in
+// `[0, n_slots)` with bit `r` set, packed contiguously in ascending row order.
+bool nemochonk_graph_decode_batch(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t fallback_sched,
+                                  const NemoChonkWeights & w,
+                                  const NemochonkSlotStates & slot_states,
+                                  NemochonkCache * const * caches,
+                                  const int * slot_ids,
+                                  const int * positions,
+                                  int n_slots,
+                                  const float * embed,
+                                  bool want_hidden,
+                                  uint32_t logits_row_mask,
+                                  NemochonkBatchedWorkspace & ws,
+                                  std::vector<float> & out_logits,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok = nullptr,
+                                  bool * out_alloc_failed = nullptr);
+
+// Batched N-slot speculative verify: processes `n_per_slot` verify tokens
+// for each active slot in a single trunk pass (T = n_slots * n_per_slot),
+// capturing per-slot GDN replay logs and conv windows for rollback.
+bool nemochonk_graph_verify_batch(ggml_backend_t target_backend,
+                                  ggml_backend_t expert_backend,
+                                  ggml_backend_sched_t fallback_sched,
+                                  const NemoChonkWeights & w,
+                                  const NemochonkSlotStates & slot_states,
+                                  NemochonkCache * const * caches,
+                                  const int * slot_ids,
+                                  const int * positions,
+                                  int n_slots,
+                                  int n_per_slot,
+                                  const float * embed,
+                                  NemochonkBatchedWorkspace & ws,
+                                  std::vector<float> & out_hidden,
+                                  int32_t * out_greedy_tok,
+                                  bool * out_alloc_failed = nullptr);
 
 // MTP draft layer: KV-only catch-up for `n_tokens` tokens at positions
 // [pos0, pos0+n_tokens), paired with the shifted hidden rows.

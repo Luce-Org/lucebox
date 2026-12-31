@@ -7345,10 +7345,11 @@ struct DeepSeek4LayerRangeCache {
     std::vector<HcLayerWeightsCpu> hc_layer_weights;
     HcWeightsCpu hc_output_weights;
     std::vector<HashRoutingTableCpu> hash_routing_tables;
-    std::vector<DeepSeek4CachedLayerAlloc> cached_attn_allocs;
-    // Heterogeneous sparse prefill executes layers serially.  Its large
-    // attention graphs therefore share one scratch arena instead of retaining
-    // n_layer copies (a 2K-token graph is roughly 550 MiB on the R9700).
+    // Uncached attention graphs (layer-major prefill, short 1..4-token steps,
+    // tokenwise exact prefill, and tokenwise verify) execute layers serially
+    // and free each graph before the next layer starts. Share one scratch
+    // arena across all layers instead of retaining n_layer copies.
+    static constexpr size_t kSharedAttnArenaChunk = (size_t) 128 << 20;
     DeepSeek4CachedLayerAlloc shared_prefill_attn_alloc;
     std::vector<DeepSeek4CachedDecodeHcPreGraph> cached_decode_attn_hc_pre_graphs;
     std::vector<DeepSeek4CachedDecodeHcPreGraph> cached_decode_ffn_hc_pre_graphs;
@@ -7432,9 +7433,6 @@ struct DeepSeek4LayerRangeCache {
     // speculative verification builds its graphs; weights, HC mirrors, KV,
     // and captured features are owned by other objects and remain resident.
     void release_prefill_scratch() {
-        for (auto & alloc : cached_attn_allocs) {
-            alloc.free();
-        }
         shared_prefill_attn_alloc.free();
         prefill_hc_pre_graph.free();
         prefill_hc_post_graph.free();
@@ -7448,10 +7446,6 @@ struct DeepSeek4LayerRangeCache {
     // The index selection store is sized with the cache (create_deepseek4_cache)
     // and survives a re-initialization for another layer range.
     void reset(bool keep_index_selection = false) {
-        for (auto & alloc : cached_attn_allocs) {
-            alloc.free();
-        }
-        cached_attn_allocs.clear();
         shared_prefill_attn_alloc.free();
         for (auto & graph : cached_decode_attn_hc_pre_graphs) {
             graph.free();
@@ -8957,7 +8951,19 @@ static bool ds4_run_exact_tokenwise_prefill_attention(
             attn_alloc.owner_ctx = w.ctx;
             attn_alloc.backend = backend;
         }
-        if (!attn_alloc.alloc || !ggml_gallocr_alloc_graph(attn_alloc.alloc, gf)) {
+        bool allocated = attn_alloc.alloc && ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
+        if (!allocated && ggml_backend_is_cuda(backend)) {
+            ggml_backend_synchronize(backend);
+            attn_alloc.free();
+            ggml_backend_cuda_trim_pool(backend);
+            attn_alloc.alloc = ggml_gallocr_new_with_max_chunk_size(
+                ggml_backend_get_default_buffer_type(backend),
+                DeepSeek4LayerRangeCache::kSharedAttnArenaChunk);
+            attn_alloc.owner_ctx = w.ctx;
+            attn_alloc.backend = backend;
+            allocated = attn_alloc.alloc && ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
+        }
+        if (!allocated) {
             std::fprintf(stderr,
                          "[deepseek4] exact prefill attn alloc failed layer %d token %d\n",
                          il, ti);
@@ -9170,7 +9176,19 @@ static bool ds4_run_verify_attention(
         attn_alloc.owner_ctx = w.ctx;
         attn_alloc.backend = backend;
     }
-    if (!attn_alloc.alloc || !ggml_gallocr_alloc_graph(attn_alloc.alloc, gf)) {
+    bool allocated = attn_alloc.alloc && ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
+    if (!allocated && ggml_backend_is_cuda(backend)) {
+        ggml_backend_synchronize(backend);
+        attn_alloc.free();
+        ggml_backend_cuda_trim_pool(backend);
+        attn_alloc.alloc = ggml_gallocr_new_with_max_chunk_size(
+            ggml_backend_get_default_buffer_type(backend),
+            DeepSeek4LayerRangeCache::kSharedAttnArenaChunk);
+        attn_alloc.owner_ctx = w.ctx;
+        attn_alloc.backend = backend;
+        allocated = attn_alloc.alloc && ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
+    }
+    if (!allocated) {
         std::fprintf(stderr, "[deepseek4] verify attn graph alloc failed layer %d\n", il);
         ggml_free(ctx);
         return false;
@@ -10320,7 +10338,6 @@ static bool initialize_layer_range_cache(
 
     runtime.hc_layer_weights.resize((size_t)w.n_layer);
     runtime.hash_routing_tables.assign((size_t)w.n_layer, {});
-    runtime.cached_attn_allocs.assign((size_t)w.n_layer, {});
     runtime.cached_decode_attn_hc_pre_graphs.assign((size_t)w.n_layer, {});
     runtime.cached_decode_ffn_hc_pre_graphs.assign((size_t)w.n_layer, {});
     runtime.cached_decode_attn_graphs.assign((size_t)w.n_layer, {});
@@ -12004,7 +12021,6 @@ bool deepseek4_step_layer_range(
     auto & hc_layer_weights_range = layer_range_cache.hc_layer_weights;
     auto & hc_output_weights_range = layer_range_cache.hc_output_weights;
     auto & hash_routing_tables_range = layer_range_cache.hash_routing_tables;
-    auto & cached_attn_allocs = layer_range_cache.cached_attn_allocs;
     auto & cached_decode_attn_hc_pre_graphs = layer_range_cache.cached_decode_attn_hc_pre_graphs;
     auto & cached_decode_ffn_hc_pre_graphs = layer_range_cache.cached_decode_ffn_hc_pre_graphs;
     auto & cached_decode_hc_post_graph = layer_range_cache.cached_decode_hc_post_graph;
@@ -12608,7 +12624,7 @@ bool deepseek4_step_layer_range(
             if (decode_tokenwise_verify) {
                 if (!ds4_run_verify_attention(
                         backend, w, L, lc, comp_lc, il, cur.data(), n_tokens, kv_start,
-                        attn_out_host, cached_attn_allocs[(size_t) il],
+                        attn_out_host, shared_prefill_attn_alloc,
                         verify_hooks->window_rows, layer_range_cache.index_selection, telemetry)) {
                     return false;
                 }
@@ -12620,7 +12636,7 @@ bool deepseek4_step_layer_range(
                 if (!ds4_run_exact_tokenwise_prefill_attention(
                         backend, w, L, lc, comp_lc, il, cur.data(), n_tokens, kv_start,
                         attention_impl, attn_out_host,
-                        cached_attn_allocs[(size_t) il], layer_range_cache.index_selection,
+                        shared_prefill_attn_alloc, layer_range_cache.index_selection,
                         telemetry)) {
                     return false;
                 }
@@ -12680,9 +12696,6 @@ bool deepseek4_step_layer_range(
                         }
                         layer_range_cache.decode_attn_cache_bytes = 0;
                         layer_range_cache.shared_prefill_attn_alloc.free();
-                        for (auto & alloc : layer_range_cache.cached_attn_allocs) {
-                            alloc.free();
-                        }
                         layer_range_cache.fused_decode_graph_cache.evict_graphs();
                         layer_range_cache.fused_verify_graph_cache.destroy();
                         layer_range_cache.fused_capture_graph_cache.destroy();
@@ -12828,9 +12841,13 @@ bool deepseek4_step_layer_range(
                 ggml_set_output(attn_out);
                 ggml_build_forward_expand(gf, attn_out);
 
-                auto & attn_alloc = shared_layer_major_prefill
-                    ? shared_prefill_attn_alloc
-                    : cached_attn_allocs[(size_t)il];
+                // Every uncached attention graph executes serially and frees
+                // ctx/gf at the end of the layer; always share one arena across
+                // layers (including 1..4-token steps at long context) instead of
+                // accumulating n_layer separate ~260 MiB arenas.
+                auto & attn_alloc = shared_prefill_attn_alloc;
+                const bool gpu_shared_arena =
+                    device >= 0 && ggml_backend_is_cuda(backend);
                 // LUCE_DS4_PREFILL_ARENA_CHUNK_MB: chunk size of the shared
                 // prefill arena; 0 = a single chunk that only grows, so bands
                 // never free and regrow it.
@@ -12845,7 +12862,7 @@ bool deepseek4_step_layer_range(
                                          : (size_t) arena_chunk_mb << 20;
                 if (!attn_alloc.valid() || attn_alloc.owner_ctx != w.ctx || attn_alloc.backend != backend) {
                     attn_alloc.free();
-                    attn_alloc.alloc = shared_layer_major_prefill
+                    attn_alloc.alloc = gpu_shared_arena
                         ? ggml_gallocr_new_with_max_chunk_size(
                               ggml_backend_get_default_buffer_type(backend),
                               shared_prefill_max_chunk)
@@ -12855,10 +12872,10 @@ bool deepseek4_step_layer_range(
                     attn_alloc.backend = backend;
                 }
                 const size_t attn_bytes_before =
-                    shared_layer_major_prefill && attn_alloc.alloc
+                    gpu_shared_arena && attn_alloc.alloc
                         ? ggml_gallocr_get_buffer_size(attn_alloc.alloc, 0)
                         : 0;
-                if (shared_layer_major_prefill && attn_alloc.alloc &&
+                if (gpu_shared_arena && attn_alloc.alloc &&
                     !(single_chunk_arena && attn_bytes_before > 0)) {
                     ggml_gallocr_t sizing =
                         ggml_gallocr_new_with_max_chunk_size(
@@ -12976,7 +12993,7 @@ bool deepseek4_step_layer_range(
                 }
                 bool attn_allocated = attn_alloc.alloc &&
                     ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
-                if (!attn_allocated && shared_layer_major_prefill && single_chunk_arena) {
+                if (!attn_allocated && gpu_shared_arena) {
                     Ds4PrefillPipeline * recovery_pipe =
                         cache.layer_major_band ? cache.layer_major_band->pipeline : nullptr;
                     if (recovery_pipe && !ds4_pipeline_finish_all(*recovery_pipe, backend, true)) {
@@ -12993,14 +13010,16 @@ bool deepseek4_step_layer_range(
                     layer_range_cache.fused_decode_graph_cache.evict_graphs();
                     ds4_free_route_and_hot_arenas(moe_hybrid);
                     attn_alloc.free();
+                    ggml_backend_cuda_trim_pool(backend);
                     attn_alloc.alloc = ggml_gallocr_new_with_max_chunk_size(
                         ggml_backend_get_default_buffer_type(backend), kDs4PrefillArenaChunk);
                     attn_alloc.owner_ctx = w.ctx;
                     attn_alloc.backend = backend;
                     attn_allocated = attn_alloc.alloc &&
                         ggml_gallocr_alloc_graph(attn_alloc.alloc, gf);
-                    std::fprintf(stderr, "[deepseek4] single-chunk prefill arena could not grow at layer %d; "
-                                 "retried with %zu MiB chunks: %s\n", il, kDs4PrefillArenaChunk >> 20,
+                    std::fprintf(stderr, "[deepseek4] shared attn arena alloc failed at layer %d; "
+                                 "evicted caches, trimmed pool, and retried with %zu MiB chunks: %s\n",
+                                 il, kDs4PrefillArenaChunk >> 20,
                                  attn_allocated ? "ok" : "failed");
                 }
                 if (!attn_allocated) {
@@ -13008,7 +13027,7 @@ bool deepseek4_step_layer_range(
                     ggml_free(ctx);
                     return false;
                 }
-                if (shared_layer_major_prefill) {
+                if (gpu_shared_arena) {
                     const size_t attn_bytes_after =
                         ggml_gallocr_get_buffer_size(attn_alloc.alloc, 0);
                     if (attn_bytes_after > attn_bytes_before) {
@@ -13133,7 +13152,7 @@ bool deepseek4_step_layer_range(
             384u * 1024u * 1024u;
         if (!ds4_env_flag(
                 "LUCE_DS4_DISABLE_LONG_CONTEXT_ARENA_HANDOFF") &&
-            heterogeneous_batched_prefill &&
+            (heterogeneous_batched_prefill || moe_hybrid) &&
             kv_start >= k_long_context_attn_release_pos &&
             shared_prefill_attn_alloc.alloc &&
             ggml_gallocr_get_buffer_size(

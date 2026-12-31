@@ -3,7 +3,10 @@
 #include "common/chain_rollback_policy.h"
 #include "common/gguf_inspect.h"
 #include "common/gpu_runtime_compat.h"
+#include "common/paged_attention_config.h"
 #include "deepseek4/deepseek4_paged_cache.h"
+#include "nemochonk/nemochonk_cache.h"
+#include "nemochonk/nemochonk_loader.h"
 #include "ggml-cuda.h"
 #include "gguf.h"
 #include "kvflash_pager.h"
@@ -12,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -652,6 +656,17 @@ GgufModelMemory gguf_model_memory(const std::string & path, bool allow_missing_e
         accumulate(gs);
         gguf_free(gs);
     }
+    if (all_opened && is_nemochonk && n_nextn == 0) {
+        std::string sidecar_path, sidecar_err;
+        if (find_nemochonk_mtp_sidecar(path, sidecar_path, sidecar_err) &&
+            !sidecar_path.empty()) {
+            gguf_context * g_mtp = gguf_init_from_file(sidecar_path.c_str(), params);
+            if (g_mtp) {
+                accumulate(g_mtp);
+                gguf_free(g_mtp);
+            }
+        }
+    }
 
     if (all_opened && (dense > 0 || experts > 0)) {
         mem.dense_bytes = dense;
@@ -837,9 +852,11 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
             }
         }
     } else if (arch == "nemochonk") {
-        // Matches nemochonk_loader.cpp: 1..2 concurrent serving slots, each with
+        // Matches nemochonk_loader.cpp / nemochonk_cache.cpp:
+        // eff_slots = clamp(max_concurrency, 1, LUCE_MAX_CONCURRENCY), each with
         // F16 attention K/V + F16 indexer K, F32 recurrent state + conv state,
-        // and optional MTP F16 cache (capped at 65536 tokens).
+        // and optional MTP F16 cache (capped at NEMOCHONK_MTP_CACHE_TOKENS) +
+        // verify rollback on eff_mtp_slots.
         const uint32_t n_blocks = gguf_u32(gctx, "nemochonk.block_count");
         const uint32_t n_nextn = gguf_u32(gctx, "nemochonk.nextn_predict_layers");
         const uint32_t n_layer = n_nextn < n_blocks ? (n_blocks - n_nextn) : n_blocks;
@@ -876,20 +893,48 @@ uint64_t gguf_kv_cache_bytes(const std::string & path, int max_ctx,
                     ? sat_mul_u64(sat_mul_u64((uint64_t) (ssm_conv - 1), ssm_channels),
                                   sizeof(float))
                     : 0ull);
-            uint64_t one_slot = sat_add_u64(
+            const uint64_t one_slot_no_mtp = sat_add_u64(
                 sat_mul_u64(n_attn, attn_per_layer),
                 sat_mul_u64(n_recr, recr_per_layer));
-            if (n_nextn > 0) {
-                const uint64_t mtp_toks = std::min<uint64_t>(ctx_pad, 65536ull);
-                const uint64_t mtp_bytes = sat_mul_u64(
+            const uint64_t eff_slots =
+                (uint64_t) std::clamp(opts.max_concurrency, 1, LUCE_MAX_CONCURRENCY);
+            bool has_mtp = (n_nextn > 0);
+            if (!has_mtp) {
+                std::string sidecar_path, sidecar_err;
+                if (find_nemochonk_mtp_sidecar(path, sidecar_path, sidecar_err) &&
+                    !sidecar_path.empty()) {
+                    has_mtp = true;
+                }
+            }
+            if (nemochonk_mtp_depth_env() == 0) {
+                has_mtp = false;
+            }
+            // Conservative upper bound before candidate device VRAM is known:
+            // budget MTP on all slots so >=64 GiB placements never understate VRAM.
+            const uint64_t eff_mtp_slots = has_mtp ? eff_slots : 0ull;
+            uint64_t mtp_extra = 0ull;
+            if (has_mtp) {
+                const uint64_t mtp_toks =
+                    std::min<uint64_t>(ctx_pad, (uint64_t) NEMOCHONK_MTP_CACHE_TOKENS);
+                const uint64_t mtp_kv = sat_mul_u64(
                     sat_mul_u64(sat_add_u64(sat_mul_u64(2ull, (uint64_t) head_k), (uint64_t) idx_dim),
                                 mtp_toks),
                     sizeof(uint16_t));
-                one_slot = sat_add_u64(one_slot, mtp_bytes);
+                const uint64_t rollback_conv = ssm_conv > 1
+                    ? sat_mul_u64(sat_mul_u64((uint64_t) (ssm_conv - 1), ssm_channels),
+                                  sat_mul_u64((uint64_t) NEMOCHONK_MTP_MAX_VERIFY, sizeof(float)))
+                    : 0ull;
+                const uint64_t rollback_log = sat_mul_u64(
+                    sat_mul_u64(sat_add_u64(sat_mul_u64(2ull, (uint64_t) ssm_state), 1ull),
+                                (uint64_t) ssm_grp),
+                    sat_mul_u64((uint64_t) NEMOCHONK_MTP_MAX_VERIFY * 3ull, sizeof(float)));
+                const uint64_t rollback_bytes =
+                    sat_mul_u64(n_recr, sat_add_u64(rollback_conv, rollback_log));
+                mtp_extra = sat_add_u64(mtp_kv, rollback_bytes);
             }
-            // NemochonkBackend allocates 1 cache at C=1 and 2 caches at C=2.
-            const uint64_t slots = (uint64_t) std::clamp(opts.max_concurrency, 1, 2);
-            bytes = sat_mul_u64(one_slot, slots);
+            bytes = sat_add_u64(
+                sat_mul_u64(eff_slots, one_slot_no_mtp),
+                sat_mul_u64(eff_mtp_slots, mtp_extra));
         }
     } else if (arch_is_muse_glimmer_family(arch)) {
         // Hybrid SWA (il % 4 != 3) + full attention (il % 4 == 3).
