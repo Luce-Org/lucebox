@@ -94,10 +94,26 @@ nlohmann::ordered_json normalize_tool_arguments(const json * arguments) {
     return nlohmann::ordered_json{{"arguments", *arguments}};
 }
 
-// What a model without image input gets for the image in a tool's result,
-// which can be all of the result. Where the model has it, the image's
-// placeholder is a text part by now (prepare_request_images).
+// What a model without image input gets for an image: the user may ask about
+// it, and it can be all of a tool's result. Where the model has image input,
+// the image's placeholder is a text part by now (prepare_request_images).
 constexpr const char * kImageOmitted = "[image omitted: no image input for this model]";
+
+// Text of a message's content parts, joined as the model's template joins them.
+// The note for an image gets a line of its own.
+std::string message_text(const json & parts, const char * separator) {
+    std::string text;
+    bool first = true, after_note = false;
+    for (const auto & part : parts) {
+        const bool image = is_image_part(part);
+        if (!image && !is_text_part(part)) continue;
+        if (!first) text += image || after_note ? "\n" : separator;
+        text += image ? kImageOmitted : part.value("text", "");
+        first = false;
+        after_note = image;
+    }
+    return text;
+}
 
 // Text of a tool's result: a string, or the text parts of an array (documents
 // have no text form here).
@@ -263,20 +279,15 @@ std::vector<ChatMessage> normalize_chat_messages(
             // Anthropic tool results precede any user text in the same turn.
             if (anthropic_blocks && cm.role == "user") {
                 bool has_results = false;
-                std::string text;
                 for (const auto & part : m["content"]) {
-                    if (!part.is_object()) continue;
-                    const std::string ptype = part.value("type", "");
-                    if (ptype == "tool_result") {
-                        const auto result = part.find("content");
-                        chat_msgs.push_back({"tool", result == part.end() ? "" : tool_result_text(*result),
-                                             part.value("tool_use_id", "")});
-                        has_results = true;
-                    } else if (ptype == "text") {
-                        text += part.value("text", "");
-                    }
+                    if (!part.is_object() || part.value("type", "") != "tool_result") continue;
+                    const auto result = part.find("content");
+                    chat_msgs.push_back({"tool", result == part.end() ? "" : tool_result_text(*result),
+                                         part.value("tool_use_id", "")});
+                    has_results = true;
                 }
                 if (has_results) {
+                    std::string text = message_text(m["content"], "");
                     if (!text.empty()) chat_msgs.push_back({"user", std::move(text)});
                     continue;
                 }
@@ -323,16 +334,7 @@ std::vector<ChatMessage> normalize_chat_messages(
                 if (m.contains("content") && m["content"].is_string()) {
                     text = m["content"].get<std::string>();
                 } else if (m.contains("content") && m["content"].is_array()) {
-                    // Parts joined as the model's template joins them.
-                    bool first = true;
-                    for (const auto & part : m["content"]) {
-                        const bool omitted = cm.role == "tool" && is_image_part(part);
-                        if (omitted || is_text_part(part)) {
-                            if (!first) text += text_part_separator;
-                            text += omitted ? kImageOmitted : part.value("text", "");
-                            first = false;
-                        }
-                    }
+                    text = message_text(m["content"], text_part_separator);
                 }
                 if (!text.empty()) {
                     if (cm.content.empty()) {

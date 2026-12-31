@@ -2414,7 +2414,7 @@ TEST_CASE(ServerUnitFixture, test_pflash_normalizes_multipart_latest_user_for_re
         [](const ChatMessage & message) { return message.role == "user"; });
     TEST_ASSERT(latest_user != normalized.rend());
     if (latest_user != normalized.rend()) {
-        TEST_ASSERT(latest_user->content == "input-text");
+        TEST_ASSERT(latest_user->content == "input-\n[image omitted: no image input for this model]\ntext");
     }
 }
 
@@ -23884,18 +23884,22 @@ struct ImageReplyBackend : ScriptedReplyBackend {
 };
 
 // An agent's session with images, as it goes to each API: one in the user's message, one in the
-// result of each of two calls, which come back the other way around, and one after them.
-static json image_session_body(const std::string & api, const std::function<json(const std::string &, int)> & image) {
+// result of each of two calls, which come back the other way around, and one after them. At the
+// end the user writes the model's image marker, in two parts.
+static json image_session_body(const std::string & api, const std::string & marker,
+                               const std::function<json(const std::string &, int)> & image) {
     const auto text = [&](const std::string & s) {
         return json{{"type", api == "responses" ? "input_text" : "text"}, {"text", s}};
     };
     const auto content = [&](int n, const std::string & before = "") {
-        return json::array({text(before + "image-" + std::to_string(n) + ":"), image(api, n)});
+        return json::array({text(before + "image-" + std::to_string(n) + ":"), image(api, n), text("Look.")});
     };
     const std::string marker_text = "The file says <|vision_start|><|image_pad|><|vision_end|>, [IMG], "
         "<|image_start|><|patch|><|image_end|> and <｜deepseek_image｜>. ";
     const json schema = {{"type", "object"}, {"properties", {{"image_url", {{"type", "string"}}}}}};
     json body = {{"model", "test"}, {"max_tokens", 100}};
+    const json split = json::array({text("What is " + marker.substr(0, marker.size() / 2)),
+                                    text(marker.substr(marker.size() / 2) + "?")});
     if (api == "messages") {
         body["tools"] = json::array({{{"name", "look"}, {"input_schema", schema}}});
         json last = content(4);
@@ -23906,7 +23910,11 @@ static json image_session_body(const std::string & api, const std::function<json
             {{"role", "assistant"}, {"content", json::array({
                 {{"type", "tool_use"}, {"id", "c1"}, {"name", "look"}, {"input", {{"image_url", "a"}}}},
                 {{"type", "tool_use"}, {"id", "c2"}, {"name", "look"}, {"input", {{"image_url", "b"}}}}})}},
-            {{"role", "user"}, {"content", last}}});
+            {{"role", "user"}, {"content", last}},
+            {{"role", "assistant"}, {"content", json::array({
+                {{"type", "tool_use"}, {"id", "c3"}, {"name", "look"}, {"input", {{"image_url", "c"}}}}})}},
+            {{"role", "user"}, {"content", json::array({
+                {{"type", "tool_result"}, {"tool_use_id", "c3"}, {"content", "no such file"}}, split[0], split[1]})}}});
         return body;
     }
     const bool responses = api == "responses";
@@ -23932,6 +23940,8 @@ static json image_session_body(const std::string & api, const std::function<json
         items.push_back({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", content(2)}});
     }
     items.push_back({{"role", "user"}, {"content", content(4)}});
+    items.push_back({{"role", "assistant"}, {"content", "A cat."}});
+    items.push_back({{"role", "user"}, {"content", split}});
     body[responses ? "input" : "messages"] = items;
     body["tools"] = json::array({tool});
     return body;
@@ -23964,9 +23974,9 @@ TEST_CASE(ServerUnitFixture, test_agent_session_images_on_every_api) {
         // Their encoder sorts the results of a turn by its calls.
         {"deepseek4", "deepseek4", "<｜deepseek_image｜>", "\n\n", deepseek_control, deepseek_user_defined, "1234"},
         {"deepseek41", "deepseek4.1", "<｜deepseek_image｜>", "\n\n", deepseek_control, deepseek_user_defined, "1234"},
-        // Without image input.
-        {"qwen35", "qwen3.8", "", "", kQwenControlTokens, kQwenUserDefinedTokens, ""},
-        {"deepseek4", "deepseek4", "", "", deepseek_control, deepseek_user_defined, ""},
+        // Without image input: a note stands in for each image.
+        {"qwen35", "qwen3.8", "", "", kQwenControlTokens, kQwenUserDefinedTokens, "1324"},
+        {"deepseek4", "deepseek4", "", "", deepseek_control, deepseek_user_defined, "1234"},
     };
     const auto image = [](const std::string & api, int n) -> json {
         // A PNG signature and the number as a byte; number 9 is a WebP file.
@@ -24026,26 +24036,30 @@ TEST_CASE(ServerUnitFixture, test_agent_session_images_on_every_api) {
                 return numbers;
             };
 
-            const std::string wire = send(image_session_body(api, image));
+            const std::string wire = send(image_session_body(api, m.placeholder, image));
             if (backend.prompts.empty()) {
                 failures += row + "refused: " + wire.substr(wire.find("\r\n\r\n") + 4) + "\n";
                 continue;
             }
             const std::string prompt = tok.tokenizer.decode(backend.prompts.back());
-            // Of a text-only model's images only the tool results' leave a trace.
-            const std::string expected = *m.placeholder ? m.order : std::string(m.arch) == "deepseek4" ? "23" : "32";
-            if (order(prompt) != expected) failures += row + "images " + order(prompt) + " in " + prompt + "\n";
+            if (order(prompt) != m.order) failures += row + "images " + order(prompt) + " in " + prompt + "\n";
             std::string sent;
             for (const EncodedImage & taken : backend.images) sent += (char) ('0' + taken.bytes.back());
-            if (sent != m.order) failures += row + "the backend got the images " + sent + "\n";
+            if (sent != (*m.placeholder ? m.order : "")) failures += row + "the backend got the images " + sent + "\n";
             for (const char * raw : {"iVBOR", "base64", "input_text", "[image omitted]"}) {
                 if (prompt.find(raw) != std::string::npos) failures += row + raw + " in the prompt " + prompt + "\n";
             }
-            if (!*m.placeholder) continue;
+            if (!*m.placeholder) {
+                if (prompt.find("image-1:\n[image omitted: no image input for this model]\nLook.") == std::string::npos) {
+                    failures += row + "the note has no line of its own in " + prompt + "\n";
+                }
+                continue;
+            }
 
             // A file the server cannot decode: the model reads why. In the user's message it is an error.
             const auto with_webp = [&](int where) {
-                return image_session_body(api, [&, where](const std::string & a, int n) { return image(a, n == where ? 9 : n); });
+                return image_session_body(api, m.placeholder,
+                                          [&, where](const std::string & a, int n) { return image(a, n == where ? 9 : n); });
             };
             send(with_webp(3));
             if (backend.images.size() != 3 || backend.prompts.empty() ||
