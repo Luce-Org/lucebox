@@ -12,6 +12,8 @@
 #include "server/tool_parser.h"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <random>
@@ -215,6 +217,177 @@ TEST_CASE(OutputConstraintFixture, number_bounds_limit_whole_part_and_decimals) 
                                 R"({"type":"number","minimum":1e16})",
                                 R"({"type":"number","minimum":0,"exclusiveMinimum":true})"}) {
         CHECK_THROW(std::runtime_error, json_schema_to_grammar(Schema::parse(bounds)));
+    }
+}
+
+// Differential check against an exact decimal JSON number validator:
+// 1) Soundness: every accepted literal is valid JSON and satisfies all schema bounds
+//    under exact decimal comparison (0 false accepts across signs, boundaries, exponents).
+// 2) Fixed-point completeness: every valid fixed-point literal within the 16-whole /
+//    16-fraction digit grammar window that satisfies all bounds is accepted.
+TEST_CASE(OutputConstraintFixture, number_bounds_differential_soundness_and_fixed_point_completeness) {
+    using Schema = nlohmann::ordered_json;
+
+    // Exact decimal representation: value = (neg ? -1 : 1) * sig * 10^exp (sig has no leading/trailing zeros; 0 -> neg=false, sig="").
+    struct ExactDec {
+        bool neg = false;
+        std::string sig;
+        int64_t exp = 0;  // exponent of least-significant digit
+    };
+    auto parse_exact_dec = [](const std::string & s, ExactDec & out) -> bool {
+        out = {};
+        if (s.empty()) return false;
+        size_t i = 0;
+        if (s[i] == '-') { out.neg = true; ++i; }
+        if (i >= s.size()) return false;
+        if (s[i] == '0') {
+            ++i;
+            if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) return false;  // leading zero
+        } else if (s[i] >= '1' && s[i] <= '9') {
+            while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) out.sig += s[i++];
+        } else {
+            return false;
+        }
+        int64_t frac_digits = 0;
+        if (i < s.size() && s[i] == '.') {
+            ++i;
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+            while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+                out.sig += s[i++];
+                ++frac_digits;
+            }
+        }
+        int64_t e_part = 0;
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            bool e_neg = false;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) { e_neg = (s[i] == '-'); ++i; }
+            if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+            while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+                if (e_part < 1000000000000LL) e_part = e_part * 10 + (s[i] - '0');
+                ++i;
+            }
+            if (e_neg) e_part = -e_part;
+        }
+        if (i != s.size()) return false;
+        size_t first_nz = out.sig.find_first_not_of('0');
+        if (first_nz == std::string::npos) {
+            out.neg = false;
+            out.sig.clear();
+            out.exp = 0;
+            return true;
+        }
+        size_t last_nz = out.sig.find_last_not_of('0');
+        const int64_t trimmed_trailing = static_cast<int64_t>(out.sig.size() - 1 - last_nz);
+        out.sig = out.sig.substr(first_nz, last_nz - first_nz + 1);
+        out.exp = e_part - frac_digits + trimmed_trailing;
+        return true;
+    };
+    auto cmp_exact_dec = [](const ExactDec & a, const ExactDec & b) -> int {
+        const bool az = a.sig.empty(), bz = b.sig.empty();
+        if (az && bz) return 0;
+        if (az) return b.neg ? 1 : -1;
+        if (bz) return a.neg ? -1 : 1;
+        if (a.neg != b.neg) return a.neg ? -1 : 1;
+        const int64_t a_msd = a.exp + static_cast<int64_t>(a.sig.size()) - 1;
+        const int64_t b_msd = b.exp + static_cast<int64_t>(b.sig.size()) - 1;
+        int mag = 0;
+        if (a_msd != b_msd) {
+            mag = (a_msd < b_msd) ? -1 : 1;
+        } else {
+            const size_t n = std::max(a.sig.size(), b.sig.size());
+            for (size_t k = 0; k < n; ++k) {
+                const char ca = k < a.sig.size() ? a.sig[k] : '0';
+                const char cb = k < b.sig.size() ? b.sig[k] : '0';
+                if (ca != cb) { mag = (ca < cb) ? -1 : 1; break; }
+            }
+        }
+        return a.neg ? -mag : mag;
+    };
+    auto json_bound_to_exact = [&](const Schema & v) -> ExactDec {
+        std::string text;
+        if (v.is_number_float()) {
+            char buf[32];
+            auto res = std::to_chars(buf, buf + sizeof(buf), v.get<double>());
+            REQUIRE(res.ec == std::errc{});
+            text.assign(buf, res.ptr);
+        } else {
+            text = v.dump();
+        }
+        ExactDec d;
+        REQUIRE(parse_exact_dec(text, d));
+        return d;
+    };
+
+    const std::vector<std::string> candidates = {
+        "-1000000", "-1000.5", "-100.1000000000000001", "-100.1", "-100.0999999999999999",
+        "-100", "-10.5", "-10", "-1.51", "-1.5", "-1.49", "-1", "-0.5",
+        "-0.09657", "-0.09656", "-0.09655", "-0.05", "-0.0000000000000001",
+        "-0.0", "-0", "0", "0.0", "0.0000000000000001", "0.05", "0.09656",
+        "0.2499", "0.25", "0.2500", "0.5", "0.9999999999999999",
+        "1", "1.0", "1.0000000000000001", "1.9999999999999998", "2", "2.0000000000000001",
+        "2.5", "2.51", "9.99", "10", "10.01", "99.49", "99.5", "100", "105.25", "105.26",
+        "1000000", "9999999999999999",
+        // Exponents and invalid JSON number syntax
+        "0e0", "-0e-5", "0e+5", "1e-5", "1e-16", "1e0", "1e5", "10e-2", "10e2",
+        "-1e-5", "-1e5", "-100.1e+2", "0.5e-10", "2.5E+3", "00", "01", ".5", "1.", "--1", "+1",
+    };
+
+    const char * schemas[] = {
+        R"({"type":"number","minimum":0,"maximum":1})",
+        R"({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1})",
+        R"({"type":"number","minimum":0,"maximum":0})",
+        R"({"type":"number","minimum":-0.0,"maximum":0.0})",
+        R"({"type":"number","minimum":-1.5,"maximum":2.5})",
+        R"({"type":"number","minimum":-100.1,"maximum":-0.09656})",
+        R"({"type":"number","exclusiveMinimum":-100.1,"exclusiveMaximum":-0.09656})",
+        R"({"type":"number","minimum":0.25})",
+        R"({"type":"number","maximum":0})",
+        R"({"type":"number","exclusiveMaximum":0})",
+        R"({"type":"number","minimum":0})",
+        R"({"type":"number","exclusiveMinimum":0})",
+        R"({"type":"number","minimum":10})",
+        R"({"type":"number","maximum":1.9999999999999998})",
+        R"({"type":"number","exclusiveMaximum":2})",
+        R"({"type":"number","minimum":99.5,"maximum":105.25})",
+        R"({"type":"number","minimum":0,"exclusiveMaximum":1e-17})",
+        R"({"type":"number","exclusiveMinimum":-1e-17,"maximum":0})",
+        R"({"type":"number","minimum":-1e20,"maximum":1e20})",
+    };
+
+    for (const char * raw : schemas) {
+        const auto schema = Schema::parse(raw);
+        const auto root = compile(json_schema_to_grammar(schema));
+        REQUIRE(root != nullptr);
+
+        auto satisfies = [&](const ExactDec & val) -> bool {
+            if (schema.contains("minimum") && cmp_exact_dec(val, json_bound_to_exact(schema["minimum"])) < 0) return false;
+            if (schema.contains("exclusiveMinimum") && cmp_exact_dec(val, json_bound_to_exact(schema["exclusiveMinimum"])) <= 0) return false;
+            if (schema.contains("maximum") && cmp_exact_dec(val, json_bound_to_exact(schema["maximum"])) > 0) return false;
+            if (schema.contains("exclusiveMaximum") && cmp_exact_dec(val, json_bound_to_exact(schema["exclusiveMaximum"])) >= 0) return false;
+            return true;
+        };
+
+        for (const auto & cand : candidates) {
+            auto matcher = *root;
+            matcher.accept_bytes(cand);
+            const bool accepted = !matcher.dead() && matcher.can_end();
+            ExactDec val;
+            const bool valid_json = parse_exact_dec(cand, val);
+            const bool in_bounds = valid_json && satisfies(val);
+
+            // Soundness: grammar must NEVER accept an invalid or out-of-bounds number.
+            if (accepted) {
+                CHECK(valid_json);
+                CHECK(in_bounds);
+            }
+            // Fixed-point completeness: plain decimals (no exponent) within the 16-whole/16-frac
+            // digit window that satisfy the bounds must always be accepted.
+            const bool has_exp = cand.find('e') != std::string::npos || cand.find('E') != std::string::npos;
+            if (in_bounds && !has_exp) {
+                CHECK(accepted);
+            }
+        }
     }
 }
 

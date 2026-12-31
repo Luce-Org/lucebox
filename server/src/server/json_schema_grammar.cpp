@@ -257,6 +257,11 @@ static std::string bounded_integer_rule(const json & schema) {
 // The number rule writes at most 16 digits on each side of the point. Bounds
 // are compared as fixed-width digit strings, which stay exact where a double
 // would not. One extra leading digit holds the bounds beyond that limit.
+// Precision contract: bounds arrive through nlohmann::ordered_json (IEEE-754
+// binary64 for floats, 64-bit integer for integers), so float bounds are
+// enforced at their shortest round-trip IEEE-754 decimal representation.
+// Exponents are emitted only when every exponent of that sign keeps values
+// within the schema's bounds (sound subset of RFC 8259 scientific notation).
 constexpr size_t kWholeDigits = 17, kFractionDigits = 16;
 
 struct DecimalBound {
@@ -275,8 +280,11 @@ static DecimalBound decimal_bound(const json & value) {
         // The shortest form that parses back is the decimal the schema wrote;
         // dump() may add digits to it (0.09656 -> 0.09656000000000001).
         char buffer[32];
-        const auto end = std::to_chars(buffer, buffer + sizeof(buffer), value.get<double>()).ptr;
-        text.assign(buffer, end);
+        const auto res = std::to_chars(buffer, buffer + sizeof(buffer), value.get<double>());
+        if (res.ec != std::errc{}) {
+            throw std::runtime_error("failed to format finite number bound");
+        }
+        text.assign(buffer, res.ptr);
     } else {
         text = value.dump();
     }
@@ -342,7 +350,15 @@ struct MagnitudeRange {
         can_shrink = can_shrink && bound.zero;
     }
     void at_most(const DecimalBound & bound, bool exclusive) {
-        high = std::min(high, exclusive && bound.exact ? step_decimal(bound.digits, false) : bound.digits);
+        if (exclusive && bound.exact) {
+            if (bound.digits.find_first_not_of('0') == std::string::npos) {
+                high.clear();
+            } else {
+                high = std::min(high, step_decimal(bound.digits, false));
+            }
+        } else {
+            high = std::min(high, bound.digits);
+        }
         can_grow = false;
     }
 };
