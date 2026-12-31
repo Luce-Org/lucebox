@@ -64,22 +64,8 @@ public:
     };
     void append_prefix_snapshot_reports(std::vector<PrefixSnapshotReport> & out) const;
     void stop_kvflash_scorer() { kvflash_stop_scorer_thread(); }
-    bool detach_offload_tensors() {
-        if (kvflash_ && !kvflash_->detach_tensors()) return false;
-        offload_.detach_tensors();
-        return true;
-    }
-    void rebind_offload_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
-        if (kvflash_) kvflash_->rebind_tensors(backend, tensors);
-        offload_.rebind_tensors(backend, std::move(tensors));
-        if (kvflash_) {
-            std::fill(kvflash_uploaded_epoch_.begin(), kvflash_uploaded_epoch_.end(), 0);
-            std::fill(kvflash_res_tokens_.begin(), kvflash_res_tokens_.end(), 0);
-            std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
-            std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
-            for (auto & sc : kvflash_precomputed_scores_) sc.clear();
-        }
-    }
+    bool detach_offload_tensors();
+    void rebind_offload_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors);
 
     int slot_count() const override { return slots_.slot_count(); }
     int max_context() const override { return slots_.max_context(); }
@@ -257,6 +243,8 @@ private:
     PinnedStage step_io_stage_, draft_io_stage_;
 
     std::vector<void *> full_planes_, swa_planes_;
+    std::vector<ggml_tensor *> halo_full_k_, halo_full_v_;
+    bool halo_worker_poisoned_ = false;
     size_t full_plane_rb_ = 0, swa_plane_rb_ = 0;
 
     std::vector<float> step_embeds_, step_logits_;

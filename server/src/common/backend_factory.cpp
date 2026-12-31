@@ -445,6 +445,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         mgcfg.kv_pool_tokens        = cache.kv_pool_tokens;
         mgcfg.kv_pool_reserve_bytes = cache.kv_pool_reserve_bytes;
         mgcfg.kvflash_drafter_gpu   = cache.kvflash_drafter_gpu;
+        mgcfg.kvflash_halo          = cache.kvflash_halo;
         mgcfg.mmproj_path        = model.mmproj_path.value_or("");
         mgcfg.mmproj_gpu         = model.mmproj_device ? model.mmproj_device->gpu : -1;
         mgcfg.max_request_images = model.max_request_images;

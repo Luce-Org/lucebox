@@ -63,10 +63,16 @@ BackendPreparation BackendPlanBuilder::resolve(
                                  args.cache_type_k, args.cache_type_v);
     }
 
-    if (args.kvflash_halo && (model.arch != "qwen35" || args.device.is_multi_device() ||
+    const bool is_muse = (model.arch == "muse_glimmer" || model.arch == "muse-glimmer");
+    if (args.kvflash_halo && is_muse) {
+        if (args.cache_type_k == GGML_TYPE_COUNT) args.cache_type_k = GGML_TYPE_Q8_0;
+        if (args.cache_type_v == GGML_TYPE_COUNT) args.cache_type_v = GGML_TYPE_Q8_0;
+    }
+
+    if (args.kvflash_halo && ((model.arch != "qwen35" && !is_muse) || args.device.is_multi_device() ||
             args.device.gpu != 0 || args.cache_type_k != GGML_TYPE_Q8_0 || args.cache_type_v != GGML_TYPE_Q8_0)) {
         return failure(BackendPreparationError::FeatureCompatibility,
-            "KVFlash halo requires a single qwen35 target on hip:0 with Q8_0 K and V");
+            "KVFlash halo requires a single qwen35/muse_glimmer target on hip:0 with Q8_0 K and V");
     }
 
     if (args.specla_mode && !args.ddtree_tau_explicit) {

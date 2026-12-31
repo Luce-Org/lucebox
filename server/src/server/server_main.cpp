@@ -2013,9 +2013,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (model.kvflash_policy == "halo") {
 #ifdef GGML_USE_HIP
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
+        const bool halo_arch = (arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer");
         if (model.kvflash_pool.empty() || model.bargs.max_concurrency < 2 ||
-            ggml_backend_cuda_halo_device() < 0 || arch != "qwen35") {
-            std::fprintf(stderr, "[kvflash] halo requires a separate integrated HIP device, qwen35, --kvflash and concurrency >= 2\n");
+            ggml_backend_cuda_halo_device() < 0 || !halo_arch) {
+            std::fprintf(stderr, "[kvflash] halo requires a separate integrated HIP device, qwen35/muse_glimmer, --kvflash and concurrency >= 2\n");
             return 2;
         }
         model.bargs.kvflash_halo = true;
