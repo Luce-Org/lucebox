@@ -138,18 +138,48 @@ jobs:
     # ubuntu-latest is Ubuntu 26.04, whose NVIDIA apt repository has no CUDA 12.8 packages.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      # Trusted-writer cache policy: only refs/heads/main seeds the shared GHA
-      # sccache that all PRs inherit; PRs, merge_group, and off-main dispatches
-      # stay read-only so they never write isolated ref-scoped objects into the
-      # 10 GB repo quota.
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        # Direct-mode ccache hits nvcc .cu files in milliseconds without
+        # sccache's per-file nvcc --dryrun / host-preprocess / fatbinary split.
+        run: |
+          cache_dir="$RUNNER_TEMP/ccache-linux-cuda"
+          mkdir -p "$RUNNER_TEMP/ccache-bin" "$cache_dir"
+          echo "CCACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          url="https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.xz"
+          sha="d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6"
+          tmp="$RUNNER_TEMP/ccache.tar.xz"
+          curl -fsSL "$url" -o "$tmp"
+          echo "$sha  $tmp" | sha256sum -c -
+          tar -xJf "$tmp" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/ccache-4.14.3-linux-x86_64-musl-static/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
+          chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
+          echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ccache-bin/ccache" --version
+
+      # Trusted-writer cache policy: only refs/heads/main saves the shared
+      # ccache that all PRs inherit; PRs, merge_group, and off-main runs stay
+      # strictly read-only so they never consume the 10 GB repo cache quota.
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-linux-cuda
+          key: ccache-linux-cuda128-sm86-${{ github.sha }}
+          restore-keys: |
+            ccache-linux-cuda128-sm86-
 
       - name: Add a last-resort Ubuntu mirror outside Canonical's DNS
         # The CUDA install below runs apt. The runner reads its Ubuntu mirrors from
@@ -183,6 +213,7 @@ jobs:
 
       - name: Build luce (smoke + server)
         run: |
+          ccache -z
           cd server
           gen=()
           command -v ninja >/dev/null && gen=(-G Ninja)
@@ -192,9 +223,9 @@ jobs:
             -DLUCE_FA_ALL_QUANTS=OFF \
             -DGGML_CCACHE=OFF \
             -DLUCE_IMAGE_CODECS_CACHE_DIR="$RUNNER_TEMP/image-codecs-cache" \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release
           # Compile-only coverage for GPU/model tests the hosted runner can't run.
           cmake --build build --target \
@@ -204,8 +235,28 @@ jobs:
 
       - name: Build and run C++ CPU unit tests
         # check-cpu builds every test labeled `cpu` in CMakeLists.txt and runs
-        # `ctest -L cpu`, so a new CPU-safe test needs no edit here.
-        run: cmake --build server/build --target check-cpu -j$(nproc)
+        # the CPU-safe suite (batched for test_server_unit to avoid ~1,400
+        # separate process startups).
+        run: |
+          cmake --build server/build --target check-cpu -j$(nproc)
+          ccache -s
+
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-linux-cuda
+          key: ccache-linux-cuda128-sm86-${{ github.sha }}
+
+      - name: Prune superseded ccache entries (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/ci/prune_gha_caches.py \
+            --prefix "ccache-linux-cuda128-sm86-" \
+            --keep-key "ccache-linux-cuda128-sm86-${{ github.sha }}" \
+            --keep-extra 1
 
   build-megakernel:
     name: Build megakernel (uv sync --extra megakernel)
@@ -955,14 +1006,48 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_DEPEND: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        # ccache 4.14.3 adds automatic depend mode for nvcc on Windows and avoids
+        # sccache's nvcc decomposition overhead and daemon crashes on heavy CUDA TUs.
+        shell: pwsh
+        run: |
+          $binDir = "$env:RUNNER_TEMP\ccache-bin"
+          $cacheDir = "$env:RUNNER_TEMP\ccache-win-cuda"
+          New-Item -ItemType Directory -Force -Path $binDir, $cacheDir | Out-Null
+          "CCACHE_DIR=$cacheDir" >> $env:GITHUB_ENV
+          "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $url = "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip"
+          $sha = "c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd"
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $sha) { throw "ccache SHA256 mismatch: expected $sha, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\ccache-extract" -Force
+          Copy-Item "$env:RUNNER_TEMP\ccache-extract\ccache-4.14.3-windows-x86_64\ccache.exe" "$binDir\ccache.exe"
+          $binDir >> $env:GITHUB_PATH
+          & "$binDir\ccache.exe" --version
+
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-cuda
+          key: ccache-windows-cuda128-sm75-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-cuda128-sm75-
 
       - name: Set up MSVC Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
@@ -988,6 +1073,7 @@ jobs:
         working-directory: server
         shell: cmd
         run: |
+          ccache -z
           set "CODECS_CACHE=%RUNNER_TEMP:\=/%/image-codecs-cache"
           cmake -B build -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
@@ -996,15 +1082,18 @@ jobs:
             -DLUCE_FA_ALL_QUANTS=OFF ^
             -DGGML_CCACHE=OFF ^
             -DLUCE_IMAGE_CODECS_CACHE_DIR="%CODECS_CACHE%" ^
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache ^
             -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe"
 
       - name: Build Windows targets
         working-directory: server
         shell: cmd
-        run: cmake --build build --target luce_common luce_server backend_ipc_daemon test_platform_compat -j 4
+        run: |
+          cmake --build build --target luce_common luce_server backend_ipc_daemon test_platform_compat -j 4
+          if errorlevel 1 exit /b %errorlevel%
+          ccache -s
 
       - name: Run Windows platform smoke test
         working-directory: server
@@ -1031,6 +1120,24 @@ jobs:
             Write-Host "Built: $($binary.FullName)"
           }
 
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-cuda
+          key: ccache-windows-cuda128-sm75-${{ github.sha }}
+
+      - name: Prune superseded ccache entries (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/ci/prune_gha_caches.py `
+            --prefix "ccache-windows-cuda128-sm75-" `
+            --keep-key "ccache-windows-cuda128-sm75-${{ github.sha }}" `
+            --keep-extra 1
+
   build-windows-hip:
     # The Windows build above compiles CUDA only. This one compiles the HIP backend
     # with AMD's ROCm SDK for Windows (pip wheels), where clang resolves some calls
@@ -1041,17 +1148,47 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     env:
       ROCM_VERSION: 10.0.0
       HIP_ARCH: gfx1201
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'READ_WRITE' || 'READ_ONLY' }}
-      SCCACHE_CACHE_MULTIARCH: "1"
+      CCACHE_MAXSIZE: 1.5G
+      CCACHE_COMPRESS: "1"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Install ccache 4.14.3
+        shell: pwsh
+        run: |
+          $binDir = "$env:RUNNER_TEMP\ccache-bin"
+          $cacheDir = "$env:RUNNER_TEMP\ccache-win-hip"
+          New-Item -ItemType Directory -Force -Path $binDir, $cacheDir | Out-Null
+          "CCACHE_DIR=$cacheDir" >> $env:GITHUB_ENV
+          "CCACHE_BASEDIR=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $url = "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip"
+          $sha = "c845c3d65be81954c75659145a522a793a27586bf940c5dcfe18af33fa1a67dd"
+          $zip = "$env:RUNNER_TEMP\ccache.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $sha) { throw "ccache SHA256 mismatch: expected $sha, got $actual" }
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\ccache-extract" -Force
+          Copy-Item "$env:RUNNER_TEMP\ccache-extract\ccache-4.14.3-windows-x86_64\ccache.exe" "$binDir\ccache.exe"
+          $binDir >> $env:GITHUB_PATH
+          & "$binDir\ccache.exe" --version
+
+      - name: Restore ccache
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-hip
+          key: ccache-windows-hip10-gfx1201-${{ github.sha }}
+          restore-keys: |
+            ccache-windows-hip10-gfx1201-
 
       - name: Set up MSVC Developer Command Prompt
         # clang targets the MSVC ABI and needs its headers, libraries and linker.
@@ -1113,6 +1250,7 @@ jobs:
         # the build skips it and downloads the pinned copy it uses everywhere else.
         shell: pwsh
         run: |
+          ccache -z
           $clang = "$env:LLVM_BIN\clang.exe" -replace '\\', '/'
           $clangxx = "$env:LLVM_BIN\clang++.exe" -replace '\\', '/'
           $codecsCache = "$env:RUNNER_TEMP/image-codecs-cache" -replace '\\', '/'
@@ -1124,9 +1262,9 @@ jobs:
             -DLUCE_FA_ALL_QUANTS=OFF `
             -DGGML_CCACHE=OFF `
             -DLUCE_IMAGE_CODECS_CACHE_DIR="$codecsCache" `
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_HIP_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+            -DCMAKE_HIP_COMPILER_LAUNCHER=ccache `
             -DCMAKE_C_COMPILER="$clang" `
             -DCMAKE_CXX_COMPILER="$clangxx" `
             -DCMAKE_HIP_COMPILER="$clangxx" `
@@ -1135,7 +1273,10 @@ jobs:
 
       - name: Build Windows HIP targets
         shell: pwsh
-        run: cmake --build build --target luce_server backend_ipc_daemon pflash_daemon -j 4
+        run: |
+          cmake --build build --target luce_server backend_ipc_daemon pflash_daemon -j 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ccache -s
 
       - name: Verify build outputs
         shell: pwsh
@@ -1148,3 +1289,21 @@ jobs:
             }
             Write-Host "Built: $($binary.FullName) ($([math]::Round($binary.Length / 1MB, 1)) MB)"
           }
+
+      - name: Save ccache (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\ccache-win-hip
+          key: ccache-windows-hip10-gfx1201-${{ github.sha }}
+
+      - name: Prune superseded ccache entries (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/ci/prune_gha_caches.py `
+            --prefix "ccache-windows-hip10-gfx1201-" `
+            --keep-key "ccache-windows-hip10-gfx1201-${{ github.sha }}" `
+            --keep-extra 1
