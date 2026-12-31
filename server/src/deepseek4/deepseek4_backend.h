@@ -407,6 +407,9 @@ private:
                                            const std::vector<int> & restore_points);
     static int restored_prefill_first_tokens(int pos, int requested_tokens,
                                              const std::vector<int> & restore_points);
+    // Rebalance a prefill chunk when a required boundary lies 1..4 tokens past
+    // its end so the following chunk stays >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS.
+    static int rebalance_prefill_chunk_before_boundary(int n_tok, int dist_to_boundary);
 
     // Prefill prompt tokens in chunks, return absolute committed position.
     // prefix_tokens > 0 prefills only that many leading tokens (the batched

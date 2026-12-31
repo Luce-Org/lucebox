@@ -5604,6 +5604,46 @@ static void test_prefill_restore_points() {
                                std::find(cold.begin(), cold.end(), point)));
     }
 
+    // Regression (Feedback #14): closely spaced restore points (< 5 apart) and
+    // restore points landing 1..4 tokens past a chunk end must never produce a
+    // 1..4-token sliver mid-prompt (which drops off layer-major DenseFlash).
+    const std::vector<int> close_points = {44076, 44080, 45000};
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(44076, 1856, close_points) == 924);
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(42220, 1856, {44080}) == 1855);
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(44075, 1856, {44080}) == 5);
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(42220, 1856, {44078, 44080, 46000}) == 1853);
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(44073, 1856, {44078, 44080, 46000}) == 5);
+    TEST_ASSERT(Backend::restore_safe_prefill_tokens(44078, 1856, {44078, 44080, 46000}) == 1856);
+    // Rebalancing before a restore point 1..4 past chunk end preserves that
+    // restore point as a chunk start so cold and restored runs still match.
+    {
+        const std::vector<int> near_end = {258, 600};
+        std::vector<int> cold_near;
+        for (int pos = 0; pos < 900;) {
+            const int n = Backend::restore_safe_prefill_tokens(pos, std::min(256, 900 - pos), near_end);
+            TEST_ASSERT(n >= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS);
+            cold_near.push_back(pos);
+            pos += n;
+        }
+        TEST_ASSERT(std::find(cold_near.begin(), cold_near.end(), 258) != cold_near.end());
+        TEST_ASSERT(std::find(cold_near.begin(), cold_near.end(), 600) != cold_near.end());
+    }
+
+    // Regression (Feedback #15): rebalancing before hard boundaries (replay_from,
+    // snap_pos, late_begin, or prompt tail) prevents leaving a 1..4-token sliver
+    // right before the boundary.
+    // Exact scenario from Feedback #15: band stops at 88922 (273 rows), 2 tokens
+    // before replay_from=88924 (dist=275). Trim band to 270 so the next band up
+    // to replay_from is 5 tokens (>= DS4_MIN_LAYER_MAJOR_PREFILL_TOKENS).
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(273, 275) == 270);
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(1856, 1860) == 1855);
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(1856, 1857) == 1852);
+    // Boundary >= 5 ahead or exact match or tiny chunk: leave unchanged.
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(1856, 1861) == 1856);
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(1856, 1856) == 1856);
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(1856, 1000) == 1856);
+    TEST_ASSERT(Backend::rebalance_prefill_chunk_before_boundary(8, 10) == 8);
+
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
