@@ -1,8 +1,10 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#if defined(GGML_USE_HIP)
 #include "mmq_big.h"
 #include "mmq-tile-twin-gate.h"
 #include "mmq_tile_twins.h"
+#endif
 
 #include <atomic>
 #include "quantize.cuh"
@@ -11,8 +13,6 @@
 #include "rocmfp3_mix.cuh"
 #include "glue-q8-memo.cuh"
 #include "glue-q8-memo.h"
-
-#include <atomic>
 
 #include <algorithm>
 
@@ -40,7 +40,9 @@ extern "C" void ggml_backend_cuda_set_mmq_twins_override(bool rows64, bool rows3
 // scope never reaches another's calls. Inside the scope a split call aims for
 // this many workgroups (4 per CU on a 64-CU R9700).
 static thread_local bool g_mmq_splitk_scope = false;
+#if defined(GGML_USE_HIP)
 static constexpr int MMQ_SPLITK_GRID = 256;
+#endif
 
 extern "C" void ggml_backend_cuda_set_mmq_splitk_scope(bool on) {
     g_mmq_splitk_scope = on;
@@ -214,6 +216,7 @@ void ggml_cuda_glue_q8_memo_clear(ggml_backend_cuda_context & ctx) {
     ctx.luce_glue_node = -1;
 }
 
+#if defined(GGML_USE_HIP)
 // Big-tile dispatch (see mmq_big.h): the default instances for the dense
 // hybrid types are 64x64 (GGML_CUDA_MMQ_SMALL_TILE, tuned for spec-decode
 // verify widths); at prefill widths the narrow x-tile re-streams the weights,
@@ -246,12 +249,14 @@ static bool lucebox_mmq_big_tile_take(const ggml_type type, const int64_t ncols_
             return false;
     }
 }
+#endif
 
 // MMQ tile twins: mmq-tile-twin-gate.h picks the tile, mmq_tile_twins.h
 // launches it. Calls the gate leaves to the parent (wider, other types or
 // devices) run the parent dispatch below unchanged.
 namespace {
 
+#if defined(GGML_USE_HIP)
 // The twin's entry (mmq_tile_twins.h); false when it does not take the call.
 bool luce_mmq_twin_launch(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream,
                           const bool rows32, const int mmq_x) {
@@ -311,6 +316,7 @@ bool luce_mmq_twin(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaS
     ++(rows32 ? g_mmq_twin_rows32_launch_count : g_mmq_twin_rows64_launch_count);
     return true;
 }
+#endif
 
 static __global__ void mmq_zero_tail_ids_kernel(
         int32_t * __restrict__ ids_src1,
@@ -395,6 +401,7 @@ static __global__ void mmq_zero_masked_dst_kernel(
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     ++g_mmq_launch_count;
+#if defined(GGML_USE_HIP)
     // Routed MoE uses density-aware tiling + compact GPU queue in the parent MMQ path.
     if (args.expert_bounds == nullptr && lucebox_mmq_big_tile_take(args.type_x, args.ncols_dst)) {
         switch (args.type_x) {
@@ -409,6 +416,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     if (luce_mmq_twin(ctx, args, stream)) {
         return;
     }
+#endif
     switch (args.type_x) {
         case GGML_TYPE_Q2_0:
             mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, args, stream);
@@ -428,6 +436,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q8_0:
             mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, args, stream);
             break;
+#if defined(GGML_USE_HIP)
         case GGML_TYPE_Q4_0_ROCMFP4_FAST:
             mul_mat_q_case<GGML_TYPE_Q4_0_ROCMFP4_FAST>(ctx, args, stream);
             break;
@@ -443,6 +452,15 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q3_0_ROCMFPX:
             mul_mat_q_case<GGML_TYPE_Q3_0_ROCMFPX>(ctx, args, stream);
             break;
+#else
+        case GGML_TYPE_Q4_0_ROCMFP4_FAST:
+        case GGML_TYPE_Q2_0_ROCMFP2:
+        case GGML_TYPE_Q2_1_ROCMFP2_MIX:
+        case GGML_TYPE_Q3_1_ROCMFP3_MIX:
+        case GGML_TYPE_Q3_0_ROCMFPX:
+            GGML_ABORT("ROCmFPX MMQ kernels are only built for HIP/RDNA");
+            break;
+#endif
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
 #ifndef GGML_CUDA_BLACKWELL_CONSUMER
