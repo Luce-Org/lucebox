@@ -222,6 +222,9 @@ public:
     // one request at a time through generate().
     BatchEngine * batch_engine() override;
     KvFlashStatus kvflash_status() const override;
+    bool supports_coop_kvflash_scores() const override {
+        return kvflash_active() && kvflash_prefill_reselect_ == 5;
+    }
 
     // EOS identity of the loaded weights. Model-level, so it stays on the
     // backend and is shared by the AR decode path and the engine.

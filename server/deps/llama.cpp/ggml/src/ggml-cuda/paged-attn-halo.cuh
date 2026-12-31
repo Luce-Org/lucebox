@@ -1736,7 +1736,16 @@ struct HaloSplitAttnRuntime {
         if (primary_dev != 0 || (halo_dev = ggml_backend_cuda_halo_device()) < 0) return false;
         for (int i = 0; i < HALO_EVENT_RING; ++i) if (hipEventCreateWithFlags(&q_ready[i], hipEventDisableTiming) != hipSuccess || hipEventCreateWithFlags(&hot_ready[i], hipEventDisableTiming) != hipSuccess) return false;
         HaloDeviceScope worker(halo_dev);
-        if (worker.selected && hipStreamCreateWithFlags(&s1, hipStreamNonBlocking) == hipSuccess) { available = true; for (int i = 0; i < HALO_EVENT_RING; ++i) if (hipEventCreateWithFlags(&cold_ready[i], hipEventDisableTiming) != hipSuccess) { available = false; break; } }
+        if (worker.selected) {
+            int lo_prio = 0, hi_prio = 0;
+            bool stream_ok = hipDeviceGetStreamPriorityRange(&lo_prio, &hi_prio) == hipSuccess &&
+                             hipStreamCreateWithPriority(&s1, hipStreamNonBlocking, hi_prio) == hipSuccess;
+            if (!stream_ok) {
+                (void)hipGetLastError();
+                stream_ok = hipStreamCreateWithFlags(&s1, hipStreamNonBlocking) == hipSuccess;
+            }
+            if (stream_ok) { available = true; for (int i = 0; i < HALO_EVENT_RING; ++i) if (hipEventCreateWithFlags(&cold_ready[i], hipEventDisableTiming) != hipSuccess) { available = false; break; } }
+        }
         return available;
     }
     bool ensure_mapped(uint8_t *& host, uint8_t *& mapped, size_t & cap, size_t need, bool zero_init) {
