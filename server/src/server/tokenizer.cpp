@@ -56,76 +56,6 @@ static uint32_t utf8_decode(const char * s, size_t remaining, int * len) {
     return 0xFFFD;
 }
 
-// Unicode character property tests (simplified — covers the ranges needed
-// for Qwen3/3.5 tokenizer pre-split).
-
-static bool is_letter(uint32_t cp) {
-    // ASCII letters
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    // Common Latin-1 Supplement letters
-    if (cp >= 0xC0 && cp <= 0xFF && cp != 0xD7 && cp != 0xF7) return true;
-    // Latin Extended-A/B
-    if (cp >= 0x100 && cp <= 0x24F) return true;
-    // Greek and Coptic
-    if (cp >= 0x370 && cp <= 0x3FF) return true;
-    // Cyrillic
-    if (cp >= 0x400 && cp <= 0x4FF) return true;
-    // Arabic
-    if (cp >= 0x600 && cp <= 0x6FF) return true;
-    // Devanagari
-    if (cp >= 0x900 && cp <= 0x97F) return true;
-    // CJK Unified Ideographs
-    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
-    // CJK Extension A
-    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
-    // Hangul Syllables
-    if (cp >= 0xAC00 && cp <= 0xD7AF) return true;
-    // Hiragana
-    if (cp >= 0x3040 && cp <= 0x309F) return true;
-    // Katakana
-    if (cp >= 0x30A0 && cp <= 0x30FF) return true;
-    // CJK Compatibility Ideographs
-    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
-    // Fullwidth Latin
-    if (cp >= 0xFF21 && cp <= 0xFF3A) return true;
-    if (cp >= 0xFF41 && cp <= 0xFF5A) return true;
-    // Thai
-    if (cp >= 0x0E01 && cp <= 0x0E3A) return true;
-    // Hebrew
-    if (cp >= 0x05D0 && cp <= 0x05EA) return true;
-    // General: Other Letter (Lo) ranges for common scripts
-    if (cp >= 0x1100 && cp <= 0x11FF) return true;  // Hangul Jamo
-    if (cp >= 0x2E80 && cp <= 0x2EFF) return true;  // CJK Radicals
-    return false;
-}
-
-static bool is_digit(uint32_t cp) {
-    if (cp >= '0' && cp <= '9') return true;              // ASCII
-    if (cp >= 0xFF10 && cp <= 0xFF19) return true;        // Fullwidth digits
-    if (cp >= 0x0660 && cp <= 0x0669) return true;        // Arabic-Indic digits
-    if (cp >= 0x06F0 && cp <= 0x06F9) return true;        // Extended Arabic-Indic
-    if (cp >= 0x0966 && cp <= 0x096F) return true;        // Devanagari digits
-    if (cp >= 0x09E6 && cp <= 0x09EF) return true;        // Bengali digits
-    if (cp >= 0x0E50 && cp <= 0x0E59) return true;        // Thai digits
-    return false;
-}
-
-static bool is_mark(uint32_t cp) {
-    // Unicode Mark category (Mn, Mc, Me) — combining marks.
-    // Common ranges for diacritics used in many languages.
-    if (cp >= 0x0300 && cp <= 0x036F) return true;   // Combining Diacritical Marks
-    if (cp >= 0x0591 && cp <= 0x05BD) return true;   // Hebrew accents
-    if (cp >= 0x0610 && cp <= 0x061A) return true;   // Arabic
-    if (cp >= 0x064B && cp <= 0x065F) return true;   // Arabic
-    if (cp >= 0x0900 && cp <= 0x0903) return true;   // Devanagari
-    if (cp >= 0x093A && cp <= 0x094F) return true;   // Devanagari
-    if (cp == 0x0E31) return true;   // Thai
-    if (cp >= 0x0E34 && cp <= 0x0E3A) return true;   // Thai
-    if (cp >= 0xFE20 && cp <= 0xFE2F) return true;   // Combining Half Marks
-    if (cp >= 0x20D0 && cp <= 0x20FF) return true;   // Combining for Symbols
-    return false;
-}
-
 static bool is_whitespace(uint32_t cp) {
     return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' ||
            cp == '\f' || cp == '\v' ||
@@ -139,7 +69,8 @@ static bool is_newline(uint32_t cp) {
     return cp == '\n' || cp == '\r';
 }
 
-// Defined below, with the full Unicode \p{N} range table.
+// \p{N}. Defined below, with its range table; \p{L} and \p{M} are in
+// unicode_tables.h.
 static bool is_unicode_number(uint32_t cp);
 
 // ─── TEKKEN pre-tokenizer ───────────────────────────────────────────────
@@ -362,6 +293,11 @@ std::vector<std::string> Tokenizer::pre_tokenize_tekken(const std::string & text
 //   \s*[\r\n]+ |
 //   \s+(?!\S) |
 //   \s+
+// The QWEN2 pattern (Qwen3, Laguna, Ling) has no \p{M}: a mark there is matched
+// like punctuation and ends the word. INKLING2 (Inkling 2, Muse Glimmer) has
+// \p{M} in its words, but its punctuation run is [^\s\p{L}\p{N}]+, so an emoji
+// keeps its variation selector (a mark). Gemma's tokenizer does not split words;
+// is_sentencepiece_ keeps its accented letters and emoji whole on any pre type.
 
 std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const {
     if (pre_type_ == PreTokenizer::TEKKEN ||
@@ -372,6 +308,13 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const
     const char * s = text.c_str();
     const size_t len = text.size();
     size_t pos = 0;
+
+    const bool marks_join = pre_type_ != PreTokenizer::QWEN2 || is_sentencepiece_;
+    const bool marks_end_punct = marks_join && pre_type_ != PreTokenizer::INKLING2 &&
+                                 !is_sentencepiece_;
+    const auto is_word = [&](uint32_t c) {
+        return is_unicode_letter(c) || (marks_join && is_unicode_mark(c));
+    };
 
     auto peek_cp = [&](size_t p, int * cplen) -> uint32_t {
         if (p >= len) { *cplen = 0; return 0; }
@@ -417,13 +360,13 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const
             int cl = 0;
             uint32_t c = peek_cp(p, &cl);
             // Optional leading non-letter, non-digit, non-newline char
-            if (cl > 0 && !is_newline(c) && !is_letter(c) && !is_digit(c)) {
+            if (cl > 0 && !is_newline(c) && !is_unicode_letter(c) && !is_unicode_number(c)) {
                 p += cl;
                 c = peek_cp(p, &cl);
             }
             // One or more letter/mark chars
-            if (cl > 0 && (is_letter(c) || is_mark(c))) {
-                while (cl > 0 && (is_letter(c) || is_mark(c))) {
+            if (cl > 0 && (is_sentencepiece_ ? is_unicode_letter(c) : is_word(c))) {
+                while (cl > 0 && is_word(c)) {
                     p += cl;
                     c = peek_cp(p, &cl);
                 }
@@ -434,9 +377,9 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const
         }
 
         // Pattern 3: \p{N}{1,3}  (up to 3 digits)
-        if (is_digit(cp)) {
+        if (is_unicode_number(cp)) {
             int digit_count = 0;
-            while (digit_count < 3 && is_digit(cp)) {
+            while (digit_count < 3 && is_unicode_number(cp)) {
                 pos += cplen;
                 digit_count++;
                 cp = peek_cp(pos, &cplen);
@@ -457,8 +400,8 @@ std::vector<std::string> Tokenizer::pre_tokenize(const std::string & text) const
             }
             // One or more non-whitespace, non-letter, non-mark, non-digit
             size_t punc_start = p;
-            while (cl > 0 && !is_whitespace(c) && !is_letter(c) &&
-                   !is_mark(c) && !is_digit(c)) {
+            while (cl > 0 && !is_whitespace(c) && !is_unicode_letter(c) &&
+                   !(marks_end_punct && is_unicode_mark(c)) && !is_unicode_number(c)) {
                 p += cl;
                 c = peek_cp(p, &cl);
             }
@@ -539,7 +482,7 @@ static bool is_deepseek_cjk(uint32_t cp) {
 // \p{N}, the Unicode Number category (Nd, Nl, No), for DeepSeek's first split:
 // its 144 ranges in Unicode 16.0 (the code points whose Python
 // unicodedata.category() starts with "N"), the same 1,911 code points Hugging
-// Face tokenizers match with \p{N}. is_digit() covers only some decimal digits.
+// Face tokenizers match with \p{N}.
 static constexpr uint32_t kUnicodeNumberRanges[][2] = {
     {0x0030, 0x0039}, {0x00B2, 0x00B3}, {0x00B9, 0x00B9}, {0x00BC, 0x00BE}, {0x0660, 0x0669},
     {0x06F0, 0x06F9}, {0x07C0, 0x07C9}, {0x0966, 0x096F}, {0x09E6, 0x09EF}, {0x09F4, 0x09F9},
@@ -1077,6 +1020,8 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
             pre_type_ = PreTokenizer::QWEN4;
         } else if (std::strcmp(pre, "qwen35") == 0) {
             pre_type_ = PreTokenizer::QWEN35;
+        } else if (std::strcmp(pre, "inkling2") == 0) {
+            pre_type_ = PreTokenizer::INKLING2;
         } else if (std::strcmp(pre, "deepseek-v3") == 0 ||
                    std::strcmp(pre, "joyai-llm") == 0) {
             // llama.cpp's DEEPSEEK3_LLM / JOYAI_LLM pre types.
@@ -1156,6 +1101,7 @@ bool Tokenizer::load_from_gguf(const char * model_path) {
                  pre_type_ == PreTokenizer::QWEN4         ? "qwen4"
                  : pre_type_ == PreTokenizer::QWEN35      ? "qwen35"
                  : pre_type_ == PreTokenizer::DEEPSEEK3   ? "deepseek3"
+                 : pre_type_ == PreTokenizer::INKLING2    ? "inkling2"
                  : pre_type_ == PreTokenizer::TEKKEN      ? "tekken"
                  : pre_type_ == PreTokenizer::TEKKEN_NUM3 ? "tekken-num3"
                                                           : "qwen2",
