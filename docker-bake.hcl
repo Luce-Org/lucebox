@@ -42,7 +42,7 @@ variable "TAG"      { default = "" }
 # (RTX 5090 / 5090 Laptop = 120, RTX 4090 = 89, RTX 3090 = 86, H100 = 90,
 # A100 = 80, RTX 2080 Ti = 75.) Use a semicolon-separated list to include
 # multiple arches.
-variable "LUCE_CUDA_ARCHES" { default = "75;80;86;89;90;120" }
+variable "LUCE_CUDA_ARCHES" { default = "75-real;80-real;86-real;89-real;90-real;120" }
 
 # Fat-binary HIP/gfx arch list for the rocm variant (semicolon-separated).
 # Default is gfx1151 (Strix Halo, the lucebox appliance iGPU) only, to keep the
@@ -62,7 +62,8 @@ variable "ROCM_VERSION" { default = "7.2.4" }
 
 # Build tuning overrides.
 variable "LUCE_BUILD_JOBS"     { default = "0" }
-variable "LUCE_NVCC_THREADS"   { default = "2" }
+variable "LUCE_NVCC_THREADS"   { default = "1" }
+variable "LUCE_FA_ALL_QUANTS"  { default = "OFF" }
 variable "LUCE_MOSS_IMAGE"     { default = "ON" }
 variable "LUCE_CCACHE_MAXSIZE" { default = "" }
 
@@ -119,6 +120,7 @@ target "_cuda12-base" {
         CUDA_VERSION        = "12.8.1"
         UBUNTU_VERSION      = "22.04"
         LUCE_CUDA_ARCHES    = LUCE_CUDA_ARCHES
+        LUCE_FA_ALL_QUANTS  = LUCE_FA_ALL_QUANTS
         LUCE_NVCC_THREADS   = LUCE_NVCC_THREADS
         LUCE_BUILD_JOBS     = LUCE_BUILD_JOBS
         LUCE_CCACHE_MAXSIZE = LUCE_CCACHE_MAXSIZE

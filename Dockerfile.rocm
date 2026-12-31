@@ -18,8 +18,9 @@ ARG LUCE_HIP_ARCHES="gfx1151"
 ARG LUCE_MOSS_IMAGE=ON
 # Ninja concurrency (0 = auto: min(nproc, max(1, cgroup_or_host_ram_gib / 3))).
 ARG LUCE_BUILD_JOBS=0
-# Multi-arch HIP fat-binary .o trees exceed 2 GB; 4G prevents mid-build eviction.
-ARG LUCE_CCACHE_MAXSIZE=4G
+# Compressed ccache limit; 3G fits the multi-arch HIP tree while leaving room in
+# the 10 GB repo Actions cache quota.
+ARG LUCE_CCACHE_MAXSIZE=3G
 
 ENV ROCM_PATH=/opt/rocm
 ENV PATH=/opt/rocm/bin:/opt/rocm/lib/llvm/bin:${PATH}
@@ -78,7 +79,7 @@ RUN test -f /src/server/deps/llama.cpp/ggml/CMakeLists.txt \
 # concurrency respects container cgroup limits before falling back to /proc/meminfo.
 RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
     export CCACHE_DIR=/root/.ccache \
-           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-4G}" \
+           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-3G}" \
            CCACHE_COMPRESS=1 \
            CCACHE_NOHASHDIR=true \
            CCACHE_SLOPPINESS=time_macros,include_file_mtime \

@@ -93,23 +93,32 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: write
     strategy:
       fail-fast: false
       matrix:
         variant: [cuda12, rocm]
     steps:
       - name: Free runner disk space
-        # The default ubuntu-latest image keeps ~25 GB of preinstalled
-        # tooling (Android SDK, .NET, Haskell, ghc, etc.) we don't need.
-        # Pinned action; check upstream releases before bumping.
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false   # slow; preinstalled apt packages we don't need
-          swap-storage: true
+        # Targeted removal of large unused preinstalled SDKs (~25-30 GB freed
+        # in ~15s vs 2.5-3.5m for jlumbroso/free-disk-space).
+        run: |
+          df -h /
+          sudo swapoff -a || true
+          sudo rm -rf \
+            /mnt/swapfile \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/node \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/PyPy \
+            /usr/share/swift \
+            /usr/local/share/boost
+          df -h /
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -134,6 +143,7 @@ jobs:
             docker-ccache-${{ matrix.variant }}-
 
       - name: Restore/save ccache for BuildKit mount (main/release)
+        id: docker-ccache
         if: github.event_name != 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -239,7 +249,7 @@ jobs:
           # under the concurrency group's pre-emption window. Release / main /
           # dispatch builds keep the full consumer-GPU list so the published
           # image runs on every supported card.
-          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86' || '75;80;86;89;90;120' }}
+          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86-real' || '75-real;80-real;86-real;89-real;90-real;120' }}
           # Same split for HIP: PR builds compile gfx1201 only (the verified
           # R9700); main / release builds widen to consumer
           # RDNA so the published :rocm runs on RX 7900 (gfx1100) and both RDNA4
@@ -271,3 +281,16 @@ jobs:
             ${{ steps.identity.outputs.export_cache_ref != '' && steps.identity.outputs.export_cache_ref != steps.identity.outputs.main_cache_ref && format('{0}.cache-from+=type=registry,ref={1}', matrix.variant, steps.identity.outputs.export_cache_ref) || '' }}
             ${{ matrix.variant }}.cache-from+=type=registry,ref=${{ steps.identity.outputs.main_cache_ref }}
             ${{ steps.identity.outputs.export_cache_ref != '' && format('{0}.cache-to=type=registry,ref={1},mode=max', matrix.variant, steps.identity.outputs.export_cache_ref) || '' }}
+
+      - name: Prune superseded docker-ccache entries before Post save (main/release)
+        # Keep only the new snapshot about to be uploaded in the Post step so
+        # multi-GB Docker caches never accumulate and evict ci.yml caches out
+        # of the 10 GB repo-wide Actions cache quota.
+        if: github.event_name != 'pull_request' && steps.docker-ccache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/ci/prune_gha_caches.py \
+            --prefix "docker-ccache-${{ matrix.variant }}-" \
+            --keep-key "docker-ccache-${{ matrix.variant }}-${{ github.sha }}" \
+            --keep-extra 0
