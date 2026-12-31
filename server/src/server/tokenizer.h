@@ -78,6 +78,11 @@ public:
     // True for a control token (GGUF token type control).
     bool is_control_token(int32_t id) const;
 
+    // True for a token the vocabulary types as normal text, other than the
+    // special IDs its metadata names and repaired markers. False when the
+    // vocabulary carries no token types.
+    bool is_normal_token(int32_t id) const;
+
     // Tekken / Pixtral pre-tokenizer (exposed for unit tests).
     static std::vector<std::string> pre_tokenize_tekken(const std::string & text, bool num3);
 
@@ -112,6 +117,7 @@ private:
         const std::vector<std::pair<size_t, size_t>> & spans,
         const std::vector<int32_t> & as_text) const;
     std::vector<int32_t> control_ids_;  // sorted
+    std::vector<bool> normal_tokens_;
 
     // Special token IDs
     int32_t bos_id_ = -1;
@@ -123,11 +129,13 @@ private:
     // Pre-tokenizer type
     // DEEPSEEK3 (`deepseek-v3`/`joyai-llm` pre): \p{N}{1,3} and
     // [一-龥぀-ゟ゠-ヿ]+ are split off before the main pattern.
+    // INKLING2 (`inkling2` pre: Inkling 2, Muse Glimmer): QWEN35's words, but a
+    // combining mark does not end a punctuation run.
     // TEKKEN (`tekken`/`pixtral` pre): Mistral Tekken pattern with
     // case-transition splits and one character per digit.
     // TEKKEN_NUM3 (`tekken-num3` pre): same, with digit runs grouped into
     // right-aligned groups of three (1,234,567).
-    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, TEKKEN, TEKKEN_NUM3 };
+    enum class PreTokenizer { QWEN2, QWEN35, QWEN4, DEEPSEEK3, INKLING2, TEKKEN, TEKKEN_NUM3 };
     PreTokenizer pre_type_ = PreTokenizer::QWEN35;
 
     // Decode mode: SentencePiece tokens use UTF-8 with ▁ for space;

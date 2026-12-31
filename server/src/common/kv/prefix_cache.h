@@ -173,6 +173,8 @@ public:
     size_t max_resident_bytes() const { return max_resident_bytes_; }
     bool resident_budget_bounded() const { return resident_budget_bounded_; }
     size_t resident_bytes() const { return resident_bytes_; }
+    void set_min_capture_tokens(int tokens) { min_capture_tokens_ = tokens > 0 ? tokens : 0; }
+    int min_capture_tokens() const { return min_capture_tokens_; }
 
     // Select a boundary, destination, and optional budget victim as one owned
     // operation. Each prefilling request can hold one; a live reservation's
@@ -226,6 +228,14 @@ public:
 
     // Remove committed metadata for an engine-invalidated checkpoint.
     void invalidate_inline_snap(int slot);
+    // Remove committed metadata for an exact-prompt slot. Returns true if removed.
+    bool invalidate_exact_slot(int slot);
+    // True if any active reservation or current planning scope targets `slot`.
+    bool slot_reserved(int slot) const;
+    // All committed inline and exact-prompt slots.
+    std::vector<int> all_slots() const;
+    // Resident bytes tracked for `slot` (inline or exact); 0 if not present.
+    size_t slot_bytes(int slot) const;
 
     // Drop the entries that the entry committed in `slot` supersedes: its
     // strict-prefix ancestors, except the shallowest one, protected pins and,
@@ -483,6 +493,7 @@ private:
     uint64_t next_inline_reservation_ = 1;
     size_t max_resident_bytes_ = 0;
     bool resident_budget_bounded_ = false;
+    int min_capture_tokens_ = 0;
     size_t state_backup_bytes_ = 0;
     // The reservation being planned restores with this slot's rows.
     int planning_kv_slot_ = -1;
@@ -505,6 +516,7 @@ private:
         FullCacheEntry entry;
     };
     std::vector<FullLruEntry> full_entries_;
+    int full_reserved_slot_ = -1;
     PrefixHash full_pending_evict_key_{};
     bool full_has_pending_evict_ = false;
     // Atomic so /props can read them from a client thread without
@@ -560,8 +572,7 @@ private:
     bool inline_reservation_active(uint64_t id) const;
     void release_inline_reservation(uint64_t id);
     // A capture in flight writes this slot or evicts its entry
-    // (capture_holds), or the reservation being planned restores with its rows.
-    bool slot_reserved(int slot) const;
+    // (capture_holds).
     bool capture_holds(int slot) const;
     // A capture in flight counts this slot's entry as freed.
     bool slot_credited(int slot) const;

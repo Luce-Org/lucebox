@@ -58,6 +58,7 @@ struct ArchCapabilities {
                               // The qwen35, laguna and gemma4 layer-split
                               // adapters build the pool too; qwen4exp pools
                               // on the target, with or without --expert-device.
+    bool auto_chunk;          // backend resolves chunk=0 from memory/model geometry
 
     // Placement-dependent.
     FeatureSupport decode_draft;  // --draft
@@ -75,21 +76,21 @@ inline constexpr FeatureSupport kMono  = FeatureSupport::Monolithic;
 inline constexpr FeatureSupport kBoth  = FeatureSupport::Both;
 
 inline constexpr ArchCapabilities kArchCapabilities[] = {
-//   arch          split  rdraft pflash offload kvflash  draft  ddtree vwidth dblock fa_win dswa    paged   lora
-    {"qwen35",     true,  true,  true,  false,  true,    kBoth, kBoth, kNever, kMono,  kBoth, kBoth,  kMono,  kBoth},
-    {"qwen35moe",  false, false, false, true,   true,    kMono, kMono, kNever, kNever, kMono, kMono,  kNever, kMono},
-    {"bailingmoe3",false, false, false, false,  false,   kNever,kNever,kNever, kNever, kNever,kNever, kNever, kNever},
-    {"qwen4exp",   false, false, true,  false,  true,    kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"laguna",     true,  false, false, true,   true,    kMono, kMono, kMono,  kNever, kNever,kNever, kNever, kNever},
-    {"qwen3",      false, false, true,  false,  false,   kNever,kNever,kNever, kNever, kNever,kNever, kNever, kMono},
-    {"gemma4",     true,  false, false, false,  true,    kMono, kNever,kNever, kNever, kBoth, kNever, kNever, kBoth},
-    {"deepseek4",  true,  false, true,  false,  false,   kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kBoth},
-    {"deepseek41", false, false, true,  false,  false,   kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
-    {"inkling2_loop", false, false, true,  false, false, kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"inkling2",   false, false, true,  false,  false,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"muse_glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"muse-glimmer", true,  false, false, false, false, kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"nemochonk",  false, false, false, false,  false,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
+//   arch          split  rdraft pflash offload kvflash auto_ch draft  ddtree vwidth dblock fa_win dswa    paged   lora
+    {"qwen35",     true,  true,  true,  false,  true,   false,  kBoth, kBoth, kNever, kMono,  kBoth, kBoth,  kMono,  kBoth},
+    {"qwen35moe",  false, false, false, true,   true,   false,  kMono, kMono, kNever, kNever, kMono, kMono,  kNever, kMono},
+    {"bailingmoe3",false, false, false, false,  false,  false,  kNever,kNever,kNever, kNever, kNever,kNever, kNever, kNever},
+    {"qwen4exp",   false, false, true,  false,  true,   true,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
+    {"laguna",     true,  false, false, true,   true,   false,  kMono, kMono, kMono,  kNever, kNever,kNever, kNever, kNever},
+    {"qwen3",      false, false, true,  false,  false,  false,  kNever,kNever,kNever, kNever, kNever,kNever, kNever, kMono},
+    {"gemma4",     true,  false, false, false,  true,   false,  kMono, kNever,kNever, kNever, kBoth, kNever, kNever, kBoth},
+    {"deepseek4",  true,  false, true,  false,  false,  false,  kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kBoth},
+    {"deepseek41", false, false, true,  false,  false,  false,  kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
+    {"inkling2_loop", false, false, true,  false, false, true,  kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
+    {"inkling2",   false, false, true,  false,  false,  true,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
+    {"muse_glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
+    {"muse-glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
+    {"nemochonk",  false, false, true,  false,  false,  true,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
 };
 
 inline constexpr std::size_t kArchCount =
@@ -228,6 +229,10 @@ inline bool arch_is_inkling2_family(const std::string & arch) {
     return arch == "inkling2_loop" || arch == "inkling2";
 }
 
+inline bool arch_is_muse_glimmer_family(const std::string & arch) {
+    return arch == "muse_glimmer" || arch == "muse-glimmer";
+}
+
 inline bool arch_supports_layer_split(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::layer_split);
 }
@@ -246,6 +251,10 @@ inline bool arch_has_expert_offload(const std::string & arch) {
 
 inline bool arch_supports_kvflash(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::kvflash);
+}
+
+inline bool arch_supports_auto_chunk(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::auto_chunk);
 }
 
 inline bool arch_supports_decode_draft(const std::string & arch,

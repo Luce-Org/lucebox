@@ -9,6 +9,7 @@
 // stays on disk behind a pread pool regardless of which shard owns it.
 
 #include "qwen4exp_carve.h"
+#include "common/anticone_vocab.h"
 #include "qwen4exp_internal.h"
 #include "qwen4exp_mtp.h"
 #include "qwen35/qwen35_image_prompt.h"
@@ -847,6 +848,7 @@ static bool build_qwen4exp_mtp_subset(Qwen4ExpWeights & out, ggml_backend_t back
     }
     std::fprintf(stderr, "[qwen4exp-mtp] subset budget=%d rows=%lld head_bytes=%zu embedding_bytes=%zu\n",
                  mtp_vocab, (long long) nv, ggml_nbytes(out.mtp_output), ggml_nbytes(out.mtp_embd));
+    out.mtp_vocab_dyn.init(out.mtp_vocab_ids, out.n_vocab, out.mtp_vocab_pinned);
     return true;
 }
 
@@ -1932,7 +1934,15 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 if (type == GGUF_TYPE_INT32) required.push_back(gguf_get_val_i32(gctx, key));
             }
         }
-        const std::vector<int32_t> vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
+        out.mtp_vocab_pinned = required;
+        // Derive canonical 32K hot vocabulary directly from frozen output.weight
+        // Softmax Anti-Cone geometry (falls back cleanly to canonical low-ID
+        // ordering if output.weight is isotropic or not yet resident).
+        std::vector<int32_t> vocab_ids = anticone_rank_vocab(
+            backend, out.output, out.n_vocab, mtp_vocab, required);
+        if ((int) vocab_ids.size() != std::min(out.n_vocab, mtp_vocab)) {
+            vocab_ids = qwen4exp_mtp_vocab_ids(out.n_vocab, mtp_vocab, required);
+        }
         MtpOutputSource output_src;
         for (const auto & a : allocations) if (a.tensor == out.output) {
             output_src.bytes = static_cast<const uint8_t *>(mmaps[a.shard].data()) + a.file_offset;

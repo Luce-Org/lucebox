@@ -376,6 +376,8 @@ static bool ggml_cuda_small_m_gemm_supported(
     if (src0->ne[0] % 4 != 0) return false;
     if (src0->ne[1] < 1 || src0->ne[1] > 512) return false;
     if (src1->ne[1] < 16) return false;
+    // Avoid severe CU under-occupancy when tiled 16x16 launches only a handful of blocks on huge K.
+    if (src0->ne[1] > 8 && src0->ne[1] <= 64 && src1->ne[1] <= 64 && src0->ne[0] >= 4096) return false;
     return true;
 }
 

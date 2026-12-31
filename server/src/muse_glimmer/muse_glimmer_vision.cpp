@@ -1,5 +1,6 @@
 #include "muse_glimmer_vision.h"
 
+#include "../common/cuda_graph_overrides.h"
 #include "../common/vision/image_resize.h"
 #include "../common/vision/mmproj_file.h"
 
@@ -541,7 +542,12 @@ bool MuseGlimmerVisionTower::encode(const MuseGlimmerPixels & pixels,
     ggml_backend_tensor_set(ds_perm, h_ds_perm.data(), 0, ggml_nbytes(ds_perm));
     ggml_backend_tensor_set(sp_mask, h_sp_mask.data(), 0, ggml_nbytes(sp_mask));
 
-    if (ggml_backend_graph_compute(m.backend, graph) != GGML_STATUS_SUCCESS) {
+    ggml_status st;
+    {
+        luce::common::ScopedCudaGraphOverrides graph_scope(/*disable_graphs=*/true);
+        st = ggml_backend_graph_compute(m.backend, graph);
+    }
+    if (st != GGML_STATUS_SUCCESS) {
         error = "vision tower compute failed";
         return false;
     }

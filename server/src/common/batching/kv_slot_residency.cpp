@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 
 namespace luce::common {
 
@@ -1458,6 +1459,32 @@ bool KvSlotResidency::restore_snapshot(
     ++st.epoch;
     return true;
 }
+size_t KvSlotResidency::live_only_host_bytes() const {
+    // Runs on the single scheduler thread alongside memory_report(): a chunk
+    // is exclusive to live slots iff every shared_ptr owner is inside slots_.
+    std::unordered_map<const HostChunkBuf *, size_t> seen;
+    for (const SlotState & st : slots_) {
+        if (!st.active) continue;
+        for (const Chunk & ch : st.chunks) {
+            if (ch.host) ++seen[ch.host.get()];
+        }
+    }
+    size_t total = 0;
+    for (const SlotState & st : slots_) {
+        if (!st.active) continue;
+        for (const Chunk & ch : st.chunks) {
+            if (!ch.host) continue;
+            auto it = seen.find(ch.host.get());
+            if (it == seen.end() || it->second == 0) continue;
+            if (static_cast<size_t>(ch.host.use_count()) == it->second) {
+                total += ch.host->size();
+            }
+            it->second = 0;
+        }
+    }
+    return total;
+}
+
 const KvSlotResidency::Stats & KvSlotResidency::stats(int slot) const {
     static const Stats kEmpty{};
     return (slot >= 0 && slot < (int)slots_.size()) ? slots_[(size_t)slot].stats : kEmpty;

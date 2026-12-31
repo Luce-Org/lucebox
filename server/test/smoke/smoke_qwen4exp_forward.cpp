@@ -242,7 +242,7 @@ int run_mtp_check(ggml_backend_t backend, const Qwen4ExpWeights & w, const std::
                         const auto & ids = w.mtp_vocab_ids;
                         const auto best = *std::max_element(ids.begin(), ids.end(),
                             [&](int a, int b) { return chain_logits[a] < chain_logits[b]; });
-                        ok = std::binary_search(ids.begin(), ids.end(), chosen) && chain_logits[chosen] == chain_logits[best];
+                        ok = std::find(ids.begin(), ids.end(), chosen) != ids.end() && chain_logits[chosen] == chain_logits[best];
                     }
                     std::vector<float> device_h(hd);
                     ggml_backend_tensor_get(cache.mtp_chain_hidden, device_h.data(), 0, hd * sizeof(float));
@@ -399,7 +399,7 @@ int run_mtp_rollback_check(ggml_backend_t backend, const Qwen4ExpWeights & w,
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <shard1.gguf> [seq_len=16] [--token-file FILE] [--split N[:chunk]] [--draft PATH|0] [--mtp N] [--mtp-draft 1..7] [--mtp-vocab 40000|64000|106000] [--mtp-window 32768] [--mtp-all] [--chunk N] [--tg N] [--stable N] [--compare-chunk N] [--expert-gpu N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <shard1.gguf> [seq_len=16] [--token-file FILE] [--split N[:chunk]] [--draft PATH|0] [--mtp N] [--mtp-draft 1..7] [--mtp-vocab 32768|40000|64000|106000] [--mtp-window 32768] [--mtp-all] [--chunk N] [--tg N] [--stable N] [--compare-chunk N] [--expert-gpu N]\n", argv[0]);
         return 2;
     }
     const std::string path = argv[1];
@@ -449,7 +449,7 @@ int main(int argc, char ** argv) {
                 (colon && !positive(colon + 1, end, step))) return 2;
         } else { std::fprintf(stderr, "invalid option: %s\n", argv[arg]); return 2; }
     }
-    if ((mtp_vocab != 40000 && mtp_vocab != 64000 && mtp_vocab != 106000) ||
+    if ((mtp_vocab != 32768 && mtp_vocab != 40000 && mtp_vocab != 64000 && mtp_vocab != 106000) ||
         (mtp_window != 0 && mtp_window != 32768) ||
         mtp_draft > QWEN4EXP_MTP_MAX_DRAFT || stable >= S ||
         (mtp_all && (mtp_gen == 0 || S < 16))) return 2;

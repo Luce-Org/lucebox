@@ -37,6 +37,13 @@ TEST_CASE(PooledSnapshotFixture, pooled_snapshot_is_never_disk_persistable) {
     CHECK_FALSE(s.disk_persistable());
     s.kvflash_blob = make_blob();             // pooled, blob present: still not
     CHECK_FALSE(s.disk_persistable());
+    s.is_pooled = false;
+    s.kvflash_blob.clear();
+    s.kv_start = 4;                           // shifted KV window: not persistable
+    CHECK_FALSE(s.disk_persistable());
+    s.kv_start = 0;
+    s.state_only = true;                      // state-only snapshot: not persistable
+    CHECK_FALSE(s.disk_persistable());
 
     PrefixSnapshot paged;
     paged.layout = Layout::paged;

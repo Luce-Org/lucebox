@@ -706,7 +706,7 @@ components:
         request; `process` is read when `/props` is served. See
         docs/specs/props-endpoint.md §4.17.
       type: object
-      required: [cache, snapshots, reports_published, process]
+      required: [cache, snapshots, reports_published, process, disk]
       properties:
         cache:
           oneOf:
@@ -720,7 +720,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Reports built since startup (startup plus one per request).
+          description: Reports built since startup (startup, transitions, and requests).
         process:
           type: object
           required: [rss_bytes, peak_rss_bytes]
@@ -735,6 +735,39 @@ components:
               description: |
                 Peak resident set size (VmHWM), including model loading;
                 null where unavailable.
+        disk:
+          oneOf:
+            - type: object
+              required: [bytes, budget_bytes, count, entries]
+              properties:
+                bytes:
+                  type: integer
+                  format: int64
+                budget_bytes:
+                  type: integer
+                  format: int64
+                count:
+                  type: integer
+                  format: int64
+                entries:
+                  type: array
+                  items:
+                    type: object
+                    required: [tokens, bytes, last_used_s]
+                    properties:
+                      tokens:
+                        type: integer
+                        format: int64
+                      bytes:
+                        type: integer
+                        format: int64
+                      last_used_s:
+                        type: integer
+                        format: int64
+            - type: "null"
+          description: |
+            Metadata-only summary of committed SSD prefix-cache entries for
+            this model; null when disabled or unused by the serving engine.
 
     MemoryCache:
       description: |

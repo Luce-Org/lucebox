@@ -757,8 +757,10 @@ bool restore_qwen4exp_snapshot(ggml_backend_t backend, const Qwen4ExpSnapshot & 
     bool used_async_remote = false;
     ggml_context * views = nullptr;
 
+    const bool skip_mtp_rows = skip_live_kv && mtp && c.mtp_prev_pos >= s.cur_pos - 1;
     for (const RestoreStrip & strip : target) {
-        if (skip_live_kv && strip.rows) continue;
+        const bool is_mtp_strip = (strip.t == c.mtp_k || strip.t == c.mtp_v);
+        if (skip_live_kv && strip.rows && (!is_mtp_strip || skip_mtp_rows)) continue;
         const bool remote = on_remote_buf(c, strip.t);
         const bool src_is_host = strip.src && strip.src->buffer &&
                                  ggml_backend_buffer_is_host(strip.src->buffer);

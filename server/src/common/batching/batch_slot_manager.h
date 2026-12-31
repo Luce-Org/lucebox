@@ -39,6 +39,17 @@ enum class BatchSlotPhase {
     recompute, // like suspended, but no checkpoint: resume re-prefills history
 };
 
+struct IdleSlotCandidate {
+    bool occupied = false;
+    const std::vector<int32_t> * committed_tokens = nullptr;
+    uint64_t last_used_seq = 0;
+};
+
+int select_idle_slot(const IdleSlotCandidate * candidates,
+                     int count,
+                     const std::vector<int32_t> & prompt,
+                     int restore_tokens = 0);
+
 struct BatchSlot {
     BatchSlotPhase phase = BatchSlotPhase::free;
     PagedKvSequenceHandle handle;
@@ -138,7 +149,8 @@ public:
     BatchEngine::AdmitResult admit(uint64_t request_id,
                                  const std::vector<int32_t> & prompt,
                                  const SamplerCfg & sampler,
-                                 uint32_t pre_shared_blocks = 0);
+                                 uint32_t pre_shared_blocks = 0,
+                                 int preferred_slot = -1);
 
     struct PrefillChunk {
         bool ok = false;
@@ -207,8 +219,13 @@ public:
     // cur_pos wait for commit_step().
     StepAppend append_token(int slot, int32_t fed_token);
 
-    // The batched step's compute succeeded: cur_pos++.
+    // The batched step's compute succeeded: cur_pos += staged_tokens.size().
     void commit_step(int slot);
+
+    // Commit only the leading `n_keep` staged decode tokens (1 <= n_keep <=
+    // staged_tokens.size()), rolling back the rejected trailing tokens from
+    // the paged KV pool.
+    bool commit_step_prefix(int slot, int n_keep);
 
     bool rollback_step(int slot);
 

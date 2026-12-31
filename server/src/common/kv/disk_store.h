@@ -153,6 +153,26 @@ struct DiskDrainResult {
     double   seconds = 0.0;
 };
 
+struct DiskEntryInfo {
+    std::string rel_path;     // "<layout_hex>/<hash_hex>.dkv"
+    std::string layout_id;    // 32-char lowercase hex
+    uint32_t    token_count = 0;
+    uint32_t    cur_pos     = 0;
+    uint64_t    bytes       = 0;
+    uint64_t    created_at  = 0;
+    uint64_t    last_used   = 0;
+    bool        pinned      = false;
+    bool        active_layout = false;
+};
+
+struct DiskDeleteResult {
+    size_t   deleted     = 0;
+    uint64_t freed_bytes = 0;
+    size_t   skipped     = 0;
+    bool     ok          = true;
+    std::vector<std::string> deleted_paths;
+};
+
 // ─── DiskStore ──────────────────────────────────────────────────────────
 
 // The files of one cache directory, shared by every model of this process
@@ -197,6 +217,16 @@ public:
     size_t total_bytes() const;
     size_t entry_count() const;
     DiskCacheStats stats() const;
+    std::vector<DiskEntryInfo> list_entries(const std::array<uint8_t, 16> * active_layout);
+    DiskDeleteResult delete_paths(const std::vector<std::string> & rel_paths,
+                                  bool include_pinned = false);
+    DiskDeleteResult clear_all(const std::string & only_layout_hex = "",
+                               bool include_pinned = false);
+    // Pin or unpin an entry under IndexLock (before mu_) so a peer process
+    // cannot flip the pinned bit between delete_matching()'s scan and unlink.
+    bool set_pinned(const std::array<uint8_t, 16> & layout_id,
+                    const PrefixHash & hash, bool on);
+    bool unpin_file(const std::string & rel_path);
 
     // A snapshot waiting for the writer. Shared with the index entry so a
     // lookup can copy it while the writer is busy with it.
@@ -223,6 +253,7 @@ public:
         uint32_t    cur_pos     = 0;
         uint64_t    payload_bytes = 0;
         uint64_t    file_size   = 0;
+        uint64_t    created_at  = 0;
         uint64_t    last_used   = 0;
         bool        pinned      = false;  // DISK_CACHE_PINNED_BIT
         std::shared_ptr<PendingWrite> pending;  // non-null until on disk
@@ -255,7 +286,8 @@ public:
     bool expired(const DiskEntry & e, uint64_t t) const;
     // A file of a model of this process (an identity it holds).
     bool local_locked(const DiskEntry & e) const;
-    void remove_entry(size_t idx, const char * why);
+    // Returns false when removing the file on disk failed (entry stays indexed).
+    bool remove_entry(size_t idx, const char * why);
     // Drop an entry whose file another server deleted (no unlink).
     void forget_entry_locked(size_t idx);
     // `local_only`: only this process's files (any thread); the writer
@@ -288,8 +320,10 @@ public:
         DiskCacheHeader hdr{};
     };
     // Every snapshot file of every layout: its size and header. Needs no
-    // lock (the writer thread calls it under the index lock).
-    std::vector<ScannedFile> scan_files() const;
+    // lock (the writer thread calls it under the index lock). When `scan_ok`
+    // is non-null, it is set to false if reading the cache directory or any
+    // layout subdirectory fails.
+    std::vector<ScannedFile> scan_files(bool * scan_ok = nullptr) const;
     // Fold `files` into the index: add the ones it lacks, take the stored
     // last-used time and pin of the other servers' files, and drop the
     // entries whose file is gone. Queued writes stay; ids are kept.
@@ -305,11 +339,32 @@ private:
     bool write_file(FILE * f, const PendingWrite & job);
     // <dir>/.index.lock, held while this server changes what is on disk
     // under the other servers' eyes (no-op on Windows). False when another
-    // server holds it for kIndexLockSeconds, or drain() aborts the write.
+    // server holds it for kIndexLockSeconds, or (with respect_abort) drain()
+    // aborts the write.
     static constexpr int kIndexLockSeconds = 10;
-    bool lock_index();
+    bool lock_index(bool respect_abort = false);
     void unlock_index();
+    // Scoped intra-process (index_mu_) + cross-process (.index.lock) guard.
+    // Acquire BEFORE mu_.
+    class IndexLock {
+    public:
+        explicit IndexLock(DiskStore & store, bool acquire = true);
+        ~IndexLock();
+        IndexLock(const IndexLock &) = delete;
+        IndexLock & operator=(const IndexLock &) = delete;
+        bool try_lock(bool respect_abort = false);
+        void unlock();
+        bool locked() const { return locked_; }
+    private:
+        DiskStore & store_;
+        std::unique_lock<std::mutex> mu_lock_;
+        bool locked_ = false;
+    };
+    DiskDeleteResult delete_matching(
+        const std::function<bool(const DiskEntry &)> & match,
+        bool include_pinned);
 
+    std::mutex index_mu_;  // serializes flock(index_fd_) across threads
     std::thread writer_;
     // The identities this process serves (under mu_): their lock files'
     // descriptors (POSIX) and how many models hold each.

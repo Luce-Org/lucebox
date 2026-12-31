@@ -9,6 +9,9 @@
 #include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "common/snapshot_backend.h"
 #include "pflash/pflash_window.h"
 
@@ -27,6 +30,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 namespace luce::common {
@@ -976,6 +980,14 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
     return chosen;
 }
 
+static void release_qwen4exp_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
 void Qwen4ExpBackend::release_target() {
     for (int i = 0; i < kMaxSlots; ++i) {
         snapshot_free(i);
@@ -989,7 +1001,12 @@ void Qwen4ExpBackend::release_target() {
     free_qwen4exp_slot_states(slot_states_);
     vision_.reset();
     free_qwen4exp_weights(weights_);
-    ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
+    release_qwen4exp_gpu_thread_scratch(target_gpu());
+    ggml_backend_cuda_release_device(backend_);
+    if (weights_.expert_backend) {
+        release_qwen4exp_gpu_thread_scratch(expert_gpu());
+        ggml_backend_cuda_release_device(weights_.expert_backend);
+    }
 }
 
 // Slot 0 of the concurrency engine; with concurrent slots its recurrent state is
@@ -1305,14 +1322,19 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     vision_.reset();
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
-    // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
+    // Release the target GPU's pools, graphs, streams, BLAS handles and static scratch so a peer process
+    // takes the device cleanly with no lingering KFD queues or VRAM footprint under CWSR.
     if (backend_) {
-        ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
-        ggml_backend_synchronize(backend_);
+        release_qwen4exp_gpu_thread_scratch(target_gpu());
+        ggml_backend_cuda_release_device(backend_);
     }
     if (weights_.expert_backend) {
-        ggml_backend_cuda_trim_pool(weights_.expert_backend);
-        if (!keep_experts) ggml_backend_synchronize(weights_.expert_backend);
+        if (keep_experts) {
+            ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        } else {
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
+        }
     }
     std::fprintf(stderr, "[qwen4exp] release stages: engine %.2f, caches %.2f, weights %.2f, pools %.2f s\n",
                  s_engine, s_caches, s_weights, lap());
@@ -1343,8 +1365,8 @@ bool Qwen4ExpBackend::release_gpus(const std::vector<int> & gpus, std::string & 
         free_qwen4exp_weights(weights_, /*keep_experts=*/false);
         free_kept_remote_bufs();
         if (weights_.expert_backend) {
-            ggml_backend_cuda_trim_pool(weights_.expert_backend);
-            ggml_backend_synchronize(weights_.expert_backend);
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
         }
     }
     held_ = want;
@@ -1744,7 +1766,15 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     const auto t_dec0 = std::chrono::steady_clock::now();
     int32_t next = sample(logits.data());
     bool more = req.n_gen > 0 && commit(next);
-    if (mtp) mtp_pending.tok.assign(1, next);
+    const uint64_t vocab_owner = (mtp && spec && more) ? weights_.mtp_vocab_dyn.alloc_owner() : 0;
+    if (mtp) {
+        mtp_pending.tok.assign(1, next);
+        if (vocab_owner != 0) {
+            qwen4exp_mtp_vocab_reset(backend_, weights_, vocab_owner,
+                                     req.prompt.data(), (int) req.prompt.size());
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner, &next, 1);
+        }
+    }
     if (use_lookup) {   // the sequence so far: the prompt and the next input
         lookup_.reset();
         lookup_.append(history.data(), history.size());
@@ -1821,6 +1851,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         accepted += step.decision.n_accepted;
         draft_s += step.draft_s;
         const int retained = step.decision.n_emitted;
+        if (vocab_owner != 0 && more && retained > 0) {
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner,
+                                       step.decision.emitted.data(), retained);
+        }
         next = step.decision.emitted[retained - 1];
         if (rows == Qwen4ExpRows::all) {
             logits_.assign(logits.begin() + (size_t) (retained - 1) * weights_.n_vocab,
@@ -2025,6 +2059,148 @@ size_t Qwen4ExpBackend::snapshot_bytes_estimate(int tokens) const {
     return snapshot_bytes(tokens, /*rows=*/true);
 }
 
+ModelBackend::MemoryReport Qwen4ExpBackend::memory_report() const {
+    MemoryReport report = memory_report_for(
+        cache_, seq_caches_, slot_states_, snapshots_.data(), kMaxSlots,
+        live_slot_, displaced_.data(), &kept_remote_bufs_);
+    if (report.available) {
+        if (batch_engine_) {
+            report.cache.live_tokens = -1;
+            batch_engine_->append_live_slots(report.cache.slots);
+        } else if (cache_.buf && live_slot_ >= 0 && live_slot_ < kMaxSlots) {
+            report.snapshots.push_back(
+                {live_slot_, cache_.cur_pos, /*bytes=*/0,
+                 /*host=*/false, /*host_copy_bytes=*/0, /*live_slot=*/0});
+        }
+        report.cache.host_state_bytes +=
+            (uint64_t) (tokens_.capacity() * sizeof(int32_t)) +
+            (uint64_t) (logits_.capacity() * sizeof(float));
+    }
+    return report;
+}
+
+ModelBackend::MemoryReport Qwen4ExpBackend::memory_report_for(
+        const Qwen4ExpCache & cache,
+        const std::vector<Qwen4ExpCache> & seq_caches,
+        const Qwen4ExpSlotStates & slot_states,
+        const Qwen4ExpSnapshot * snapshots,
+        int n_snapshots,
+        int live_slot,
+        const Qwen4ExpSnapshot * displaced,
+        const std::vector<ggml_backend_buffer_t> * kept_remote_bufs) {
+    MemoryReport report;
+    const auto bytes = [](const ggml_tensor * t) {
+        return t ? (uint64_t) ggml_nbytes(t) : (uint64_t) 0;
+    };
+
+    std::unordered_set<const KvFlashHostChunk *> seen_kvflash_chunks;
+    for (int slot = 0; slot < n_snapshots; ++slot) {
+        if (slot == live_slot) continue;
+        const auto & s = snapshots[slot];
+        if (!s.buf && !s.kvflash_snap) continue;
+        const uint64_t buf_bytes = s.buf ? (uint64_t) ggml_backend_buffer_get_size(s.buf) : 0;
+        const bool host = s.buf ? ggml_backend_buffer_is_host(s.buf) : true;
+        uint64_t kvflash_snap_bytes = 0;
+        if (s.kvflash_snap) {
+            for (const auto & ch : s.kvflash_snap->chunks) {
+                if (ch.host && seen_kvflash_chunks.insert(ch.host.get()).second) {
+                    kvflash_snap_bytes += static_cast<uint64_t>(ch.host->size);
+                }
+            }
+        }
+        const uint64_t host_copy_bytes =
+            kvflash_snap_bytes +
+            (uint64_t) ((s.tokens.capacity() + s.ple_prev.capacity()) * sizeof(int32_t)) +
+            (uint64_t) (s.logits.capacity() * sizeof(float));
+        report.snapshots.push_back({slot, s.cur_pos, buf_bytes, host, host_copy_bytes});
+    }
+
+    if (cache.buf) {
+        report.available = true;
+        report.cache.host = ggml_backend_buffer_is_host(cache.buf);
+        report.cache.capacity_tokens = cache.max_ctx;
+        report.cache.live_tokens = !seq_caches.empty() ? -1 : cache.cur_pos;
+
+        uint64_t allocated = 0;
+        auto add_cache = [&](const Qwen4ExpCache & c) {
+            if (!c.buf) return;
+            allocated += ggml_backend_buffer_get_size(c.buf);
+            if (c.remote_buf) allocated += ggml_backend_buffer_get_size(c.remote_buf);
+            for (const ggml_tensor * t : c.attn_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.attn_v) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.indexer_k) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.indexer_raw) report.cache.kv_bytes += bytes(t);
+            for (const ggml_tensor * t : c.ple_conv_state) report.cache.recurrent_bytes += bytes(t);
+            // When c.slot_states != nullptr, ssm_state/conv_state are views into slot_states.
+            if (c.slot_states == nullptr) {
+                for (const ggml_tensor * t : c.ssm_state) report.cache.recurrent_bytes += bytes(t);
+                for (const ggml_tensor * t : c.conv_state) report.cache.recurrent_bytes += bytes(t);
+            }
+            report.cache.draft_feature_bytes +=
+                bytes(c.mtp_k) + bytes(c.mtp_v) + bytes(c.mtp_prev_hidden);
+            report.cache.host_state_bytes +=
+                c.local_transfer.allocated_bytes() + c.remote_transfer.allocated_bytes();
+            if (c.kvflash) {
+                c.kvflash->for_each_host_chunk([&](const KvFlashHostChunk * ch, size_t sz) {
+                    if (seen_kvflash_chunks.insert(ch).second) {
+                        report.cache.host_state_bytes += static_cast<uint64_t>(sz);
+                    }
+                });
+            }
+        };
+
+        add_cache(cache);
+        for (const Qwen4ExpCache & sc : seq_caches) add_cache(sc);
+
+        // Count shared recurrent slot states once.
+        if (slot_states.buf) {
+            allocated += ggml_backend_buffer_get_size(slot_states.buf);
+            for (const ggml_tensor * t : slot_states.ssm) report.cache.recurrent_bytes += bytes(t);
+            for (const ggml_tensor * t : slot_states.conv) report.cache.recurrent_bytes += bytes(t);
+        }
+
+        const uint64_t named = report.cache.kv_bytes + report.cache.recurrent_bytes +
+                               report.cache.draft_feature_bytes;
+        report.cache.other_bytes = allocated > named ? allocated - named : 0;
+    } else if (kept_remote_bufs) {
+        // Target released with keep_experts=true: remote KV row buffers remain
+        // allocated on the expert device.
+        for (ggml_backend_buffer_t b : *kept_remote_bufs) {
+            if (!b) continue;
+            if (!report.available) {
+                report.available = true;
+                report.cache.host = ggml_backend_buffer_is_host(b);
+                report.cache.live_tokens = -1;
+            }
+            report.cache.kv_bytes += static_cast<uint64_t>(ggml_backend_buffer_get_size(b));
+        }
+    }
+
+    if (displaced && report.available) {
+        for (int slot = 0; slot < n_snapshots; ++slot) {
+            const auto & d = displaced[slot];
+            if (!d.buf && !d.kvflash_snap) continue;
+            if (d.buf) {
+                const uint64_t sz = static_cast<uint64_t>(ggml_backend_buffer_get_size(d.buf));
+                if (ggml_backend_buffer_is_host(d.buf)) report.cache.host_state_bytes += sz;
+                else report.cache.other_bytes += sz;
+            }
+            if (d.kvflash_snap) {
+                for (const auto & ch : d.kvflash_snap->chunks) {
+                    if (ch.host && seen_kvflash_chunks.insert(ch.host.get()).second) {
+                        report.cache.host_state_bytes += static_cast<uint64_t>(ch.host->size);
+                    }
+                }
+            }
+            report.cache.host_state_bytes +=
+                static_cast<uint64_t>((d.tokens.capacity() + d.ple_prev.capacity()) * sizeof(int32_t) +
+                                      d.logits.capacity() * sizeof(float));
+        }
+    }
+
+    return report;
+}
+
 size_t Qwen4ExpBackend::snapshot_state_bytes_estimate(int tokens) const {
     // No state-only backups under a KVFlash pool: within the pool a backup saves little, and past it a snapshot
     // already holds its point state alone (rows_in_pager). Split mode keeps one row per position on either device,
@@ -2114,12 +2290,15 @@ GenerateResult Qwen4ExpBackend::restore_and_generate_impl(
         // ponytail: otherwise cold; falling back to the deepest whole snapshot needs the server to know, add if
         // interleaved sessions on a pooled cache matter.
         const auto & snap = snapshots_[slot];
-        if (snap.rows_in_pager && (tokens_.size() < snap.tokens.size() ||
+        const bool live_text_ok = !cache_.rope.has_images() ||
+            (cache_.rope.first_image_begin > 0 && snap.cur_pos <= cache_.rope.first_image_begin);
+        if (snap.rows_in_pager && (!live_text_ok ||
+                                   tokens_.size() < snap.tokens.size() ||
                                    !std::equal(snap.tokens.begin(), snap.tokens.end(), tokens_.begin()))) {
             return generate_impl(req, io);
         }
         const bool live_kv_prefix =
-            !snap.rows_in_pager && !cache_.kvflash &&
+            live_text_ok && !snap.rows_in_pager && !cache_.kvflash &&
             cache_.cur_pos >= snap.cur_pos &&
             tokens_.size() >= snap.tokens.size() &&
             snap.tokens.size() == (size_t) snap.cur_pos &&

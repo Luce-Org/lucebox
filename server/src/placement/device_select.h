@@ -73,6 +73,7 @@ struct GgufKvCacheOptions {
     int         max_concurrency = 1;
     bool        paged_attention = false;
     uint64_t    kv_pool_tokens = 0;
+    int         chunk = 512;
     bool        with_vision = false;
     // qwen4exp KVFlash pool: 0 = unpooled (full max_ctx), >0 = explicit pool
     // tokens, <0 = "auto" pool (sized to remaining memory; MTP/recall still

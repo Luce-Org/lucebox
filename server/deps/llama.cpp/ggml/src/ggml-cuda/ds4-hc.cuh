@@ -14,6 +14,7 @@ void ggml_cuda_op_ds4_hc(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // block size the unfused fn product would launch with (it fixes the
 // partial-sum order).
 bool ggml_cuda_ds4_hc_boundary_supported(int n_hc, int n_embd, int mmv_block);
+int  ggml_cuda_ds4_hc_boundary_max_tokens(int device, int n_hc, int n_embd, int mmv_block);
 void ggml_cuda_ds4_hc_boundary(
         ggml_backend_cuda_context & ctx, int n_tokens, int n_hc, int mmv_block,
         const float * R, int64_t R_stride, const half * fn, int64_t fn_stride, const float * base,

@@ -492,6 +492,9 @@ struct LoadedModel {
 struct ModelOptions {
     BackendArgs bargs;
     ServerConfig sconfig;
+    ModelOptions() {
+        sconfig.min_prefix_capture_tokens = SharedPrefixes::kMinTokens;
+    }
     bool   spark_autotune = false; // --spark: self-tuning hot/cold MoE residency
     int    spark_slots = -1;       // --spark-slots: explicit cache slots/layer (-1=auto)
     double spark_vram_gib = 0.0;   // --spark-vram: total VRAM target in GiB (0=use card)
@@ -1471,10 +1474,11 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             sconfig.model_name.c_str());
         return 2;
     }
-    // qwen4exp and inkling2 own full per-slot caches; other concurrent engines use paging.
+    // qwen4exp, nemochonk, and inkling2 own full per-slot caches; other concurrent engines use paging.
     if (bargs.max_concurrency > 1) {
         const std::string conc_arch = inspect_gguf_model_info(bargs.model_path.c_str()).arch;
-        if (conc_arch != "qwen4exp" && !luce::common::arch_is_inkling2_family(conc_arch)) {
+        if (conc_arch != "qwen4exp" && conc_arch != "nemochonk" &&
+            !luce::common::arch_is_inkling2_family(conc_arch)) {
             bargs.paged_attention = true;
         }
     }
@@ -1580,6 +1584,7 @@ static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
     opts.max_concurrency = model.bargs.max_concurrency;
     opts.paged_attention = model.bargs.paged_attention;
     opts.kv_pool_tokens = model.bargs.kv_pool_tokens > 0 ? (uint64_t) model.bargs.kv_pool_tokens : 0;
+    opts.chunk = model.bargs.chunk > 0 ? model.bargs.chunk : 512;
     opts.with_vision = model.bargs.mmproj_path.has_value();
     if (arch == "qwen4exp") {
         opts.kvflash_pool = qwen4exp_kvflash_pool(model);
@@ -1704,7 +1709,46 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     const uint64_t model_bytes = mem.total_bytes;
     // One sequence at --max-ctx must fit (or all slots for full-cache models);
     // paged serving and `--max-ctx auto` size themselves from remaining memory.
-    const uint64_t kv_bytes = model_kv_cache_bytes(model);
+    // Concurrent PFlash reserves device memory beside the target GPU; include
+    // that reserve conservatively while auto picks a target GPU (exact colocation
+    // with --draft-device is resolved immediately after auto placement).
+    uint64_t pflash_reserve_bytes = (uint64_t) model.bargs.kv_pool_reserve_bytes;
+    int pflash_explicit_gpu = -1;
+    if (pflash_reserve_bytes == 0 && model.sconfig.pflash) {
+        const std::string auto_arch =
+            inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
+        const bool needs_resident_pflash =
+            auto_arch == "nemochonk" ||
+            (model.bargs.max_concurrency > 1 &&
+             (auto_arch == "qwen35" ||
+              luce::common::arch_is_muse_glimmer_family(auto_arch)));
+        const bool local_drafter =
+            !model.draft_device_set ||
+            resolved_placement_backend(model.bargs.draft_device.backend) ==
+                compiled_placement_backend();
+        if (needs_resident_pflash && local_drafter) {
+            std::error_code size_error;
+            const auto drafter_bytes =
+                std::filesystem::file_size(model.sconfig.pflash_drafter_path, size_error);
+            pflash_reserve_bytes = (uint64_t) pflash_concurrent_reserve_bytes(
+                size_error ? 0 : (long long) drafter_bytes, model.bargs.device.max_ctx);
+            if (model.draft_device_set && model.bargs.draft_device.gpu >= 0) {
+                pflash_explicit_gpu = model.bargs.draft_device.gpu;
+            }
+        }
+    }
+    std::vector<GpuDeviceInfo> placement_devices = devices;
+    if (pflash_explicit_gpu >= 0 && pflash_reserve_bytes > 0) {
+        for (GpuDeviceInfo & d : placement_devices) {
+            if (d.index == pflash_explicit_gpu) {
+                d.free_bytes = d.free_bytes > pflash_reserve_bytes
+                    ? (d.free_bytes - pflash_reserve_bytes) : 0;
+            }
+        }
+    }
+    const uint64_t kv_bytes = sat_add_u64(
+        model_kv_cache_bytes(model),
+        pflash_explicit_gpu >= 0 ? 0 : pflash_reserve_bytes);
     for (const GpuDeviceInfo & device : devices) {
         std::fprintf(stderr,
             "[server] --target-device auto: %s:%d (%s, %s) %.1f GiB free%s%s\n",
@@ -1716,7 +1760,7 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     auto_drafter_bytes(model, draft_bytes, rollback_bytes);
     const bool allow_multi_gpu = !model.profile || model.profile_by_default;
     const AutoPlacement placement = plan_auto_placement(
-        devices, model.bargs, mem, kv_bytes,
+        placement_devices, model.bargs, mem, kv_bytes,
         allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model));
     if (placement.gpus.empty()) {
         if (mem.has_expert_split) {
@@ -2028,8 +2072,6 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         }
     }
     if (sconfig.pflash) {
-        const bool drafter_beside_target = pflash_drafter_beside_target(
-            bargs.device, model.pflash_drafter_device);
         if (!model.pflash_comps.complete()) {
             std::fprintf(stderr,
                 "[server] PFlash requires all four PFlash components (missing: %s)\n",
@@ -2054,52 +2096,39 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             std::fprintf(stderr, "[server] invalid PFlash configuration: %s\n", error.c_str());
             return 1;
         }
-        // Concurrent dense Qwen3.5 serving compresses on a thread of its own
-        // while the slots decode: the target stays resident, and the paged
-        // pool leaves the drafter the memory to score a prompt that fills the
-        // context (longer ones are refused, see validate_request_context).
-        // That memory was measured for the trained head's scorer with the
-        // drafter released after each prompt.
-        if (bargs.max_concurrency > 1 &&
-            inspect_gguf_model_info(bargs.model_path.c_str()).arch == "qwen35") {
-            if (!model.pflash_comps.complete()) {
-                std::fprintf(stderr,
-                    "[server] PFlash with --max-concurrency > 1 needs all four PFlash components\n");
-                return 1;
-            }
+        // Concurrent dense Qwen3.5 / Muse Glimmer serving and NemoChonk
+        // (which always runs on BatchScheduler) compress on a thread of their
+        // own while the slots decode: the target stays resident and the drafter
+        // must be released after each prompt. Exact device colocation and
+        // kv_pool_reserve_bytes are resolved below once target/draft placement
+        // finishes.
+        const std::string pf_arch = inspect_gguf_model_info(bargs.model_path.c_str()).arch;
+        const bool concurrent_paged_pflash =
+            bargs.max_concurrency > 1 &&
+            (pf_arch == "qwen35" || luce::common::arch_is_muse_glimmer_family(pf_arch));
+        const bool nemochonk_scheduler_pflash = (pf_arch == "nemochonk");
+        if (concurrent_paged_pflash || nemochonk_scheduler_pflash) {
             if (sconfig.draft_residency == DraftResidencyPolicy::Persistent) {
-                std::fprintf(stderr,
-                    "[server] PFlash with --max-concurrency > 1 needs the drafter released after "
-                    "each prompt: --draft-residency persistent keeps its scoring sessions on the "
-                    "device, outside the memory reserved for it\n");
-                return 1;
+                if (!model.pflash_set) {
+                    std::fprintf(stderr,
+                        "[server] PFlash off: --draft-residency persistent cannot combine with "
+                        "concurrent serving or NemoChonk\n");
+                    sconfig.pflash = false;
+                } else {
+                    std::fprintf(stderr,
+                        "[server] PFlash with concurrent serving or NemoChonk needs the drafter released after "
+                        "each prompt: --draft-residency persistent keeps its scoring sessions on the "
+                        "device, outside the memory reserved for it\n");
+                    return 1;
+                }
             }
-            if (!sconfig.pflash_skip_park) {
+            if (sconfig.pflash && !sconfig.pflash_skip_park) {
                 sconfig.pflash_skip_park = true;
                 std::fprintf(stderr,
-                    "[server] PFlash with --max-concurrency %d: the drafter scores beside the "
-                    "resident target (--prefill-skip-park)\n", bargs.max_concurrency);
+                    "[server] PFlash with --max-concurrency %d (%s): the drafter scores beside the "
+                    "resident target (--prefill-skip-park)\n",
+                    bargs.max_concurrency, pf_arch.c_str());
             }
-            if (drafter_beside_target) {
-                std::error_code size_error;
-                const auto drafter_bytes =
-                    std::filesystem::file_size(sconfig.pflash_drafter_path, size_error);
-                bargs.kv_pool_reserve_bytes = pflash_concurrent_reserve_bytes(
-                    size_error ? 0 : (long long)drafter_bytes, bargs.device.max_ctx);
-                std::fprintf(stderr,
-                    "[server] PFlash with --max-concurrency %d: %.2f GiB of device memory "
-                    "reserved for the drafter, for prompts up to %d tokens\n",
-                    bargs.max_concurrency, bargs.kv_pool_reserve_bytes / 1073741824.0,
-                    bargs.device.max_ctx);
-            }
-        }
-        // On a GPU of its own the drafter needs no room on the target's: the
-        // paged pool keeps all of it, and a single request is not parked.
-        if (!drafter_beside_target) {
-            sconfig.pflash_skip_park = true;
-            std::fprintf(stderr,
-                "[server] PFlash drafter on gpu %d, apart from the target: nothing reserved "
-                "or parked on the target's GPU\n", model.pflash_drafter_device->gpu);
         }
     }
     auto & spark_autotune = model.spark_autotune;
@@ -2152,17 +2181,57 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         bargs.draft_device, model.draft_device_set, bargs.device,
         model.target_device_auto);
 
-    // PFlash beside Qwen3.8-Flash (qwen4exp) or Inkling 2 (inkling2_loop /
-    // inkling2, when sizing context automatically or explicitly skipping park):
-    // the drafter scores each prompt beside the resident model, which sizes its
-    // context and prompt chunk with the drafter's room kept free on the
-    // drafter's GPU: its weights and the scoring workspace per prompt token
-    // measured for concurrent Qwen3.5 (the same drafter, whatever the target).
+    // PFlash beside Qwen3.8-Flash (qwen4exp), NemoChonk (nemochonk), or
+    // Inkling 2 (inkling2_loop / inkling2, when sizing context automatically
+    // or explicitly skipping park): the drafter scores each prompt beside the
+    // resident model, which sizes its context and prompt chunk with the
+    // drafter's room kept free on the drafter's GPU: its weights and the
+    // scoring workspace per prompt token measured for concurrent Qwen3.5 (the
+    // same drafter, whatever the target).
     const std::string pflash_arch = sconfig.pflash
         ? inspect_gguf_model_info(bargs.model_path.c_str()).arch
         : std::string();
+    if (sconfig.pflash) {
+        const DevicePlacement eff_pflash_dev =
+            pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device);
+        const bool same_backend =
+            resolved_placement_backend(bargs.device.backend) ==
+            resolved_placement_backend(eff_pflash_dev.backend);
+        const std::vector<int> target_gpus = bargs.device.is_multi_device()
+            ? bargs.device.layer_split_gpus
+            : std::vector<int>{bargs.device.gpu};
+        const bool drafter_on_any_target = same_backend &&
+            std::find(target_gpus.begin(), target_gpus.end(),
+                      eff_pflash_dev.gpu) != target_gpus.end();
+        const bool concurrent_paged_pflash =
+            bargs.max_concurrency > 1 &&
+            (pflash_arch == "qwen35" ||
+             luce::common::arch_is_muse_glimmer_family(pflash_arch));
+        if (concurrent_paged_pflash && drafter_on_any_target) {
+            std::error_code size_error;
+            const auto drafter_bytes =
+                std::filesystem::file_size(sconfig.pflash_drafter_path, size_error);
+            bargs.kv_pool_reserve_bytes = pflash_concurrent_reserve_bytes(
+                size_error ? 0 : (long long) drafter_bytes, bargs.device.max_ctx);
+            std::fprintf(stderr,
+                "[server] PFlash with --max-concurrency %d: %.2f GiB of device memory "
+                "reserved for the drafter, for prompts up to %d tokens\n",
+                bargs.max_concurrency, bargs.kv_pool_reserve_bytes / 1073741824.0,
+                bargs.device.max_ctx);
+        }
+        // On a GPU of its own (apart from every target shard) the drafter needs
+        // no room on the target's: the paged pool keeps all of it, and a single
+        // request is not parked.
+        if (!drafter_on_any_target) {
+            sconfig.pflash_skip_park = true;
+            std::fprintf(stderr,
+                "[server] PFlash drafter on gpu %d, apart from the target: nothing reserved "
+                "or parked on the target's GPU\n", eff_pflash_dev.gpu);
+        }
+    }
     const bool pflash_resident_reserve =
         pflash_arch == "qwen4exp" ||
+        pflash_arch == "nemochonk" ||
         (luce::common::arch_is_inkling2_family(pflash_arch) &&
          (bargs.device.fit_ctx || sconfig.pflash_skip_park));
     if (pflash_resident_reserve) {
@@ -2276,6 +2345,7 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     BackendArgs pflash_off_args;
     if (pflash_auto) {
         pflash_off_args = bargs;
+        pflash_off_args.kv_pool_reserve_bytes = 0;
         pflash_off_args.pflash_reserve_gpu = -1;   // no drafter to keep room for
         pflash_off_args.pflash_reserve_bytes = 0;
         pflash_off_args.pflash_reserve_bytes_per_token = 0;
@@ -2371,14 +2441,16 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.prefill_cache_cap = 0;
     }
     // Every concurrent engine takes its prefix checkpoints from the scheduler:
-    // paged engines copy pages, qwen4exp copies full-cache snapshots. Both use
-    // the concurrent budget and no single-sequence superseded pruning.
+    // paged engines copy pages, qwen4exp/nemochonk copy per-slot snapshots.
+    // NemoChonk always runs through NemochonkBatchEngine even at C=1.
     sconfig.concurrent_prefix_cache =
-        backend_execution.max_concurrency > 1 && sconfig.prefix_cache_cap > 0;
+        (backend_execution.max_concurrency > 1 || arch == "nemochonk") &&
+        sconfig.prefix_cache_cap > 0;
 
     const AgentTurnCacheChoice agent_turn = resolve_agent_turn_cache(
         model.agent_turn_cache,
-        !backend_cache.paged_attention && backend_execution.max_concurrency <= 1,
+        !backend_cache.paged_attention && backend_execution.max_concurrency <= 1 &&
+            arch != "nemochonk",
         sconfig.prefix_cache_cap);
     if (agent_turn.error) {
         std::fprintf(stderr, "[server] %s\n", agent_turn.error);
@@ -2404,9 +2476,12 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
     }
     {
-        const std::vector<int> target_gpus = backend_placement.target.is_multi_device()
+        std::vector<int> target_gpus = backend_placement.target.is_multi_device()
             ? backend_placement.target.layer_split_gpus
             : std::vector<int>{backend_placement.target.gpu};
+        if (backend_placement.expert) {
+            target_gpus.push_back(backend_placement.expert->gpu);
+        }
         sconfig.pflash_drafter_off_target =
             !pflash_placement.remote_drafter &&
             pflash_placement.drafter_gpu >= 0 &&
@@ -2415,10 +2490,12 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     }
     sconfig.pflash_remote_drafter = pflash_placement.remote_drafter;
     sconfig.pflash_remote = pflash_placement.remote;
-    if (sconfig.pflash_remote_drafter && backend_execution.max_concurrency > 1 &&
-        arch == "qwen35") {
+    if (sconfig.pflash_remote_drafter &&
+        ((backend_execution.max_concurrency > 1 &&
+          (arch == "qwen35" || luce::common::arch_is_muse_glimmer_family(arch))) ||
+         arch == "nemochonk")) {
         std::fprintf(stderr,
-            "[server] PFlash with --max-concurrency > 1 needs an in-process drafter "
+            "[server] PFlash with concurrent serving or NemoChonk needs an in-process drafter "
             "(the IPC drafter is single-request only)\n");
         return 2;
     }

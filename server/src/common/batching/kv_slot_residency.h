@@ -103,6 +103,10 @@ public:
     size_t host_bytes_used() const {
         return live_host_bytes_ ? live_host_bytes_->load(std::memory_order_relaxed) : 0;
     }
+    // Host bytes held exclusively by active live slots (excludes any CoW chunk
+    // also referenced by a snapshot so callers never double-count snapshots).
+    size_t live_only_host_bytes() const;
+    uint64_t pinned_transfer_bytes() const { return transfer_.allocated_bytes(); }
 
     void init_slot(int slot, PagedKvSequenceHandle handle, int preamble_tokens,
                    int shared_tokens = 0);

@@ -78,6 +78,18 @@ GGML_BACKEND_API size_t ggml_backend_cuda_trim_pool(ggml_backend_t backend);
 // Returns false on VMM pools or when no Q8 memo allocation is retained.
 GGML_BACKEND_API bool ggml_backend_cuda_saturate_legacy_pool_for_test(ggml_backend_t backend);
 
+// Fully release GPU-resident runtime state held by a CUDA/HIP backend before
+// handing its device to another process (swap-group release / park): drains all
+// streams, retires every captured graph executable, frees pools and lazy
+// context scratch buffers, and destroys backend streams, events, and BLAS
+// handles under graph-capture quiescence. When no other active context uses
+// the same device, also releases device-wide scratch caches, trims the
+// runtime's default mempool, and synchronizes the device. The backend handle
+// stays valid and lazily recreates its streams, pools, and handles on next use
+// after reinstate. Meta backends recursively release each rank-local backend.
+// Returns total pool bytes released (including unmapped VMM arena bytes).
+GGML_BACKEND_API size_t ggml_backend_cuda_release_device(ggml_backend_t backend);
+
 // Disable CUDA/HIP graph capture and replay on the calling thread. Returns the
 // previous value so scoped callers can restore nested overrides correctly.
 GGML_BACKEND_API bool ggml_backend_cuda_set_graphs_disabled_override(bool disabled);

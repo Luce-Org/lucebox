@@ -10,9 +10,11 @@
 #include "common/kv/prefix_hash.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -72,7 +74,8 @@ public:
     DiskPrefixCache & operator=(const DiskPrefixCache &) = delete;
 
     bool disabled() const {
-        return config_.cache_dir.empty() || backend_snapshot_unsupported_;
+        return config_.cache_dir.empty() ||
+               backend_snapshot_unsupported_.load(std::memory_order_acquire);
     }
 
     // Initialize: open the directory's store (DiskStore::open: shared with
@@ -148,7 +151,7 @@ public:
     // The path pin() returns, the file left as it is.
     std::string file_path(const std::vector<int32_t> & tokens);
     // Unpin the file at `relative` (a pin's file of any model's layout).
-    void unpin_file(const std::string & relative);
+    bool unpin_file(const std::string & relative);
     // This layout's pinned files, as pin() names them.
     std::vector<std::string> pinned_files();
     // This model's layout, as its directory name; empty when not known.
@@ -156,12 +159,37 @@ public:
     // A file keyed by exactly `tokens` exists (or is queued) in this layout.
     bool contains(const std::vector<int32_t> & tokens);
 
+    const std::string & cache_dir() const { return config_.cache_dir; }
+    void set_layout_meta(std::string model_name, std::string arch,
+                         std::string kv_k, std::string kv_v);
+    std::vector<DiskEntryInfo> list_entries() const;
+    DiskDeleteResult delete_entries(const std::vector<std::string> & rel_paths,
+                                    bool include_pinned = true);
+    DiskDeleteResult clear_disk(const std::string & only_layout_hex = "",
+                                bool include_pinned = false);
+
     // Bytes on disk (every layout of every model using the directory),
     // queued writes included.
     size_t total_bytes() const;
     size_t entry_count() const;
     // The budget in force: the configured one, clamped to the free space.
     uint64_t budget_bytes() const;
+
+    // Metadata-only summary of cached entries for this model (zero disk I/O,
+    // no prompt text, no file paths, no hashes).
+    struct DiskMemoryEntry {
+        uint32_t tokens = 0;       // cur_pos > 0 ? cur_pos : token_count
+        uint64_t bytes = 0;        // file_size > 0 ? file_size : payload_bytes
+        uint64_t last_used_s = 0;  // Unix seconds (e.last_used)
+    };
+    struct DiskMemorySummary {
+        bool enabled = false;
+        uint64_t bytes = 0;        // total bytes across matching entries for this model
+        uint64_t budget_bytes = 0; // effective budget in bytes
+        size_t count = 0;          // total matching entries before truncation
+        std::vector<DiskMemoryEntry> entries; // newest max_entries sorted by last_used_s DESC
+    };
+    DiskMemorySummary memory_summary(size_t max_entries = 32) const;
 
     // The directory's, shared by every model of the process using it.
     using Stats = DiskCacheStats;
@@ -199,7 +227,7 @@ private:
     // Some backends support in-memory snapshots but deliberately do not
     // implement SnapshotRef/adoption. Detect that once from a live slot and
     // stop scheduling disk work for the rest of the process.
-    bool backend_snapshot_unsupported_ = false;
+    std::atomic<bool> backend_snapshot_unsupported_{false};
     bool off() const { return disabled() || !disk_; }
 
     // Config/model identity salt (set via set_identity_salt before init()).
@@ -211,9 +239,17 @@ private:
     bool layout_known_ = false;
     bool layout_from_disk_ = false;  // true if learned from file, unverified
     std::string layout_dir_;  // <cache_dir>/<fingerprint_hex>/
+    // Guarded by meta_mu_ so set_layout_meta works before and after init().
+    mutable std::mutex meta_mu_;
+    std::string meta_model_;
+    std::string meta_arch_;
+    std::string meta_kv_k_;
+    std::string meta_kv_v_;
+    bool meta_set_ = false;
 
     std::array<uint8_t, 16> layout_of(ggml_context * ctx) const;
     void learn_layout_from(ggml_context * ctx);
+    void write_layout_meta(const std::string & layout_dir, uint64_t updated_at);
     std::string make_path(const PrefixHash & hash) const;
     // This layout's entry for `hash`; needs the store's mutex.
     int find_entry(const PrefixHash & hash) const;

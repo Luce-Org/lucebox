@@ -56,7 +56,8 @@ static int chunked_chunk_env(int fallback_from_vram) {
     return std::max(fallback_from_vram, 4096);
 }
 
-struct chunked_scratch {
+struct ggml_cuda_fattn_chunked_scratch {
+    int device = -1;
     float * O_acc = nullptr; size_t O_bytes = 0;
     float * l_acc = nullptr; size_t l_bytes = 0;
     float * m_acc = nullptr; size_t m_bytes = 0;
@@ -65,11 +66,38 @@ struct chunked_scratch {
     float * v_tmp = nullptr; size_t v_bytes = 0;
     float * Q_f32 = nullptr; size_t Q_bytes = 0;
 };
-static chunked_scratch g_chunked_bufs[GGML_CUDA_MAX_DEVICES];
 
-static float * ensure_buf(float ** p, size_t * cur_bytes, size_t need_bytes) {
+void ggml_cuda_fattn_chunked_free(ggml_cuda_fattn_chunked_scratch * sc) {
+    if (sc == nullptr) return;
+    if (sc->device >= 0 && sc->device < GGML_CUDA_MAX_DEVICES &&
+        (sc->O_acc || sc->l_acc || sc->m_acc || sc->S || sc->k_tmp || sc->v_tmp || sc->Q_f32)) {
+        ggml_cuda_set_device(sc->device);
+        auto release = [](float ** p, size_t * b) {
+            if (*p != nullptr) {
+                CUDA_CHECK(cudaFree(*p));
+                *p = nullptr;
+            }
+            *b = 0;
+        };
+        release(&sc->O_acc, &sc->O_bytes);
+        release(&sc->l_acc, &sc->l_bytes);
+        release(&sc->m_acc, &sc->m_bytes);
+        release(&sc->S,     &sc->S_bytes);
+        release(&sc->k_tmp, &sc->k_bytes);
+        release(&sc->v_tmp, &sc->v_bytes);
+        release(&sc->Q_f32, &sc->Q_bytes);
+    }
+    delete sc;
+}
+
+static float * ensure_buf(ggml_backend_cuda_context & ctx, float ** p, size_t * cur_bytes, size_t need_bytes) {
     if (need_bytes <= *cur_bytes && *p != nullptr) return *p;
-    if (*p != nullptr) CUDA_CHECK(cudaFree(*p));
+    if (*p != nullptr) {
+        // Retiring an existing scratch allocation invalidates any cached graph
+        // that captured its pointer.
+        CUDA_CHECK(cudaFree(*p));
+        ++ctx.scratch_reclaim_gen;
+    }
     *p = nullptr;
     CUDA_CHECK(cudaMalloc(p, need_bytes));
     *cur_bytes = need_bytes;
@@ -174,7 +202,11 @@ void ggml_cuda_flash_attn_ext_chunked(ggml_backend_cuda_context & ctx, ggml_tens
 
     const int device = ctx.device;
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    chunked_scratch & sc = g_chunked_bufs[device];
+    if (ctx.fattn_chunked == nullptr) {
+        ctx.fattn_chunked = new ggml_cuda_fattn_chunked_scratch{};
+        ctx.fattn_chunked->device = device;
+    }
+    ggml_cuda_fattn_chunked_scratch & sc = *ctx.fattn_chunked;
 
     const size_t O_bytes    = (size_t)nh_q * nq * D * sizeof(float);
     const size_t l_bytes    = (size_t)nh_q * nq     * sizeof(float);
@@ -185,13 +217,13 @@ void ggml_cuda_flash_attn_ext_chunked(ggml_backend_cuda_context & ctx, ggml_tens
     const size_t kv_bytes   = (size_t)nh_kv * tbq_chunk * D * sizeof(float);
     const size_t Q_f32_bytes = (size_t)nh_q * nq * D * sizeof(float);
 
-    float * O_acc = ensure_buf(&sc.O_acc, &sc.O_bytes, O_bytes);
-    float * l_acc = ensure_buf(&sc.l_acc, &sc.l_bytes, l_bytes);
-    float * m_acc = ensure_buf(&sc.m_acc, &sc.m_bytes, m_bytes);
-    float * S     = ensure_buf(&sc.S,     &sc.S_bytes, S_bytes);
-    float * k_tmp = ensure_buf(&sc.k_tmp, &sc.k_bytes, kv_bytes);
-    float * v_tmp = ensure_buf(&sc.v_tmp, &sc.v_bytes, kv_bytes);
-    float * Q_f32 = ensure_buf(&sc.Q_f32, &sc.Q_bytes, Q_f32_bytes);
+    float * O_acc = ensure_buf(ctx, &sc.O_acc, &sc.O_bytes, O_bytes);
+    float * l_acc = ensure_buf(ctx, &sc.l_acc, &sc.l_bytes, l_bytes);
+    float * m_acc = ensure_buf(ctx, &sc.m_acc, &sc.m_bytes, m_bytes);
+    float * S     = ensure_buf(ctx, &sc.S,     &sc.S_bytes, S_bytes);
+    float * k_tmp = ensure_buf(ctx, &sc.k_tmp, &sc.k_bytes, kv_bytes);
+    float * v_tmp = ensure_buf(ctx, &sc.v_tmp, &sc.v_bytes, kv_bytes);
+    float * Q_f32 = ensure_buf(ctx, &sc.Q_f32, &sc.Q_bytes, Q_f32_bytes);
 
     cublasHandle_t cublas_handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(cublas_handle, stream));

@@ -16,6 +16,7 @@
 #include "socket_handle.h"
 #include "client_send_buffer.h"
 #include "common/model_backend.h"
+#include "common/model_capabilities.h"
 #include "common/lora_spec.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/output_constraint.h"
@@ -139,6 +140,10 @@ struct ServerConfig {
     // resize it as the memory available changes.
     bool        prefix_cache_budget_auto = false;
     int         prefix_cache_cap = 32;  // prefix cache slots (0 disables)
+    // Minimum tokens required before an unforced inline prefix snapshot is
+    // captured. 0 disables the floor (luce_server sets SharedPrefixes::kMinTokens
+    // = 512; LUCE_PC_MIN_CAPTURE_TOKENS overrides at runtime).
+    int         min_prefix_capture_tokens = 0;
     // Resident system-memory budget for single-sequence prefix snapshots.
     // kPrefixCacheBudgetAuto sizes it from the backend's snapshot size at
     // its full context; zero means unlimited.
@@ -533,6 +538,7 @@ struct PflashChatTurn {
     int content_end = -1;
     int turn_end = -1;
     std::string role;       // "user", "assistant", "system", "tool", ...
+    bool headerless = false; // implicit turn with no opening role marker (Mistral 5 assistant)
 };
 
 struct PflashChatTurnSpan {
@@ -541,6 +547,10 @@ struct PflashChatTurnSpan {
     int content_end = -1;
     int turn_end = -1;
     int generation_begin = -1;
+    // Byte offset of the generation prompt start in the decoded prompt text,
+    // or npos when unset. Lets apply_unified_view resolve the target tail
+    // exactly even when a drafter merges "|><|" across "<|eot|><|start|>".
+    size_t generation_byte = std::string::npos;
     bool later_turns = false;
     // Every turn before the generation prompt, in order; ``query_turn``
     // indexes the one above. Tool output wrapped in a user turn has role
@@ -1014,11 +1024,14 @@ private:
     }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
-    // Concurrent dense Qwen3.5 serving compresses on the scheduler's PFlash
-    // thread (scheduler.cpp), for prompts up to --max-ctx; other engines keep
-    // their paths.
+    // Concurrent dense Qwen3.5, Muse Glimmer, and NemoChonk serving compress
+    // on the scheduler's PFlash thread (scheduler.cpp), for prompts up to
+    // --max-ctx; other engines keep their paths.
     bool pflash_concurrent_serving() {
-        return backend_.batch_engine() != nullptr && config_.arch == "qwen35" &&
+        return backend_.batch_engine() != nullptr &&
+               (config_.arch == "qwen35" ||
+                luce::common::arch_is_muse_glimmer_family(config_.arch) ||
+                config_.arch == "nemochonk") &&
                http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,
@@ -1270,7 +1283,7 @@ private:
 
     // Job queue.
     void enqueue(ServerJob * job);
-    ServerJob * dequeue();
+    ServerJob * dequeue(BatchEngine * engine = nullptr);
     bool has_pending_jobs();
 
     // Members.
@@ -1440,6 +1453,42 @@ private:
     bool residency_blocks_admission_locked() const {  // queue_mu_ held
         return residency_head_ != nullptr || residency_released_.load(std::memory_order_acquire);
     }
+
+    // ── Cache control: inspect and clear GPU / RAM / disk KV entries ──
+    struct CacheClearRequest {
+        std::vector<int> gpu_slots;
+        std::vector<int> ram_slots;
+        std::vector<std::string> deleted_disk_paths;
+        bool clear_idle_gpu = false;
+        bool clear_ram = false;
+        bool include_pinned = false;
+    };
+    struct CacheClearResult {
+        std::vector<int> gpu_cleared;
+        std::vector<int> gpu_skipped_busy;
+        std::vector<int> ram_freed;
+        std::vector<int> ram_skipped;
+        uint64_t ram_freed_bytes = 0;
+    };
+    struct CacheClearOp {
+        CacheClearRequest req;
+        CacheClearResult result;
+        bool done = false;
+        bool running = false;
+        CacheClearOp * next = nullptr;
+    };
+    CacheClearOp * cache_op_head_ = nullptr;   // guarded by queue_mu_
+    CacheClearOp * cache_op_tail_ = nullptr;
+    std::condition_variable cache_op_cv_;      // with queue_mu_: an op finished
+    std::atomic<bool> has_batch_engine_{false};
+    bool run_cache_clear_op(const CacheClearRequest & req,
+                            CacheClearResult & out,
+                            int timeout_ms = 15000);
+    void unlink_cache_op_locked(CacheClearOp ** link);
+    void cancel_queued_cache_ops();
+    void service_cache_ops(BatchEngine * engine = nullptr);
+    json cache_entries_json() const;
+    void handle_cache_clear_request(SocketHandle fd, const std::string & body);
     void fail_unstarted_job(ServerJob * job, const std::string & message);
     // Keep the RAM prefix budget within both swap-group memory availability and
     // any finite backend snapshot allowance (even in standalone serving).

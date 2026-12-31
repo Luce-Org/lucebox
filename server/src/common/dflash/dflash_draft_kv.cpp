@@ -1,5 +1,6 @@
 #include "dflash_draft_kv.h"
 #include "step_graph.h"
+#include "common/cuda_graph_overrides.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 
@@ -25,7 +26,7 @@ static void draft_kv_reset_mask_buffers(DraftKvState & st) {
     st.last_mask_lo = st.last_mask_hi = -1;
     st.last_mask_width = -1;
     st.mask_initialized = false;
-    if (st.kv_total > 0 && st.q_len > 0) {
+    if (st.mem_buf && st.kv_total > 0 && st.q_len > 0) {
         const size_t total_elems = (size_t)st.kv_total * (size_t)st.q_len;
         st.mask_hbuf.assign(total_elems, F16_NEG_INF);
         const size_t bytes = sizeof(uint16_t) * total_elems;
@@ -195,6 +196,17 @@ void draft_kv_free(DraftKvState & st) {
     st.gf = nullptr;
     if (st.mem_buf) { ggml_backend_buffer_free(st.mem_buf); st.mem_buf = nullptr; }
     if (st.mem_ctx) { ggml_free(st.mem_ctx); st.mem_ctx = nullptr; }
+    st.inp_embed = nullptr;
+    st.pos_q = nullptr;
+    st.noise_rows = nullptr;
+    st.mask_full = nullptr;
+    st.mask_swa = nullptr;
+    st.ap_feat = nullptr;
+    st.ap_pos = nullptr;
+    st.ap_rows = nullptr;
+    st.cap = st.q_len = st.kv_total = st.a_step = st.trash_slot = st.fc_in = 0;
+    st.any_full = st.any_swa = false;
+    st.cache.kv_total = 0;
     st.meta_arena.clear();
     st.meta_arena.shrink_to_fit();
     st.hidden_states = st.logits = nullptr;
@@ -277,8 +289,11 @@ static bool draft_kv_bulk_append(DraftKvState & st,
                 if (ok) {
                     ggml_gallocr_t ga =
                         ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-                    ok = ga && ggml_gallocr_alloc_graph(ga, g) &&
-                         ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+                    {
+                        ScopedCudaGraphOverrides transient_guard(/*disable_graphs=*/true);
+                        ok = ga && ggml_gallocr_alloc_graph(ga, g) &&
+                             ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+                    }
                     if (!ok) std::fprintf(stderr, "[draft-kv] bulk: graph alloc/compute failed (n=%d)\n", c);
                     if (ga) ggml_gallocr_free(ga);
                 }

@@ -96,4 +96,7 @@ bool geometric_extract_dflash2_tree_scores_cuda(
     float * out_cond_lp,
     void * stream = nullptr);
 
+// Free calling thread's device scratch if allocated on `device`.
+void geometric_draft_topk_release_device(int device);
+
 }  // namespace luce::common

@@ -9,6 +9,7 @@
 #include "common/cuda_graph_overrides.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
+#include "ggml-impl.h"
 #include "ggml-cuda-gdn-chain.h"
 
 #include <algorithm>
@@ -3271,6 +3272,7 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
     ggml_context * ctx = graph_context(pool, backend, w, cache.max_ctx, verify);
     if (!ctx) return res;
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, qwen4exp_graph_nodes(w), false);
+    if (use_stable_graph && !split && !measure) gf->uid = ggml_graph_next_uid();
     std::vector<ggml_tensor *> expert_nodes;   // split mode: pinned to the expert device
     std::vector<Qwen4ExpAttnRow> rows;         // verify: each row's T=1 attention inputs
     Qwen4ExpLayerBuilder lb(ctx, gf, w, cache, verify, moe_split, has_ple, expert_nodes);
@@ -3520,10 +3522,10 @@ static Qwen4ExpForwardResult forward_impl(ggml_backend_t backend,
 
     ggml_status status;
     {   // verify: every matmul column equals its single-token product (see ggml_backend_cuda_set_mmvq_batch_invariant)
-        // Split prompt chunks: no HIP graph capture (long kernels gain nothing, and
-        // capture fails on allocating kernels such as the CUB segmented sort).
+        // Transient (!pool) prefill graphs are freed right after compute without invalidating the graph cache,
+        // and split prompt chunks gain nothing from capture (allocating kernels such as CUB segmented sort fail).
         const bool batch_inv = verify && qwen4exp_batch_invariant_enabled();
-        ScopedCudaGraphOverrides invariant(split && T > kSplitShortRows, 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
+        ScopedCudaGraphOverrides invariant(!pool || (split && T > kSplitShortRows), 0, false, 0, /*mmvq_batch_invariant=*/batch_inv);
         if (split && w.hot) w.hot->tick(backend, w, T <= QWEN4EXP_MTP_MAX_VERIFY ? 0 : (int) T);
         if ((int) kv_len > cache.kv_dirty_rows) cache.kv_dirty_rows = (int) kv_len;
         if (qsa_ratio(w) > 0) {
@@ -3779,6 +3781,7 @@ bool mtp_forward_batch(ggml_backend_t backend, const Qwen4ExpWeights & w, Qwen4E
     ws.max_ctx = cache.max_ctx;
     ggml_context * ctx = ws.ctx;
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, mtp_nodes, false);
+    gf->uid = ggml_graph_next_uid();
 
     ws.inp_emb = chain ? ggml_get_rows(ctx, w.mtp_embd,
         ggml_view_1d(ctx, cache.mtp_chain_ids, 1, (draft_rank - 1) * sizeof(int32_t)))
@@ -3930,7 +3933,7 @@ bool mtp_draft_args_ok(const Qwen4ExpWeights & w, const Qwen4ExpCache & cache, c
                        const float * hidden, int n, int pos0, int k) {
     return k >= 1 && k <= cache.mtp_draft && n >= 1 && n <= cache.mtp_draft + 1 && pos0 >= 0 &&
            pos0 + n + k - 1 <= cache.max_ctx && tokens && hidden && w.mtp_output && w.mtp_embd &&
-           cache.mtp_chain_hidden && cache.mtp_chain_ids;
+           cache.mtp_chain_hidden && cache.mtp_chain_ids && !w.mtp_vocab_dyn.write_failed;
 }
 
 // Ranks [0, ranks) of one cache's draft, queued on the stream. The first rank replaces every retained authoritative
@@ -3988,6 +3991,7 @@ ggml_cgraph * build_mtp_rank_nodes(ggml_context * ctx, const Qwen4ExpWeights & w
     const int64_t H = w.n_embd, hc = w.n_hc, D = w.n_embd_head_k, Hq = w.n_head, Hk = w.n_head_kv;
     const int64_t max_span = *std::max_element(spans.begin(), spans.end());
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, qwen4exp_mtp_graph_nodes(w), false);
+    gf->uid = ggml_graph_next_uid();
     ws.positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n);
     ws.kv_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
     ws.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, max_span, n);
@@ -4210,6 +4214,145 @@ bool qwen4exp_mtp_catch_up(ggml_backend_t backend, const Qwen4ExpWeights & w, Qw
         emb_off += (size_t) n;
     }
     return true;
+}
+
+namespace {
+
+bool q4_mtp_copy_output_row_async(ggml_backend_t backend,
+                                  ggml_tensor * src_table, int64_t src_row,
+                                  ggml_tensor * dst_table, int64_t dst_row) {
+    if (!backend || !src_table || !dst_table) return false;
+    alignas(16) char mem[4096];
+    ggml_init_params ip{sizeof(mem), mem, /*no_alloc=*/true};
+    ggml_context * vctx = ggml_init(ip);
+    if (!vctx) return false;
+    ggml_tensor * sv = ggml_view_2d(vctx, src_table, src_table->ne[0], 1,
+                                    src_table->nb[1], (size_t) src_row * src_table->nb[1]);
+    ggml_tensor * dv = ggml_view_2d(vctx, dst_table, dst_table->ne[0], 1,
+                                    dst_table->nb[1], (size_t) dst_row * dst_table->nb[1]);
+    if (!sv || !dv ||
+        ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS ||
+        ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
+        ggml_free(vctx);
+        return false;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, sv, dv);
+    ggml_free(vctx);
+    return true;
+}
+
+bool q4_mtp_dyn_ready(ggml_backend_t backend, const Qwen4ExpWeights & w) {
+    if (!backend || !w.mtp_vocab_dyn.enabled() ||
+        !w.output || !w.output->buffer ||
+        !w.mtp_output || !w.mtp_output->buffer ||
+        !w.mtp_embd || !w.mtp_embd->buffer ||
+        !w.mtp_vocab_ids_dev || !w.mtp_vocab_ids_dev->buffer ||
+        w.output->type != w.mtp_output->type ||
+        w.output->ne[0] != w.n_embd || w.mtp_output->ne[0] != w.n_embd) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_dev_t src_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.output->buffer));
+    ggml_backend_dev_t dst_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.mtp_output->buffer));
+    return dev != nullptr && dev == src_dev && dev == dst_dev;
+}
+
+bool q4_mtp_write_slot(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                       int32_t slot, int32_t tok, std::vector<float> & emb_scratch) {
+    emb_scratch.resize((size_t) w.n_embd);
+    if (!w.embedder.embed(&tok, 1, emb_scratch.data())) return false;
+    if (!q4_mtp_copy_output_row_async(backend, w.output, (int64_t) tok, w.mtp_output, (int64_t) slot)) {
+        return false;
+    }
+    ggml_backend_tensor_set(w.mtp_embd, emb_scratch.data(),
+                            (size_t) slot * (size_t) w.n_embd * sizeof(float),
+                            (size_t) w.n_embd * sizeof(float));
+    return true;
+}
+
+}  // namespace
+
+void qwen4exp_mtp_vocab_restore_canonical(ggml_backend_t backend, const Qwen4ExpWeights & w) {
+    if (!q4_mtp_dyn_ready(backend, w)) return;
+    if (!w.mtp_vocab_dyn.is_dirty() && w.mtp_vocab_dyn.owner_id == 0) return;
+    std::vector<std::pair<int32_t, int32_t>> restored;
+    w.mtp_vocab_dyn.plan_restore(restored);
+    if (restored.empty()) {
+        w.mtp_vocab_dyn.owner_id = 0;
+        return;
+    }
+    ggml_backend_synchronize(backend);
+    std::vector<float> emb_scratch;
+    int32_t min_slot = restored[0].first, max_slot = restored[0].first;
+    for (const auto & p : restored) {
+        if (!q4_mtp_write_slot(backend, w, p.first, p.second, emb_scratch)) {
+            w.mtp_vocab_dyn.write_failed = true;
+            return;
+        }
+        if (p.first < min_slot) min_slot = p.first;
+        if (p.first > max_slot) max_slot = p.first;
+    }
+    w.mtp_vocab_dyn.commit_restore(w.mtp_vocab_ids);
+    ggml_backend_tensor_set(w.mtp_vocab_ids_dev,
+                            w.mtp_vocab_ids.data() + min_slot,
+                            (size_t) min_slot * sizeof(int32_t),
+                            (size_t) (max_slot - min_slot + 1) * sizeof(int32_t));
+}
+
+void qwen4exp_mtp_vocab_reset(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                              uint64_t owner_id, const int32_t * prompt_tokens, int n_prompt) {
+    if (owner_id == 0 || !q4_mtp_dyn_ready(backend, w)) return;
+    qwen4exp_mtp_vocab_restore_canonical(backend, w);
+    if (!w.mtp_vocab_dyn.enabled()) return;
+    w.mtp_vocab_dyn.owner_id = owner_id;
+    if (!prompt_tokens || n_prompt <= 0) return;
+
+    std::vector<int32_t> missing_warm;
+    std::vector<uint8_t> protect_ring;
+    w.mtp_vocab_dyn.plan_warm(prompt_tokens, n_prompt, missing_warm, protect_ring);
+
+    int admitted = 0;
+    int32_t min_slot = INT32_MAX, max_slot = -1;
+    std::vector<float> emb_scratch;
+    for (int32_t tok : missing_warm) {
+        int32_t slot = -1;
+        if (!w.mtp_vocab_dyn.admit(w.mtp_vocab_ids, tok, slot, &protect_ring)) continue;
+        if (!q4_mtp_write_slot(backend, w, slot, tok, emb_scratch)) {
+            qwen4exp_mtp_vocab_restore_canonical(backend, w);
+            w.mtp_vocab_dyn.write_failed = true;
+            return;
+        }
+        if (slot < min_slot) min_slot = slot;
+        if (slot > max_slot) max_slot = slot;
+        ++admitted;
+    }
+    if (admitted > 0 && min_slot <= max_slot) {
+        ggml_backend_tensor_set(w.mtp_vocab_ids_dev,
+                                w.mtp_vocab_ids.data() + min_slot,
+                                (size_t) min_slot * sizeof(int32_t),
+                                (size_t) (max_slot - min_slot + 1) * sizeof(int32_t));
+    }
+}
+
+void qwen4exp_mtp_vocab_observe(ggml_backend_t backend, const Qwen4ExpWeights & w,
+                                uint64_t owner_id, const int32_t * emitted_tokens, int n_emitted) {
+    if (!emitted_tokens || n_emitted <= 0 || owner_id == 0) return;
+    if (!q4_mtp_dyn_ready(backend, w) || w.mtp_vocab_dyn.owner_id != owner_id) return;
+    std::vector<float> emb_scratch;
+    for (int i = 0; i < n_emitted; ++i) {
+        const int32_t tok = emitted_tokens[i];
+        if (tok < 0 || tok >= w.n_vocab || w.mtp_vocab_dyn.g2l[(size_t) tok] >= 0) continue;
+        int32_t slot = -1;
+        if (!w.mtp_vocab_dyn.admit(w.mtp_vocab_ids, tok, slot)) continue;
+        if (!q4_mtp_write_slot(backend, w, slot, tok, emb_scratch)) {
+            qwen4exp_mtp_vocab_restore_canonical(backend, w);
+            w.mtp_vocab_dyn.write_failed = true;
+            return;
+        }
+        ggml_backend_tensor_set(w.mtp_vocab_ids_dev,
+                                &w.mtp_vocab_ids[(size_t) slot],
+                                (size_t) slot * sizeof(int32_t), sizeof(int32_t));
+    }
 }
 
 // Stochastic MTP drafting via cached GPU top-k (32 candidates, 256 B D2H per rank):
@@ -6814,7 +6957,9 @@ bool qwen4exp_prefill_batched(ggml_backend_t backend,
 
     ggml_status status;
     {
-        ScopedCudaGraphOverrides invariant(split && total_T > kSplitShortRows, 0, false, 0,
+        // Packed prefill always allocates a one-shot arena (pool=nullptr) and
+        // frees it right after compute, so never capture a HIP/CUDA graph.
+        ScopedCudaGraphOverrides invariant(/*disable_graphs=*/true, 0, false, 0,
                                            /*mmvq_batch_invariant=*/false);
         if (split && w.hot) w.hot->tick(backend, w, (int) total_T);
         if (out_mutated) *out_mutated = true;

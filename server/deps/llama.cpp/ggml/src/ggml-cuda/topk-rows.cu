@@ -3,12 +3,15 @@
 // extraction for speculative decoding (adaptive verify width, draft trees):
 // k <= 8 candidates out of a ~100k-entry vocab distribution per drafted
 // position, ~KB of readback instead of the full logits. Not a graph op: call
-// after the producing graph_compute has returned; runs on the default stream.
+// after the producing graph_compute has returned; runs on a dedicated
+// non-blocking stream per device.
 // CONTRACT: callers must produce `logits` with the synchronous
 // ggml_backend_graph_compute() (which drains the backend stream) - the
-// async variant would race this helper's default-stream reads.
+// async variant would race this helper's non-blocking stream reads.
 #include "common.cuh"
 #include "ggml-cuda.h"
+
+#include <mutex>
 
 #if defined(GGML_USE_HIP)
 #ifndef cudaPointerAttributes
@@ -102,6 +105,29 @@ static __global__ void topk_rows_kernel(const float * __restrict__ x, const int 
     }
 }
 
+struct topk_dev_scratch {
+    std::mutex   mu;
+    cudaStream_t stream = nullptr;
+    float      * vals   = nullptr;
+    int32_t    * ids    = nullptr;
+};
+static topk_dev_scratch g_topk_dev[GGML_CUDA_MAX_DEVICES];
+
+void ggml_cuda_topk_rows_release_device(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return;
+    topk_dev_scratch & sc = g_topk_dev[device];
+    std::lock_guard<std::mutex> lock(sc.mu);
+    if (sc.vals == nullptr && sc.ids == nullptr && sc.stream == nullptr) return;
+    ggml_cuda_set_device(device);
+    if (sc.stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(sc.stream));
+        CUDA_CHECK(cudaStreamDestroy(sc.stream));
+        sc.stream = nullptr;
+    }
+    if (sc.vals != nullptr) { CUDA_CHECK(cudaFree(sc.vals)); sc.vals = nullptr; }
+    if (sc.ids  != nullptr) { CUDA_CHECK(cudaFree(sc.ids));  sc.ids  = nullptr; }
+}
+
 bool ggml_backend_cuda_topk_rows(const struct ggml_tensor * logits, int k,
                                  float * probs_out, int32_t * ids_out) {
     if (logits == nullptr || probs_out == nullptr || ids_out == nullptr) return false;
@@ -117,27 +143,28 @@ bool ggml_backend_cuda_topk_rows(const struct ggml_tensor * logits, int k,
         (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged)) {
         return false;
     }
-    ggml_cuda_set_device(attr.device);
+    if (attr.device < 0 || attr.device >= GGML_CUDA_MAX_DEVICES) return false;
 
-    // Tiny per-device scratch; decode is single-threaded per process (same
-    // assumption as the persistent verify-graph slots in the server).
-    static float   * d_vals = nullptr;
-    static int32_t * d_ids  = nullptr;
-    static int       d_dev  = -1;
-    if (d_dev != attr.device) {
-        if (d_vals != nullptr) { CUDA_CHECK(cudaFree(d_vals)); d_vals = nullptr; }
-        if (d_ids  != nullptr) { CUDA_CHECK(cudaFree(d_ids));  d_ids  = nullptr; }
-        CUDA_CHECK(cudaMalloc(&d_vals, sizeof(float)   * TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K));
-        CUDA_CHECK(cudaMalloc(&d_ids,  sizeof(int32_t) * TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K));
-        d_dev = attr.device;
+    topk_dev_scratch & sc = g_topk_dev[attr.device];
+    std::lock_guard<std::mutex> lock(sc.mu);
+    ggml_cuda_set_device(attr.device);
+    if (sc.stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&sc.stream, cudaStreamNonBlocking));
+    }
+    if (sc.vals == nullptr) {
+        CUDA_CHECK(cudaMalloc(&sc.vals, sizeof(float)   * TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K));
+    }
+    if (sc.ids == nullptr) {
+        CUDA_CHECK(cudaMalloc(&sc.ids,  sizeof(int32_t) * TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K));
     }
 
-    topk_rows_kernel<<<(int) nrows, TOPK_ROWS_BLOCK>>>(
-        (const float *) logits->data, (int) ncols, d_vals, d_ids);
+    topk_rows_kernel<<<(int) nrows, TOPK_ROWS_BLOCK, 0, sc.stream>>>(
+        (const float *) logits->data, (int) ncols, sc.vals, sc.ids);
     float   h_vals[TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K];
     int32_t h_ids [TOPK_ROWS_MAX_ROWS * TOPK_ROWS_K];
-    CUDA_CHECK(cudaMemcpy(h_vals, d_vals, sizeof(float)   * (size_t) nrows * TOPK_ROWS_K, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_ids,  d_ids,  sizeof(int32_t) * (size_t) nrows * TOPK_ROWS_K, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(h_vals, sc.vals, sizeof(float)   * (size_t) nrows * TOPK_ROWS_K, cudaMemcpyDeviceToHost, sc.stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_ids,  sc.ids,  sizeof(int32_t) * (size_t) nrows * TOPK_ROWS_K, cudaMemcpyDeviceToHost, sc.stream));
+    CUDA_CHECK(cudaStreamSynchronize(sc.stream));
     for (int64_t r = 0; r < nrows; ++r) {
         for (int j = 0; j < k; ++j) {
             probs_out[r * k + j] = h_vals[r * TOPK_ROWS_K + j];

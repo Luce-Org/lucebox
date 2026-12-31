@@ -862,8 +862,8 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(env_of(*lutvq_prof, "LUCE_MOE_SIDE_COPY") == "1");
         CHECK(env_of(*lutvq_prof, "LUCE_DS4_SPEC_Q") == "5");
         CHECK(env_of(*lutvq_prof, "LUCE_MMVQ_MAX_NCOLS") == "8");
-        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_FUSED_CACHE_SLOTS") == "16");
-        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS") == "16");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_FUSED_CACHE_SLOTS") == "48");
+        CHECK(env_of(*lutvq_prof, "LUCE_DS4_TP_CAPTURE_CACHE_SLOTS") == "48");
         CHECK(env_of(*lutvq_prof, "LUCE_DS4_VERIFY_FORCE_GRAPH_REPLAY") == "1");
         {
             const std::filesystem::path ds41_share =

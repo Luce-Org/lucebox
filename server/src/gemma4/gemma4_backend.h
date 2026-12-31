@@ -64,9 +64,18 @@ public:
                                  const DaemonIO & io) override;
 
     bool snapshot_save(int slot) override;
+    bool snapshot_save_deferred(int slot) override;
+    void snapshot_flush_deferred() override;
     void snapshot_free(int slot) override;
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
+    size_t snapshot_bytes_estimate(int tokens) const override;
+    SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    bool snapshot_adopt(int slot, ggml_context * ctx,
+                        ggml_backend_buffer_t buf, int cur_pos,
+                        int32_t last_tok = -1) override;
+    MemoryReport memory_report() const override;
 
     GenerateResult restore_and_generate_impl(int slot,
                                              const GenerateRequest & req,
@@ -105,8 +114,20 @@ private:
     bool                  drafter_loaded_ = false;
 
     // Snapshots
+    // Keep backend-local metadata alongside Gemma4Snapshot without touching
+    // shared gemma4_internal.h / gemma4_loader.cpp structs.
+    struct BackendSnapshot : Gemma4Snapshot {
+        ggml_tensor *        meta_snap = nullptr;  // I32 [4]: {version, cur_pos, feat_len, last_tok}
+        std::vector<int32_t> tokens;
+        bool                 has_tokens = false;
+    };
+    static void free_backend_snapshot(BackendSnapshot & s);
+
     static constexpr int PREFIX_SLOTS = 64;
-    Gemma4Snapshot        snapshots_[PREFIX_SLOTS];
+    BackendSnapshot       snapshots_[PREFIX_SLOTS];
+    int                   live_slot_ = -1;
+    std::vector<int32_t>  live_kv_tokens_;
+    bool                  live_kv_valid_ = false;
 
     // ── kvflash (bounded KV residency; see common/kvflash_pager.h) ──
     // Pools the FULL-attention layers only (SWA layers already ring-buffer).
