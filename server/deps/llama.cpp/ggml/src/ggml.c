@@ -7660,6 +7660,20 @@ void ggml_gated_delta_net_set_skip_intermediate(
     tensor->nb[3] = tensor->nb[2]*tensor->ne[2];
 }
 
+void ggml_gated_delta_net_set_sparse_layout(
+        struct ggml_tensor * tensor,
+        int32_t              active_v,
+        int32_t              readout_stride) {
+    GGML_ASSERT(tensor != NULL);
+    GGML_ASSERT(tensor->op == GGML_OP_GATED_DELTA_NET);
+    const struct ggml_tensor * v = tensor->src[2];
+    GGML_ASSERT(v != NULL);
+    GGML_ASSERT(active_v >= 0 && active_v <= v->ne[0]);
+    GGML_ASSERT(readout_stride >= 0);
+    ggml_set_op_params_i32(tensor, 13, active_v);
+    ggml_set_op_params_i32(tensor, 14, readout_stride);
+}
+
 struct ggml_tensor * ggml_gated_delta_net_capture_replay_log(
         struct ggml_context * ctx,
         struct ggml_tensor  * tensor) {
@@ -9953,6 +9967,119 @@ struct ggml_tensor * ggml_cluster_allreduce_inplace(
         ggml_cluster_allreduce_fn fn,
         void                    * user) {
     return ggml_cluster_allreduce_impl(ctx, a, fn, user, true);
+}
+
+struct ggml_tensor * ggml_ds4_comp2_pool_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * prep_kv,
+        struct ggml_tensor  * prep_sc,
+        struct ggml_tensor  * state_kv,
+        struct ggml_tensor  * state_score,
+        struct ggml_tensor  * norm_weight,
+        struct ggml_tensor  * meta_i32,
+        int                   n_groups,
+        float                 rms_eps) {
+    GGML_ASSERT(prep_kv && prep_sc && state_kv && state_score && norm_weight && meta_i32);
+    GGML_ASSERT(prep_kv->type == GGML_TYPE_F32 && prep_sc->type == GGML_TYPE_F32);
+    GGML_ASSERT(state_kv->type == GGML_TYPE_F32 && state_score->type == GGML_TYPE_F32);
+    GGML_ASSERT(norm_weight->type == GGML_TYPE_F32 || norm_weight->type == GGML_TYPE_F16);
+    GGML_ASSERT(meta_i32->type == GGML_TYPE_I32);
+    GGML_ASSERT(prep_kv->ne[0] == prep_sc->ne[0] && prep_kv->ne[1] == prep_sc->ne[1]);
+    GGML_ASSERT(state_kv->ne[0] == prep_kv->ne[0] && state_kv->ne[1] == 2);
+    GGML_ASSERT(state_score->ne[0] == prep_kv->ne[0] && state_score->ne[1] == 2);
+    GGML_ASSERT(norm_weight->ne[0] == prep_kv->ne[0]);
+    GGML_ASSERT(n_groups > 0);
+    GGML_ASSERT(meta_i32->ne[0] >= prep_kv->ne[1] + 3 * (int64_t) n_groups);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, prep_kv->ne[0], prep_kv->ne[1]);
+    result->op     = GGML_OP_MOE_FUSED;
+    result->src[0] = prep_kv;
+    result->src[1] = prep_sc;
+    result->src[2] = state_kv;
+    result->src[3] = state_score;
+    result->src[4] = norm_weight;
+    result->src[5] = meta_i32;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_COMP2_POOL_NORM);
+    ggml_set_op_params_i32(result, 1, n_groups);
+    ggml_set_op_params_f32(result, 2, rms_eps);
+    return result;
+}
+
+struct ggml_tensor * ggml_ds4_set_rows_grouped(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cache,
+        struct ggml_tensor  * values,
+        struct ggml_tensor  * rows_i64,
+        struct ggml_tensor  * meta_i32,
+        int                   n_groups) {
+    GGML_ASSERT(cache && values && rows_i64 && meta_i32);
+    GGML_ASSERT(cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_F32);
+    GGML_ASSERT(values->type == GGML_TYPE_F32);
+    GGML_ASSERT(rows_i64->type == GGML_TYPE_I64);
+    GGML_ASSERT(meta_i32->type == GGML_TYPE_I32);
+    GGML_ASSERT(cache->ne[0] == values->ne[0]);
+    GGML_ASSERT(rows_i64->ne[0] == values->ne[1]);
+    GGML_ASSERT(n_groups > 0);
+    GGML_ASSERT(meta_i32->ne[0] >= values->ne[1] + 3 * (int64_t) n_groups);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, cache);
+    result->op     = GGML_OP_MOE_FUSED;
+    result->src[0] = cache;
+    result->src[1] = values;
+    result->src[2] = rows_i64;
+    result->src[3] = meta_i32;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_SET_ROWS_GROUPED);
+    ggml_set_op_params_i32(result, 1, n_groups);
+    return result;
+}
+
+struct ggml_tensor * ggml_ds4_mla_paged_batch(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * raw_kv,
+        struct ggml_tensor  * comp_stage_f16,
+        struct ggml_tensor  * mask_bundle_f16,
+        struct ggml_tensor  * group_meta,
+        struct ggml_tensor  * all_selection,
+        struct ggml_tensor  * saved_rawrows,
+        struct ggml_tensor  * lane_kv_f16,
+        struct ggml_tensor  * sinks,
+        int                   n_groups,
+        int                   max_sel_cap,
+        float                 scale) {
+    GGML_ASSERT(q && raw_kv && comp_stage_f16 && mask_bundle_f16 && group_meta &&
+                all_selection && saved_rawrows && lane_kv_f16);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] == 512);
+    GGML_ASSERT(raw_kv->type == GGML_TYPE_F16 && raw_kv->ne[0] == 512);
+    GGML_ASSERT(comp_stage_f16->type == GGML_TYPE_F16 && comp_stage_f16->ne[0] == 512);
+    GGML_ASSERT(mask_bundle_f16->type == GGML_TYPE_F16);
+    GGML_ASSERT(group_meta->type == GGML_TYPE_I32 && group_meta->ne[0] >= 8 * (int64_t) n_groups);
+    GGML_ASSERT(all_selection->type == GGML_TYPE_I32);
+    GGML_ASSERT(saved_rawrows->type == GGML_TYPE_I32 && saved_rawrows->ne[0] == q->ne[2]);
+    GGML_ASSERT(lane_kv_f16->type == GGML_TYPE_F16 && lane_kv_f16->ne[0] == 512 && lane_kv_f16->ne[1] == q->ne[2]);
+    GGML_ASSERT(!sinks || (sinks->type == GGML_TYPE_F32 && sinks->ne[0] == q->ne[1]));
+    GGML_ASSERT(n_groups > 0 && max_sel_cap >= 0);
+
+    const int n_head = (int) q->ne[1];
+    const int n_swa  = (int) raw_kv->ne[1];
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) 512 * n_head, q->ne[2]);
+    result->op     = GGML_OP_MOE_FUSED;
+    result->src[0] = q;
+    result->src[1] = raw_kv;
+    result->src[2] = comp_stage_f16;
+    result->src[3] = mask_bundle_f16;
+    result->src[4] = group_meta;
+    result->src[5] = all_selection;
+    result->src[6] = saved_rawrows;
+    result->src[7] = lane_kv_f16;
+    result->src[8] = sinks;
+    ggml_set_op_params_i32(result, 0, GGML_MOE_FUSED_MLA_PAGED_BATCH);
+    ggml_set_op_params_i32(result, 1, n_groups);
+    ggml_set_op_params_i32(result, 2, max_sel_cap);
+    ggml_set_op_params_f32(result, 3, scale);
+    ggml_set_op_params_i32(result, 4, n_head);
+    ggml_set_op_params_i32(result, 5, n_swa);
+    return result;
 }
 
 struct ggml_tensor * ggml_ds4_hc_pre(

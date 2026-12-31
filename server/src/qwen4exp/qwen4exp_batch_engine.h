@@ -5,6 +5,7 @@
 #include "common/batching/paged_kv_pool.h"
 #include "common/batching/batch_engine.h"
 #include "common/batching/batch_slot_manager.h"
+#include "common/model_backend.h"
 #include "common/prompt_lookup.h"
 #include "qwen4exp_cache.h"
 #include "qwen4exp_graph.h"
@@ -124,6 +125,7 @@ public:
     bool reserve_decode(const StepPlan & plan) override;
     StepResult step(const StepPlan & plan) override;
     void retire(int slot) override;
+    bool clear_idle_slot(int slot) override;
     bool token_is_eos(int32_t token) const override;
     // A step of the MTP slot alone emits its accepted drafts and the verified token, at most the slot cache's draft
     // cap plus one (a fixed --verify-width, or QWEN4EXP_MTP_MAX_VERIFY when adaptive), so the scheduler keeps
@@ -143,10 +145,14 @@ public:
     // The caches were rebuilt in place: the prompt chunk the planner chose this time.
     void reinstate_device_state(int prefill_granule) { prefill_granule_ = std::max(prefill_granule, 1); }
 
+    // Append per-slot residency metadata for ModelBackend::MemoryReport.
+    void append_live_slots(std::vector<ModelBackend::MemoryReport::LiveSlot> & out) const;
+
 private:
     friend struct Qwen4ExpPrefixTest;
     AdmitResult admit_cold(uint64_t request_id, const std::vector<int32_t> & prompt,
-                           const SamplerCfg & sampler);
+                           const SamplerCfg & sampler, bool reset_state = true,
+                           int restore_tokens = 0);
     // `rows`: the deeper checkpoint a state-only `checkpoint` takes its rows from.
     bool restore_prefix(int slot, const std::vector<int32_t> & prompt, PrefixStoreRef checkpoint,
                         PrefixStoreRef rows = {});
@@ -160,6 +166,7 @@ private:
     // `tok`: the scheduler's pending token completes the last pair.
     struct MtpState {
         bool live = false;
+        uint64_t vocab_owner = 0;
         Qwen4ExpMtpPending pending;   // excludes the token the scheduler feeds next
         int context = 0;   // the prompt length: the width controller's context range
         long long drafts = 0, accepted = 0, steps = 0, tokens = 0;
@@ -309,6 +316,11 @@ private:
     const void * image_owner_ = nullptr;
     ImageEncoder encode_images_;
     std::vector<SlotImages> slot_images_;
+    std::vector<std::vector<int32_t>> slot_live_tokens_;
+    std::vector<uint64_t> slot_last_used_seq_;
+    std::vector<bool> slot_live_has_images_;
+    std::vector<bool> slot_live_mtp_valid_;
+    uint64_t slot_use_seq_ = 0;
     Q4RecallConfig recall_;
     std::vector<RecallState> recall_state_;
 };

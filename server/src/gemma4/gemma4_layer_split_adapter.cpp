@@ -1085,7 +1085,7 @@ bool Gemma4LayerSplitAdapter::decode_ar(
                 ? run_mixed_forward(one, pos - 1, next_tok, logits_out)
                 : run_forward(one, pos - 1, next_tok, logits_out);
         },
-        [&](int tok) { return tok == w.eos_id || tok == w.eos_chat_id; },
+        [&](int tok) { return w.ends_reply(tok); },
         out_tokens, io);
     if (ok && kvflash_active()) {
         kvflash_sync_history(out_tokens, committed);

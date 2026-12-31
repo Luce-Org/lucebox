@@ -330,6 +330,345 @@ bool find_mtp_sidecar(const std::string & primary,
     return true;
 }
 
+bool upload_synth_draft_q4(const NemoChonkWeights & out,
+                           const std::vector<GgufMmap> & mmaps,
+                           size_t shard, size_t data_offset,
+                           size_t tensor_offset, size_t file_size,
+                           size_t & bytes_added,
+                           std::string & error) {
+    const GgufMmap & mmap = mmaps[shard];
+    if (!gguf_tensor_in_file(data_offset, tensor_offset, file_size, mmap.size()) ||
+        file_size != ggml_nbytes(out.output)) {
+        error = "output.weight out of GGUF bounds for Q4_0 draft shadow";
+        return false;
+    }
+    const auto t_q4 = std::chrono::steady_clock::now();
+    const uint8_t * src_base = static_cast<const uint8_t *>(mmap.data()) + data_offset + tensor_offset;
+    const int64_t blocks_per_row = out.n_embd / 32;
+    const size_t src_row_b = ggml_row_size(GGML_TYPE_Q8_0, out.n_embd);
+    const size_t dst_row_b = ggml_row_size(GGML_TYPE_Q4_0, out.n_embd);
+    constexpr int64_t kChunkRows = 4096;
+    const int64_t n_chunks = (out.n_vocab + kChunkRows - 1) / kChunkRows;
+    const size_t n_workers = std::min<size_t>(
+        (size_t) std::max(1, std::min(8, (int) std::thread::hardware_concurrency())),
+        (size_t) n_chunks);
+    std::atomic<int64_t> next_chunk{0};
+    std::atomic<bool> failed_q4{false};
+    std::mutex mu_q4;
+    auto worker_q4 = [&]() {
+        try {
+            std::vector<uint8_t> tmp;
+            while (!failed_q4.load(std::memory_order_relaxed)) {
+                const int64_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (ci >= n_chunks) break;
+                const int64_t r0 = ci * kChunkRows;
+                const int64_t rc = std::min<int64_t>(kChunkRows, (int64_t) out.n_vocab - r0);
+                tmp.resize((size_t) rc * dst_row_b);
+                quantize_q8_0_to_q4_0(src_base + (size_t) r0 * src_row_b, tmp.data(), rc * blocks_per_row);
+                std::lock_guard<std::mutex> lk(mu_q4);
+                ggml_backend_tensor_set(out.mtp.draft_output, tmp.data(),
+                                        (size_t) r0 * dst_row_b, tmp.size());
+            }
+        } catch (...) {
+            failed_q4.store(true, std::memory_order_relaxed);
+        }
+    };
+    {
+        std::vector<std::thread> q4_threads;
+        q4_threads.reserve(n_workers);
+        struct JoinAll {
+            std::vector<std::thread> & ts;
+            ~JoinAll() { for (std::thread & th : ts) if (th.joinable()) th.join(); }
+        } joiner{q4_threads};
+        try {
+            for (size_t wi = 0; wi < n_workers; ++wi) q4_threads.emplace_back(worker_q4);
+        } catch (...) {
+            failed_q4.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_q4.load(std::memory_order_relaxed)) {
+        error = "Q4_0 MTP draft_output synthesis failed";
+        return false;
+    }
+    const size_t q4_bytes = ggml_nbytes(out.mtp.draft_output);
+    bytes_added += q4_bytes;
+    const double q4_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_q4).count();
+    std::fprintf(stderr, "[nemochonk] synthesized q4_0 MTP draft_output (%.0f MiB in %.2f s)\n",
+                 q4_bytes / 1048576.0, q4_s);
+    return true;
+}
+
+bool safe_upload_pieces(const std::vector<UploadPiece> & pieces,
+                        size_t & bytes_added,
+                        std::string & error,
+                        const char * label) {
+    if (pieces.empty()) return true;
+    bool ok = false;
+    try {
+        bytes_added += upload_pieces(pieces, 0, &ok);
+    } catch (const std::exception & e) {
+        error = std::string(label) + ": " + e.what();
+        return false;
+    } catch (...) {
+        error = std::string(label) + ": unexpected upload exception";
+        return false;
+    }
+    if (!ok) {
+        error = std::string(label) + " failed";
+        return false;
+    }
+    return true;
+}
+
+bool upload_tp_slices_common(const std::vector<NemoChonkKeptTpTarget> & tp_slices,
+                             const std::vector<GgufMmap> & mmaps,
+                             bool upload_expert,
+                             size_t & bytes_added,
+                             std::string & error) {
+    if (tp_slices.empty()) return true;
+    struct TpChunkTask {
+        size_t slice_idx;
+        int64_t e0;
+        int64_t cnt;
+    };
+    constexpr int64_t kChunkExperts = 64;
+    std::vector<TpChunkTask> tasks;
+    std::vector<UploadPiece> flat_2d_pieces;
+    for (size_t si = 0; si < tp_slices.size(); ++si) {
+        const NemoChonkKeptTpTarget & ts = tp_slices[si];
+        const GgufMmap & mmap = mmaps[ts.shard];
+        if (!gguf_tensor_in_file(ts.data_offset, ts.tensor_offset,
+                                 ts.file_size, mmap.size()) ||
+            ts.file_size != ggml_nbytes(ts.src_meta)) {
+            error = gguf_bounds_error("nemochonk TP", ts.src_meta->name,
+                                      ggml_type_name(ts.src_meta->type),
+                                      ts.data_offset, ts.tensor_offset,
+                                      ts.file_size, mmap.size());
+            return false;
+        }
+        const uint8_t * src_base =
+            static_cast<const uint8_t *>(mmap.data()) + ts.data_offset + ts.tensor_offset;
+        const int64_t n_exp = ts.src_meta->ne[2];
+        if (ts.is_up && n_exp == 1) {
+            const size_t tgt_b = ggml_nbytes(ts.dst_target);
+            const size_t exp_b = ggml_nbytes(ts.dst_expert);
+            if (tgt_b + exp_b != ts.file_size) {
+                error = "TP 2D ne[1] slice size mismatch";
+                return false;
+            }
+            append_upload_pieces(flat_2d_pieces, ts.dst_target, src_base, tgt_b);
+            if (upload_expert) {
+                append_upload_pieces(flat_2d_pieces, ts.dst_expert, src_base + tgt_b, exp_b);
+            }
+        } else {
+            if (!ts.is_up) {
+                const size_t src_row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
+                const size_t tgt_row_b = ggml_row_size(ts.dst_target->type, ts.dst_target->ne[0]);
+                const size_t exp_row_b = ggml_row_size(ts.dst_expert->type, ts.dst_expert->ne[0]);
+                if (tgt_row_b + exp_row_b != src_row_b) {
+                    error = "TP ffn_down_exps row size mismatch";
+                    return false;
+                }
+            }
+            for (int64_t e0 = 0; e0 < n_exp; e0 += kChunkExperts) {
+                tasks.push_back({si, e0, std::min(kChunkExperts, n_exp - e0)});
+            }
+        }
+    }
+    if (!safe_upload_pieces(flat_2d_pieces, bytes_added, error, "TP 2D ne[1] slice upload")) {
+        return false;
+    }
+    if (!tasks.empty()) {
+        const size_t n_workers = std::min<size_t>(
+            (size_t) std::max(1, std::min(8, upload_threads())), tasks.size());
+        std::atomic<size_t> next_task{0};
+        std::atomic<size_t> total_tp_bytes{0};
+        std::atomic<bool> failed{false};
+        std::mutex mu_target, mu_expert, mu_err;
+        std::string worker_err;
+        auto set_worker_err = [&](const std::string & msg) {
+            failed.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(mu_err);
+            if (worker_err.empty()) worker_err = msg;
+        };
+        auto worker = [&]() {
+            try {
+                std::vector<uint8_t> buf_t, buf_e;
+                while (!failed.load(std::memory_order_acquire)) {
+                    const size_t ti = next_task.fetch_add(1, std::memory_order_relaxed);
+                    if (ti >= tasks.size()) break;
+                    const TpChunkTask & task = tasks[ti];
+                    const NemoChonkKeptTpTarget & ts = tp_slices[task.slice_idx];
+                    const GgufMmap & mmap = mmaps[ts.shard];
+                    const uint8_t * src_base =
+                        static_cast<const uint8_t *>(mmap.data()) + ts.data_offset + ts.tensor_offset;
+                    size_t tgt_off = 0, exp_off = 0;
+                    if (ts.is_up) {
+                        const size_t row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
+                        const size_t src_exp_b = (size_t) ts.src_meta->ne[1] * row_b;
+                        const size_t tgt_exp_b = (size_t) ts.dst_target->ne[1] * row_b;
+                        const size_t exp_exp_b = (size_t) ts.dst_expert->ne[1] * row_b;
+                        buf_t.resize((size_t) task.cnt * tgt_exp_b);
+                        if (upload_expert) buf_e.resize((size_t) task.cnt * exp_exp_b);
+                        for (int64_t i = 0; i < task.cnt; ++i) {
+                            const uint8_t * sp = src_base + (size_t) (task.e0 + i) * src_exp_b;
+                            std::memcpy(buf_t.data() + (size_t) i * tgt_exp_b, sp, tgt_exp_b);
+                            if (upload_expert) {
+                                std::memcpy(buf_e.data() + (size_t) i * exp_exp_b, sp + tgt_exp_b, exp_exp_b);
+                            }
+                        }
+                        tgt_off = (size_t) task.e0 * tgt_exp_b;
+                        exp_off = (size_t) task.e0 * exp_exp_b;
+                    } else {
+                        const int64_t dim = ts.src_meta->ne[1];
+                        const size_t src_row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
+                        const size_t tgt_row_b = ggml_row_size(ts.dst_target->type, ts.dst_target->ne[0]);
+                        const size_t exp_row_b = ggml_row_size(ts.dst_expert->type, ts.dst_expert->ne[0]);
+                        const size_t tgt_exp_b = (size_t) dim * tgt_row_b;
+                        const size_t exp_exp_b = (size_t) dim * exp_row_b;
+                        buf_t.resize((size_t) task.cnt * tgt_exp_b);
+                        if (upload_expert) buf_e.resize((size_t) task.cnt * exp_exp_b);
+                        const int64_t rows_total = task.cnt * dim;
+                        const uint8_t * chunk_src = src_base + (size_t) (task.e0 * dim) * src_row_b;
+                        for (int64_t r = 0; r < rows_total; ++r) {
+                            const uint8_t * sp = chunk_src + (size_t) r * src_row_b;
+                            std::memcpy(buf_t.data() + (size_t) r * tgt_row_b, sp, tgt_row_b);
+                            if (upload_expert) {
+                                std::memcpy(buf_e.data() + (size_t) r * exp_row_b, sp + tgt_row_b, exp_row_b);
+                            }
+                        }
+                        tgt_off = (size_t) task.e0 * tgt_exp_b;
+                        exp_off = (size_t) task.e0 * exp_exp_b;
+                    }
+                    if (!upload_expert) {
+                        std::lock_guard<std::mutex> lk(mu_target);
+                        ggml_backend_tensor_set(ts.dst_target, buf_t.data(), tgt_off, buf_t.size());
+                        total_tp_bytes.fetch_add(buf_t.size(), std::memory_order_relaxed);
+                    } else if ((ti & 1) == 0) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_target);
+                            ggml_backend_tensor_set(ts.dst_target, buf_t.data(), tgt_off, buf_t.size());
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mu_expert);
+                            ggml_backend_tensor_set(ts.dst_expert, buf_e.data(), exp_off, buf_e.size());
+                        }
+                        total_tp_bytes.fetch_add(buf_t.size() + buf_e.size(), std::memory_order_relaxed);
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_expert);
+                            ggml_backend_tensor_set(ts.dst_expert, buf_e.data(), exp_off, buf_e.size());
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(mu_target);
+                            ggml_backend_tensor_set(ts.dst_target, buf_t.data(), tgt_off, buf_t.size());
+                        }
+                        total_tp_bytes.fetch_add(buf_t.size() + buf_e.size(), std::memory_order_relaxed);
+                    }
+                }
+            } catch (const std::exception & e) {
+                set_worker_err(std::string("TP slice upload failed: ") + e.what());
+            } catch (...) {
+                set_worker_err("TP slice upload failed");
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(n_workers);
+        struct JoinAll {
+            std::vector<std::thread> & ts;
+            ~JoinAll() { for (std::thread & th : ts) if (th.joinable()) th.join(); }
+        } joiner{threads};
+        try {
+            for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker);
+        } catch (const std::exception & e) {
+            set_worker_err(std::string("TP slice worker launch failed: ") + e.what());
+        } catch (...) {
+            set_worker_err("TP slice worker launch failed");
+        }
+        for (std::thread & th : threads) if (th.joinable()) th.join();
+        if (failed.load(std::memory_order_acquire)) {
+            error = worker_err.empty() ? "TP slice upload failed" : worker_err;
+            return false;
+        }
+        bytes_added += total_tp_bytes.load(std::memory_order_relaxed);
+    }
+    return true;
+}
+
+bool upload_hot_ep_set(ggml_backend_t backend,
+                       NemoChonkWeights & out,
+                       const std::vector<NemoChonkKeptHotSeed> & hot_seeds,
+                       const std::vector<GgufMmap> & mmaps,
+                       uint64_t hot_budget,
+                       int fixed_slots,
+                       bool required,
+                       size_t & bytes_added,
+                       std::string & error) {
+    auto hot = std::make_shared<NemochonkHotSet>();
+    if (!hot->init(backend, out, hot_budget, fixed_slots)) {
+        if (required) {
+            error = "hot-expert EP init failed (fixed_slots=" + std::to_string(fixed_slots) + ")";
+            return false;
+        }
+        std::fprintf(stderr, "[nemochonk] hot-expert EP init skipped (insufficient target budget %.2f GiB)\n",
+                     hot_budget / 1073741824.0);
+        return true;
+    }
+    std::vector<UploadPiece> hot_pieces;
+    for (const NemoChonkKeptHotSeed & hs : hot_seeds) {
+        ggml_tensor * dst = hs.is_up ? hot->up[(size_t) hs.layer] : hot->down[(size_t) hs.layer];
+        if (!dst) continue;
+        const GgufMmap & mmap = mmaps[hs.shard];
+        const size_t copy_bytes = ggml_nbytes(dst);
+        if (copy_bytes > hs.file_size ||
+            !gguf_tensor_in_file(hs.data_offset, hs.tensor_offset, copy_bytes, mmap.size())) {
+            error = "hot-expert EP seed slice out of GGUF bounds";
+            return false;
+        }
+        append_upload_pieces(hot_pieces, dst,
+            static_cast<const uint8_t *>(mmap.data()) + hs.data_offset + hs.tensor_offset,
+            copy_bytes);
+    }
+    if (!safe_upload_pieces(hot_pieces, bytes_added, error, "hot-expert EP initial upload")) {
+        return false;
+    }
+    for (int il = 0; il < out.n_layer; ++il) {
+        if (!hot->up[(size_t) il]) continue;
+        for (int s = 0; s < hot->slots; ++s) {
+            hot->seed_slot(il, s, s);
+        }
+    }
+    hot->start(backend);
+    out.hot = std::move(hot);
+    return true;
+}
+
+bool kept_shards_match(const std::string & path,
+                       const NemoChonkKeptTargetPlan & kt) {
+    if (!kt.valid || kt.shard_paths.empty() ||
+        kt.shard_paths.size() != kt.shard_identities.size()) {
+        return false;
+    }
+    std::vector<std::string> expected_paths = discover_shard_paths(path);
+    if (kt.shard_paths.size() == expected_paths.size() + 1) {
+        std::string sidecar_path, sidecar_err;
+        if (!find_mtp_sidecar(path, expected_paths, sidecar_path, sidecar_err) ||
+            sidecar_path.empty()) {
+            return false;
+        }
+        expected_paths.push_back(std::move(sidecar_path));
+    }
+    if (expected_paths != kt.shard_paths) return false;
+    for (size_t s = 0; s < kt.shard_paths.size(); ++s) {
+        FileIdentity cur_id;
+        if (!query_file_identity(kt.shard_paths[s], cur_id) ||
+            cur_id != kt.shard_identities[s]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 bool load_nemochonk_model(const std::string & path,
@@ -337,12 +676,140 @@ bool load_nemochonk_model(const std::string & path,
                           ggml_backend_t expert_backend,
                           int max_ctx,
                           NemoChonkWeights & out,
-                          bool caches_already_allocated) {
+                          bool caches_already_allocated,
+                          int num_slots,
+                          size_t target_pflash_reserve_bytes,
+                          size_t expert_pflash_reserve_bytes,
+                          NemoChonkPlacementPlan * plan) {
     const auto t_load_begin = std::chrono::steady_clock::now();
-    free_nemochonk_weights(out);
+    const int target_device = backend && ggml_backend_is_cuda(backend)
+        ? ggml_backend_cuda_get_device_id(backend) : -1;
+    const int expert_device = expert_backend && ggml_backend_is_cuda(expert_backend)
+        ? ggml_backend_cuda_get_device_id(expert_backend) : -1;
+
+    // Fast target-only reload: when expert_buf was retained across a
+    // target-only release, rebind and upload only target tensors using the
+    // retained descriptor contexts and in-RAM token_embd_owned.
+    if (out.kept_expert_buf != nullptr && out.kept_target_plan.valid) {
+        const NemoChonkKeptTargetPlan & kt = out.kept_target_plan;
+        if (out.backend == backend && out.expert_backend == expert_backend &&
+            kept_shards_match(path, kt)) {
+            auto fast_fail = [&](const std::string & msg) -> bool {
+                set_last_error("nemochonk: " + msg);
+                free_nemochonk_weights(out, /*keep_experts=*/false);
+                return false;
+            };
+            out.expert_buf = out.kept_expert_buf;
+            out.kept_expert_buf = nullptr;
+            out.buf = alloc_backend_buffer_with_kfd_retry(backend, kt.target_alloc_size, target_device);
+            if (!out.buf) {
+                return fast_fail("target weight buffer reload failed (" +
+                                 std::to_string(kt.target_alloc_size) + " bytes)");
+            }
+            ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            char * base_t = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
+            for (const NemoChonkKeptTargetTensor & tt : kt.target_tensors) {
+                if (ggml_backend_tensor_alloc(out.buf, tt.tensor, base_t + tt.buffer_offset) != GGML_STATUS_SUCCESS) {
+                    return fast_fail(std::string("target weight tensor reload failed: ") + tt.tensor->name);
+                }
+            }
+            for (const auto & fa : kt.fused_allocs) {
+                if (ggml_backend_tensor_alloc(out.buf, fa.first, base_t + fa.second) != GGML_STATUS_SUCCESS) {
+                    return fast_fail(std::string("fused weight tensor reload failed: ") + fa.first->name);
+                }
+            }
+            for (const NemoChonkKeptTpTarget & ts : kt.tp_targets) {
+                if (ggml_backend_tensor_alloc(out.buf, ts.dst_target, base_t + ts.target_offset) != GGML_STATUS_SUCCESS) {
+                    return fast_fail(std::string("TP target tensor reload failed: ") + ts.src_meta->name);
+                }
+            }
+            std::vector<GgufMmap> mmaps(kt.shard_paths.size());
+            for (size_t s = 0; s < kt.shard_paths.size(); ++s) {
+                std::string mmap_error;
+                if (!mmaps[s].open(kt.shard_paths[s], mmap_error)) {
+                    return fast_fail(mmap_error);
+                }
+                if (mmaps[s].identity() != kt.shard_identities[s]) {
+                    return fast_fail("shard file changed during target-only reload: " + kt.shard_paths[s]);
+                }
+            }
+            const auto t_up0 = std::chrono::steady_clock::now();
+            std::vector<UploadPiece> pieces;
+            for (const NemoChonkKeptFusedSrc & fs : kt.fused_srcs) {
+                const GgufMmap & mmap = mmaps[fs.shard];
+                if (!gguf_tensor_in_file(fs.data_offset, fs.tensor_offset, fs.file_size, mmap.size())) {
+                    return fast_fail("fused source tensor out of GGUF bounds during reload");
+                }
+                const uint8_t * ptr = static_cast<const uint8_t *>(mmap.data()) +
+                                      fs.data_offset + fs.tensor_offset;
+                const size_t piece = (size_t) 64 << 20;
+                for (size_t pos = 0; pos < fs.file_size; pos += piece) {
+                    const size_t n = std::min(piece, fs.file_size - pos);
+                    pieces.push_back({fs.fused, ptr + pos, fs.fused_offset + pos, n});
+                }
+            }
+            for (const NemoChonkKeptTargetTensor & tt : kt.target_tensors) {
+                const GgufMmap & mmap = mmaps[tt.shard];
+                if (!gguf_tensor_in_file(tt.data_offset, tt.tensor_offset, tt.file_size, mmap.size()) ||
+                    tt.file_size != ggml_nbytes(tt.tensor)) {
+                    return fast_fail(gguf_bounds_error("nemochonk reload", tt.tensor->name,
+                                                       ggml_type_name(tt.tensor->type),
+                                                       tt.data_offset, tt.tensor_offset,
+                                                       tt.file_size, mmap.size()));
+                }
+                append_upload_pieces(pieces, tt.tensor,
+                    static_cast<const uint8_t *>(mmap.data()) + tt.data_offset + tt.tensor_offset,
+                    tt.file_size);
+            }
+            size_t bytes = 0;
+            std::string helper_err;
+            if (!safe_upload_pieces(pieces, bytes, helper_err, "target weight reload upload")) {
+                return fast_fail(helper_err);
+            }
+            if (kt.has_synth_draft_q4 && out.mtp.draft_output) {
+                if (!upload_synth_draft_q4(out, mmaps, kt.output_src_info.shard,
+                                           kt.output_src_info.data_offset,
+                                           kt.output_src_info.tensor_offset,
+                                           kt.output_src_info.file_size, bytes, helper_err)) {
+                    return fast_fail(helper_err);
+                }
+            }
+            if (!upload_tp_slices_common(kt.tp_targets, mmaps, /*upload_expert=*/false, bytes, helper_err)) {
+                return fast_fail(helper_err);
+            }
+            if (out.expert_mode == NemoChonkExpertMode::DynamicHotEP && kt.ep_slots > 0) {
+                if (!upload_hot_ep_set(backend, out, kt.hot_seeds, mmaps, 0, kt.ep_slots,
+                                       /*required=*/true, bytes, helper_err)) {
+                    return fast_fail(helper_err);
+                }
+            }
+            if (kt.has_tok_embd_gpu && out.tok_embd_gpu) {
+                if (out.embedder.tok_embd_owned.size() != ggml_nbytes(out.tok_embd_gpu)) {
+                    return fast_fail("retained host token_embd size mismatch during reload");
+                }
+                std::vector<UploadPiece> emb_pieces;
+                append_upload_pieces(emb_pieces, out.tok_embd_gpu,
+                                     out.embedder.tok_embd_owned.data(),
+                                     out.embedder.tok_embd_owned.size());
+                if (!safe_upload_pieces(emb_pieces, bytes, helper_err, "GPU token_embd reload upload")) {
+                    return fast_fail(helper_err);
+                }
+            }
+            const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_up0).count();
+            std::fprintf(stderr,
+                "[nemochonk] target-only reload: %.2f GiB uploaded in %.2f s (%.2f GB/s), kept %.2f GiB experts\n",
+                bytes / 1073741824.0, up_s, up_s > 0 ? bytes / up_s / 1e9 : 0.0,
+                kt.expert_size / 1073741824.0);
+            return true;
+        }
+        std::fprintf(stderr, "[nemochonk] shard file identity changed on disk; falling back to full reload\n");
+    }
+
+    free_nemochonk_weights(out, /*keep_experts=*/false);
     out.backend = backend;
     out.expert_backend = expert_backend;
     out.expert_split = expert_backend != nullptr;
+    const bool replaying = (plan != nullptr && plan->valid);
 
     const std::vector<std::string> shard_paths = discover_shard_paths(path);
     std::vector<ShardSource> shards;
@@ -943,6 +1410,29 @@ bool load_nemochonk_model(const std::string & path,
 
     // Decide which MoE layers' routed expert stacks live on the target device.
     const int n_blocks_total = (int) n_layer + (out.mtp.present ? 1 : 0);
+    if (replaying) {
+        if (!plan->shard_paths.empty()) {
+            if (plan->shard_paths.size() != shards.size() ||
+                plan->shard_identities.size() != shards.size()) {
+                return fail("frozen placement plan shard count does not match files on disk");
+            }
+            for (size_t s = 0; s < shards.size(); ++s) {
+                FileIdentity cur_id;
+                if (shards[s].path != plan->shard_paths[s] ||
+                    !query_file_identity(shards[s].path, cur_id) ||
+                    cur_id != plan->shard_identities[s]) {
+                    return fail("shard file changed on disk; cannot replay frozen placement plan");
+                }
+            }
+        }
+        if (plan->n_layer != (int) n_layer || plan->mtp_present != out.mtp.present ||
+            plan->layer_on_target.size() != (size_t) n_blocks_total ||
+            plan->tp_ff_target.size() != (size_t) n_blocks_total ||
+            plan->tp_ff_expert.size() != (size_t) n_blocks_total ||
+            plan->ff_exp_prefill_target.size() != (size_t) n_blocks_total) {
+            return fail("frozen placement plan does not match model geometry");
+        }
+    }
     std::vector<size_t> layer_expert_bytes((size_t) n_blocks_total, 0);
     size_t dense_bytes_est = 0;
     for (const PendingTensor & p : pending) {
@@ -984,17 +1474,17 @@ bool load_nemochonk_model(const std::string & path,
             ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
             : 0) +
         rollback_bytes_one;
-    // Two concurrent serving slots each own a cache. When reloading during
+    const int slots = std::clamp(num_slots, 1, 2);
+    // Each concurrent serving slot owns a cache. When reloading during
     // unpark(), those caches are already allocated on `backend` so target_free
     // already reflects them.
-    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * 2;
+    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * (size_t) slots;
     // Placement knobs (defaults are the fast/safe automatic config):
     //   NEMOCHONK_TARGET_EXPERT_LAYERS=N  place the first N MoE layers' routed
     //                                    expert stacks on the target (0 = none)
     //   NEMOCHONK_TARGET_RESERVE_MB=N    target memory kept free for caches +
     //                                    graph workspace when auto-sizing
     //                                    (default: the device's headroom)
-    const int target_device = ggml_backend_cuda_get_device_id(backend);
     size_t reserve_bytes = nemochonk_device_headroom_bytes(target_device);
     if (const char * r = std::getenv("NEMOCHONK_TARGET_RESERVE_MB")) {
         if (r[0]) {
@@ -1003,6 +1493,7 @@ bool load_nemochonk_model(const std::string & path,
             if (end != r && *end == '\0' && v >= 0) reserve_bytes = (size_t) v << 20;
         }
     }
+    reserve_bytes += target_pflash_reserve_bytes;
     size_t target_free = 0, target_total = 0;
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
         ggml_backend_dev_memory(target_dev, &target_free, &target_total);
@@ -1024,9 +1515,16 @@ bool load_nemochonk_model(const std::string & path,
         : 0;
     const size_t required_without_opt =
         dense_bytes_est + cache_bytes + reserve_bytes + (expert_backend ? 0 : total_expert_bytes);
-    const bool synth_draft_q4 =
-        synth_draft_q4_bytes > 0 && target_free > 0 &&
-        (long long) target_free >= (long long) (required_without_opt + synth_draft_q4_bytes + ((size_t) 512 << 20));
+    const bool synth_draft_q4_eligible =
+        (out.output != nullptr && out.output->type == GGML_TYPE_Q8_0 &&
+         (out.n_embd % 32) == 0 && out.n_vocab >= 4096);
+    if (replaying && plan->synth_draft_q4 && !synth_draft_q4_eligible) {
+        return fail("frozen placement plan requires Q8_0 output.weight for synth_draft_q4");
+    }
+    const bool synth_draft_q4 = replaying
+        ? plan->synth_draft_q4
+        : (synth_draft_q4_bytes > 0 && target_free > 0 &&
+           (long long) target_free >= (long long) (required_without_opt + synth_draft_q4_bytes + ((size_t) 512 << 20)));
     if (synth_draft_q4) dense_bytes_est += synth_draft_q4_bytes;
     const long long target_budget = (long long) target_free - (long long) dense_bytes_est -
                                     (long long) cache_bytes - (long long) reserve_bytes;
@@ -1036,14 +1534,105 @@ bool load_nemochonk_model(const std::string & path,
         if (out.layers[il].ffn_kind == NemoChonkFfnKind::Moe) moe_layers.push_back(il);
     }
     if (out.mtp.present) moe_layers.push_back(out.n_layer);
-    out.expert_mode = parse_nemochonk_expert_mode(expert_backend != nullptr);
+    out.expert_mode = replaying ? plan->expert_mode : parse_nemochonk_expert_mode(expert_backend != nullptr);
 
     std::vector<bool> layer_on_target((size_t) n_blocks_total, false);
     std::vector<int> tp_ff_target((size_t) n_blocks_total, 0);
     std::vector<int> tp_ff_expert((size_t) n_blocks_total, 0);
     std::vector<bool> layer_is_tp((size_t) n_blocks_total, false);
 
-    if (!expert_backend) {
+    auto ensure_tp_ctx = [&]() -> bool {
+        if (out.tp_ctx) return true;
+        ggml_init_params tip{};
+        tip.mem_size = ggml_tensor_overhead() * (size_t) (8 * n_layer + 32) + 8192;
+        tip.no_alloc = true;
+        out.tp_ctx = ggml_init(tip);
+        return out.tp_ctx != nullptr;
+    };
+
+    auto build_tp_tensors = [&](int il, int ft, int fe) -> bool {
+        if (il < 0 || il >= out.n_layer || ft <= 0 || fe <= 0) return false;
+        NemoChonkLayer & L = out.layers[(size_t) il];
+        if (L.ffn_kind != NemoChonkFfnKind::Moe || !L.ffn_up_exps || !L.ffn_down_exps ||
+            ft + fe != (int) L.ffn_up_exps->ne[1] || ft + fe != (int) L.ffn_down_exps->ne[0]) {
+            return false;
+        }
+        if (!ensure_tp_ctx()) return false;
+        L.ff_exp_target = ft;
+        L.ff_exp_expert = fe;
+        char tname[96];
+        L.ffn_up_exps_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
+                                                  L.ffn_up_exps->ne[0], ft, L.ffn_up_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.target", il);
+        ggml_set_name(L.ffn_up_exps_target, tname);
+        L.ffn_up_exps_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
+                                                  L.ffn_up_exps->ne[0], fe, L.ffn_up_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.expert", il);
+        ggml_set_name(L.ffn_up_exps_expert, tname);
+        L.ffn_down_exps_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
+                                                    ft, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.target", il);
+        ggml_set_name(L.ffn_down_exps_target, tname);
+        L.ffn_down_exps_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
+                                                    fe, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.expert", il);
+        ggml_set_name(L.ffn_down_exps_expert, tname);
+        return true;
+    };
+
+    auto build_prefill_tp_tensors = [&](int il, int ft, int fe) -> bool {
+        if (il < 0 || il >= out.n_layer || ft <= 0 || fe <= 0) return false;
+        NemoChonkLayer & L = out.layers[(size_t) il];
+        if (L.ffn_kind != NemoChonkFfnKind::Moe || !L.ffn_up_exps || !L.ffn_down_exps ||
+            ft + fe != (int) L.ffn_up_exps->ne[1] || ft + fe != (int) L.ffn_down_exps->ne[0]) {
+            return false;
+        }
+        if (!ensure_tp_ctx()) return false;
+        L.ff_exp_prefill_target = ft;
+        char tname[96];
+        L.ffn_up_exps_prefill_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
+                                                          L.ffn_up_exps->ne[0], ft, L.ffn_up_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.pf_target", il);
+        ggml_set_name(L.ffn_up_exps_prefill_target, tname);
+        L.ffn_up_exps_prefill_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
+                                                          L.ffn_up_exps->ne[0], fe, L.ffn_up_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.pf_expert", il);
+        ggml_set_name(L.ffn_up_exps_prefill_expert, tname);
+        L.ffn_down_exps_prefill_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
+                                                            ft, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.pf_target", il);
+        ggml_set_name(L.ffn_down_exps_prefill_target, tname);
+        L.ffn_down_exps_prefill_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
+                                                            fe, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
+        std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.pf_expert", il);
+        ggml_set_name(L.ffn_down_exps_prefill_expert, tname);
+        return true;
+    };
+
+    if (replaying) {
+        for (int il = 0; il < n_blocks_total; ++il) {
+            layer_on_target[(size_t) il] = plan->layer_on_target[(size_t) il] != 0;
+            tp_ff_target[(size_t) il] = plan->tp_ff_target[(size_t) il];
+            tp_ff_expert[(size_t) il] = plan->tp_ff_expert[(size_t) il];
+            if (il < out.n_layer) {
+                if (tp_ff_target[(size_t) il] < 0 || tp_ff_expert[(size_t) il] < 0) {
+                    return fail("frozen TP expert split has negative width");
+                }
+                if (tp_ff_target[(size_t) il] > 0 && tp_ff_expert[(size_t) il] > 0) {
+                    layer_is_tp[(size_t) il] = true;
+                    if (!build_tp_tensors(il, tp_ff_target[(size_t) il], tp_ff_expert[(size_t) il])) {
+                        return fail("frozen TP expert split does not match model geometry");
+                    }
+                } else if (tp_ff_target[(size_t) il] > 0 || tp_ff_expert[(size_t) il] > 0) {
+                    const NemoChonkLayer & L = out.layers[(size_t) il];
+                    if (L.ffn_kind != NemoChonkFfnKind::Moe || !L.ffn_up_exps ||
+                        tp_ff_target[(size_t) il] + tp_ff_expert[(size_t) il] != (int) L.ffn_up_exps->ne[1]) {
+                        return fail("frozen whole-layer expert width does not match model geometry");
+                    }
+                }
+            }
+        }
+    } else if (!expert_backend) {
         for (int il : moe_layers) layer_on_target[il] = true;
     } else if (out.expert_mode == NemoChonkExpertMode::AsymmetricTP) {
         // Compute overlapping dense weight bytes per MoE layer (attention/GDN +
@@ -1188,28 +1777,9 @@ bool load_nemochonk_model(const std::string & path,
             }
             for (int il : moe_layers) {
                 if (!layer_is_tp[il]) continue;
-                NemoChonkLayer & L = out.layers[(size_t) il];
-                const int ft = tp_ff_target[il];
-                const int fe = tp_ff_expert[il];
-                L.ff_exp_target = ft;
-                L.ff_exp_expert = fe;
-                char tname[96];
-                L.ffn_up_exps_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
-                                                          L.ffn_up_exps->ne[0], ft, L.ffn_up_exps->ne[2]);
-                std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.target", il);
-                ggml_set_name(L.ffn_up_exps_target, tname);
-                L.ffn_up_exps_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
-                                                          L.ffn_up_exps->ne[0], fe, L.ffn_up_exps->ne[2]);
-                std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.expert", il);
-                ggml_set_name(L.ffn_up_exps_expert, tname);
-                L.ffn_down_exps_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
-                                                            ft, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
-                std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.target", il);
-                ggml_set_name(L.ffn_down_exps_target, tname);
-                L.ffn_down_exps_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
-                                                            fe, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
-                std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.expert", il);
-                ggml_set_name(L.ffn_down_exps_expert, tname);
+                if (!build_tp_tensors(il, tp_ff_target[il], tp_ff_expert[il])) {
+                    return fail("TP expert metadata allocation failed");
+                }
             }
         }
         std::fprintf(stderr,
@@ -1256,15 +1826,6 @@ bool load_nemochonk_model(const std::string & path,
         else out.mtp.layer.expert_on_target = layer_on_target[il];
     }
 
-    auto ensure_tp_ctx = [&]() -> bool {
-        if (out.tp_ctx) return true;
-        ggml_init_params tip{};
-        tip.mem_size = ggml_tensor_overhead() * (size_t) (8 * n_layer + 32) + 8192;
-        tip.no_alloc = true;
-        out.tp_ctx = ggml_init(tip);
-        return out.tp_ctx != nullptr;
-    };
-
     // Dual-Mode Prefill TP: for pure-expert decode layers (e.g. Q4_K GDN layers
     // where decode puts 0 experts on target), mirror a balanced TP split used
     // ONLY for prompt chunks (T > NEMOCHONK_MTP_MAX_VERIFY) when both target
@@ -1275,7 +1836,21 @@ bool load_nemochonk_model(const std::string & path,
         expert_backend != nullptr &&
         out.expert_mode == NemoChonkExpertMode::AsymmetricTP &&
         parse_env_int_or("NEMOCHONK_PREFILL_TP", 1) != 0;
-    if (opt_prefill_tp) {
+    if (replaying) {
+        for (int il = 0; il < out.n_layer; ++il) {
+            const int ft = plan->ff_exp_prefill_target[(size_t) il];
+            if (ft <= 0) continue;
+            const NemoChonkLayer & L = out.layers[(size_t) il];
+            if (!L.ffn_up_exps || !L.ffn_down_exps) {
+                return fail("frozen prefill TP plan references a non-MoE layer");
+            }
+            const int fe = (int) L.ffn_up_exps->ne[1] - ft;
+            if (!build_prefill_tp_tensors(il, ft, fe)) {
+                return fail("frozen prefill TP split does not match model geometry");
+            }
+            ++n_prefill_tp;
+        }
+    } else if (opt_prefill_tp) {
         std::vector<int> pure_expert_layers;
         size_t pure_expert_bytes = 0;
         size_t decode_tp_target_bytes = 0;
@@ -1305,7 +1880,7 @@ bool load_nemochonk_model(const std::string & path,
         constexpr size_t kTargetPrefillHeadroom = (size_t) 5500 << 20;
         constexpr size_t kExpertPrefillHeadroom = (size_t) 8 << 30;
         const long long avail_target = target_budget - (long long) decode_tp_target_bytes - (long long) kTargetPrefillHeadroom;
-        const long long avail_expert = (long long) expert_free - (long long) expert_decode_bytes - (long long) kExpertPrefillHeadroom;
+        const long long avail_expert = (long long) expert_free - (long long) expert_decode_bytes - (long long) kExpertPrefillHeadroom - (long long) expert_pflash_reserve_bytes;
         if (!pure_expert_layers.empty() && avail_target > 0 && avail_expert > 0) {
             const int want_ff = parse_env_int_or("NEMOCHONK_PREFILL_TP_FF", 2560);
             int chosen_ff = 0;
@@ -1330,30 +1905,15 @@ bool load_nemochonk_model(const std::string & path,
             }
             if (chosen_ff > 0 && ensure_tp_ctx()) {
                 for (int il : pure_expert_layers) {
-                    NemoChonkLayer & L = out.layers[(size_t) il];
+                    const NemoChonkLayer & L = out.layers[(size_t) il];
                     const int ff = (int) L.ffn_up_exps->ne[1];
                     const int step = std::max(256, (int) ggml_blck_size(L.ffn_down_exps->type));
                     const int ft = (std::min(chosen_ff, ff - step) / step) * step;
                     const int fe = ff - ft;
                     if (ft <= 0 || fe <= 0 || (ff % step) != 0) continue;
-                    L.ff_exp_prefill_target = ft;
-                    char tname[96];
-                    L.ffn_up_exps_prefill_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
-                                                                      L.ffn_up_exps->ne[0], ft, L.ffn_up_exps->ne[2]);
-                    std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.pf_target", il);
-                    ggml_set_name(L.ffn_up_exps_prefill_target, tname);
-                    L.ffn_up_exps_prefill_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_up_exps->type,
-                                                                      L.ffn_up_exps->ne[0], fe, L.ffn_up_exps->ne[2]);
-                    std::snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.pf_expert", il);
-                    ggml_set_name(L.ffn_up_exps_prefill_expert, tname);
-                    L.ffn_down_exps_prefill_target = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
-                                                                        ft, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
-                    std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.pf_target", il);
-                    ggml_set_name(L.ffn_down_exps_prefill_target, tname);
-                    L.ffn_down_exps_prefill_expert = ggml_new_tensor_3d(out.tp_ctx, L.ffn_down_exps->type,
-                                                                        fe, L.ffn_down_exps->ne[1], L.ffn_down_exps->ne[2]);
-                    std::snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.pf_expert", il);
-                    ggml_set_name(L.ffn_down_exps_prefill_expert, tname);
+                    if (!build_prefill_tp_tensors(il, ft, fe)) {
+                        return fail("prefill TP metadata allocation failed");
+                    }
                     ++n_prefill_tp;
                 }
                 if (n_prefill_tp > 0) {
@@ -1380,9 +1940,15 @@ bool load_nemochonk_model(const std::string & path,
     // optionally pre-MoE (router + ffn_latent_down) onto expert_backend for
     // pure-expert layers, plus Asymmetric Dense FFN TP (blk.0,1,38,39) and
     // Vocab-Parallel LM Head TP (output.weight).
-    const bool opt_post_moe = expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_POST_MOE", 0) != 0;
-    const bool opt_router_exp = expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_ROUTER", 0) != 0;
-    const int dense_tp_ff_e = expert_backend != nullptr ? parse_env_int_or("NEMOCHONK_DENSE_TP_FF", 0) : 0;
+    const bool opt_post_moe = replaying
+        ? plan->opt_post_moe
+        : (expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_POST_MOE", 0) != 0);
+    const bool opt_router_exp = replaying
+        ? plan->opt_router_exp
+        : (expert_backend != nullptr && parse_env_int_or("NEMOCHONK_EXPERT_ROUTER", 0) != 0);
+    const int dense_tp_ff_e = replaying
+        ? plan->dense_tp_ff_e
+        : (expert_backend != nullptr ? parse_env_int_or("NEMOCHONK_DENSE_TP_FF", 0) : 0);
     bool has_mxfp4_moe = false;
     for (int il : moe_layers) {
         if (il < out.n_layer && out.layers[(size_t) il].ffn_up_exps &&
@@ -1392,9 +1958,10 @@ bool load_nemochonk_model(const std::string & path,
         }
     }
     const int default_lmhead_pct = (has_mxfp4_moe && out.mtp.present) ? 25 : 29;
-    int lmhead_tp_pct = (expert_backend != nullptr && (!out.mtp.present || out.mtp.draft_output != nullptr))
-        ? std::clamp(parse_env_int_or("NEMOCHONK_LMHEAD_TP_PCT", default_lmhead_pct), 0, 60) : 0;
-    if (lmhead_tp_pct > 0 && expert_backend && out.output && out.n_vocab >= 512) {
+    int lmhead_tp_pct = replaying ? 0
+        : ((expert_backend != nullptr && (!out.mtp.present || out.mtp.draft_output != nullptr))
+            ? std::clamp(parse_env_int_or("NEMOCHONK_LMHEAD_TP_PCT", default_lmhead_pct), 0, 60) : 0);
+    if (!replaying && lmhead_tp_pct > 0 && expert_backend && out.output && out.n_vocab >= 512) {
         size_t exp_free_chk = 0, exp_total_chk = 0;
         if (ggml_backend_dev_t exp_dev = ggml_backend_get_device(expert_backend)) {
             ggml_backend_dev_memory(exp_dev, &exp_free_chk, &exp_total_chk);
@@ -1422,7 +1989,7 @@ bool load_nemochonk_model(const std::string & path,
         const size_t lm_exp_est = ve_est > 0
             ? ggml_row_size(out.output->type, out.output->ne[0]) * (size_t) ve_est : 0;
         if (exp_free_chk == 0 ||
-            (long long) exp_free_chk < (long long) (exp_committed_est + lm_exp_est + ((size_t) 1 << 30))) {
+            (long long) exp_free_chk < (long long) (exp_committed_est + lm_exp_est + expert_pflash_reserve_bytes + ((size_t) 1 << 30))) {
             lmhead_tp_pct = 0;
         }
     }
@@ -1478,7 +2045,21 @@ bool load_nemochonk_model(const std::string & path,
         }
     }
 
-    if (lmhead_tp_pct > 0 && out.output && out.n_vocab >= 512) {
+    if (replaying) {
+        if (plan->vocab_expert > 0 || plan->vocab_target > 0) {
+            if (!out.output || plan->vocab_expert <= 0 || plan->vocab_target <= 0 ||
+                plan->vocab_target + plan->vocab_expert != out.n_vocab) {
+                return fail("frozen LM head TP split does not match model vocab size");
+            }
+            if (!ensure_tp_ctx()) return fail("LM head TP metadata allocation failed");
+            out.vocab_target = plan->vocab_target;
+            out.vocab_expert = plan->vocab_expert;
+            out.output_target = ggml_new_tensor_2d(out.tp_ctx, out.output->type, out.output->ne[0], plan->vocab_target);
+            ggml_set_name(out.output_target, "output.target");
+            out.output_expert = ggml_new_tensor_2d(out.tp_ctx, out.output->type, out.output->ne[0], plan->vocab_expert);
+            ggml_set_name(out.output_expert, "output.expert");
+        }
+    } else if (lmhead_tp_pct > 0 && out.output && out.n_vocab >= 512) {
         const int ve = (((int) ((int64_t) out.n_vocab * lmhead_tp_pct / 100)) / 256) * 256;
         const int vt = out.n_vocab - ve;
         if (ve > 0 && vt > 0) {
@@ -1503,29 +2084,9 @@ bool load_nemochonk_model(const std::string & path,
         if (layer < out.n_layer) return out.layers[layer].expert_on_target;
         return out.mtp.layer.expert_on_target;
     };
-    struct PendingTpSlice {
-        int layer = -1;
-        bool is_up = false;
-        ggml_tensor * src_meta = nullptr;
-        ggml_tensor * dst_target = nullptr;
-        ggml_tensor * dst_expert = nullptr;
-        size_t target_offset = 0;
-        size_t expert_offset = 0;
-        size_t data_offset = 0;
-        size_t tensor_offset = 0;
-        size_t file_size = 0;
-        size_t shard = 0;
-    };
-    struct PendingHotSeed {
-        int layer = -1;
-        bool is_up = false;
-        size_t data_offset = 0;
-        size_t tensor_offset = 0;
-        size_t file_size = 0;
-        size_t shard = 0;
-    };
-    std::vector<PendingTpSlice> tp_slices;
-    std::vector<PendingHotSeed> hot_seeds;
+    std::vector<NemoChonkKeptTpTarget> tp_slices;
+    std::vector<size_t> tp_expert_offsets;
+    std::vector<NemoChonkKeptHotSeed> hot_seeds;
 
     std::vector<TensorAllocation> allocations;
     allocations.reserve(pending.size());
@@ -1549,8 +2110,19 @@ bool load_nemochonk_model(const std::string & path,
         const size_t bytes_e = ggml_backend_buft_get_alloc_size(expert_type, t_exp);
         expert_size += bytes_e;
 
-        tp_slices.push_back({layer, is_up, p.tensor, t_tgt, t_exp, off_t, off_e,
-                             p.data_offset, p.tensor_offset, p.file_size, p.shard});
+        NemoChonkKeptTpTarget ts;
+        ts.is_up = is_up;
+        ts.src_meta = p.tensor;
+        ts.dst_target = t_tgt;
+        ts.dst_expert = t_exp;
+        ts.target_offset = off_t;
+        ts.shard = p.shard;
+        ts.data_offset = p.data_offset;
+        ts.tensor_offset = p.tensor_offset;
+        ts.file_size = p.file_size;
+        (void) layer;
+        tp_slices.push_back(ts);
+        tp_expert_offsets.push_back(off_e);
     };
     PendingTensor output_src_info{};
     bool has_output_src_info = false;
@@ -1602,7 +2174,7 @@ bool load_nemochonk_model(const std::string & path,
         if (out.expert_mode == NemoChonkExpertMode::DynamicHotEP &&
             p.is_expert_stack && p.layer >= 0 && p.layer < out.n_layer && !expert_on_target(p.layer)) {
             const bool is_up = (p.tensor == out.layers[(size_t) p.layer].ffn_up_exps);
-            hot_seeds.push_back({p.layer, is_up, p.data_offset, p.tensor_offset, p.file_size, p.shard});
+            hot_seeds.push_back({p.layer, is_up, p.shard, p.data_offset, p.tensor_offset, p.file_size});
         }
         const bool on_expert = expert_backend &&
                                ((p.is_expert_stack && !expert_on_target(p.layer)) ||
@@ -1656,7 +2228,22 @@ bool load_nemochonk_model(const std::string & path,
     // Optional GPU copy of token_embd on target for zero-sync GPU-chained MTP
     // drafting, allocated only when target VRAM reports >= 2 GiB spare headroom
     // and the backend natively supports GET_ROWS on token_embd's quant type.
-    if (mtp_enabled && target_free > 0 && out.mtp.layer.expert_on_target && out.tok_embd &&
+    if (replaying) {
+        if (plan->tok_embd_gpu) {
+            if (!out.tok_embd || !ensure_tp_ctx()) {
+                return fail("GPU token_embd metadata allocation failed");
+            }
+            const size_t emb_need = ggml_backend_buft_get_alloc_size(buffer_type, out.tok_embd);
+            out.tok_embd_gpu = ggml_new_tensor_2d(out.tp_ctx, out.tok_embd->type,
+                                                  out.tok_embd->ne[0], out.tok_embd->ne[1]);
+            ggml_set_name(out.tok_embd_gpu, "token_embd.gpu");
+            const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+            allocation_size = align_up(allocation_size, alignment);
+            fused_allocs.push_back({out.tok_embd_gpu, allocation_size});
+            allocation_size += emb_need;
+            dense_alloc_size += emb_need;
+        }
+    } else if (mtp_enabled && target_free > 0 && out.mtp.layer.expert_on_target && out.tok_embd &&
         (out.tok_embd->type == GGML_TYPE_Q8_0 || out.tok_embd->type == GGML_TYPE_F16 ||
          out.tok_embd->type == GGML_TYPE_BF16)) {
         ggml_tensor probe_src = *out.tok_embd;
@@ -1713,29 +2300,72 @@ bool load_nemochonk_model(const std::string & path,
         out.extra_meta_ctxs.push_back(shards[s].meta);
     }
 
-    out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
-    if (!out.buf && out.tok_embd_gpu) {
-        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional token_embd.gpu\n");
+    auto drop_tok_embd_gpu = [&]() {
         out.tok_embd_gpu = nullptr;
         fused_allocs.resize(fused_before_emb);
         allocation_size = alloc_before_emb;
         dense_alloc_size = dense_before_emb;
-        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
-    }
-    if (!out.buf && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
-        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional q4_0 draft_output\n");
+    };
+    auto drop_synth_draft_q4 = [&]() {
         out.mtp.draft_output = nullptr;
         fused_allocs.resize(fused_before_draft);
         allocation_size = alloc_before_draft;
         dense_alloc_size = dense_before_draft;
-        out.buf = ggml_backend_alloc_buffer(backend, allocation_size);
+    };
+    const auto target_exceeds_free = [&]() -> bool {
+        return allocation_size > target_free ||
+               cache_bytes > target_free - allocation_size ||
+               reserve_bytes > target_free - allocation_size - cache_bytes;
+    };
+    if (!replaying && target_pflash_reserve_bytes > 0 && target_free > 0 && target_exceeds_free()) {
+        if (out.tok_embd_gpu) {
+            std::fprintf(stderr, "[nemochonk] target PFlash reserve tight; dropping optional token_embd.gpu\n");
+            drop_tok_embd_gpu();
+        }
+        if (target_exceeds_free() && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
+            std::fprintf(stderr, "[nemochonk] target PFlash reserve tight; dropping optional q4_0 draft_output\n");
+            drop_synth_draft_q4();
+        }
+        if (target_exceeds_free()) {
+            return fail("target weights (" + std::to_string(allocation_size) +
+                        " bytes) + caches (" + std::to_string(cache_bytes) +
+                        " bytes) + reserve including PFlash (" + std::to_string(reserve_bytes) +
+                        " bytes, pflash=" + std::to_string(target_pflash_reserve_bytes) +
+                        " bytes) exceed free target VRAM (" + std::to_string(target_free) + " bytes)");
+        }
+    }
+
+    out.buf = alloc_backend_buffer_with_kfd_retry(backend, allocation_size, target_device);
+    if (!replaying && !out.buf && out.tok_embd_gpu) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional token_embd.gpu\n");
+        drop_tok_embd_gpu();
+        out.buf = alloc_backend_buffer_with_kfd_retry(backend, allocation_size, target_device);
+    }
+    if (!replaying && !out.buf && synth_draft_q4 && out.mtp.draft_output && out.output_target == nullptr) {
+        std::fprintf(stderr, "[nemochonk] target buffer OOM; retrying without optional q4_0 draft_output\n");
+        drop_synth_draft_q4();
+        out.buf = alloc_backend_buffer_with_kfd_retry(backend, allocation_size, target_device);
     }
     if (!out.buf) return fail("target weight buffer allocation failed (" +
                               std::to_string(allocation_size) + " bytes)");
     ggml_backend_buffer_set_usage(out.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     if (expert_size > 0) {
-        out.expert_buf = ggml_backend_alloc_buffer(expert_backend, expert_size);
+        if (!replaying && expert_pflash_reserve_bytes > 0 && expert_backend != nullptr) {
+            size_t exp_free = 0, exp_total = 0;
+            if (ggml_backend_dev_t exp_dev = ggml_backend_get_device(expert_backend)) {
+                ggml_backend_dev_memory(exp_dev, &exp_free, &exp_total);
+            }
+            if (exp_free > 0 &&
+                (expert_size > exp_free || expert_pflash_reserve_bytes > exp_free - expert_size)) {
+                return fail("expert weights (" + std::to_string(expert_size) +
+                            " bytes) + PFlash reserve (" +
+                            std::to_string(expert_pflash_reserve_bytes) +
+                            " bytes) exceed free expert VRAM (" +
+                            std::to_string(exp_free) + " bytes)");
+            }
+        }
+        out.expert_buf = alloc_backend_buffer_with_kfd_retry(expert_backend, expert_size, expert_device);
         if (!out.expert_buf) {
             return fail("expert weight buffer allocation failed (" +
                         std::to_string(expert_size) + " bytes)");
@@ -1761,9 +2391,10 @@ bool load_nemochonk_model(const std::string & path,
     if (!tp_slices.empty()) {
         char * base_t = static_cast<char *>(ggml_backend_buffer_get_base(out.buf));
         char * base_e = static_cast<char *>(ggml_backend_buffer_get_base(out.expert_buf));
-        for (const PendingTpSlice & ts : tp_slices) {
+        for (size_t ti = 0; ti < tp_slices.size(); ++ti) {
+            const NemoChonkKeptTpTarget & ts = tp_slices[ti];
             if (ggml_backend_tensor_alloc(out.buf, ts.dst_target, base_t + ts.target_offset) != GGML_STATUS_SUCCESS ||
-                ggml_backend_tensor_alloc(out.expert_buf, ts.dst_expert, base_e + ts.expert_offset) != GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_alloc(out.expert_buf, ts.dst_expert, base_e + tp_expert_offsets[ti]) != GGML_STATUS_SUCCESS) {
                 return fail(std::string("TP expert tensor allocation failed: ") + ts.src_meta->name);
             }
         }
@@ -1776,9 +2407,14 @@ bool load_nemochonk_model(const std::string & path,
         if (!mmaps[s].open(shards[s].path, mmap_error)) {
             return fail(mmap_error);
         }
+        if (replaying && s < plan->shard_identities.size() &&
+            (!mmaps[s].identity().valid || mmaps[s].identity() != plan->shard_identities[s])) {
+            return fail("shard file changed on disk during frozen placement replay");
+        }
     }
     const auto t_upload_begin = std::chrono::steady_clock::now();
     std::vector<UploadPiece> pieces;
+    std::vector<NemoChonkKeptFusedSrc> kept_fused_srcs;
     if (!fused_srcs.empty()) {
         struct SrcLoc { size_t shard = 0; size_t data_offset = 0; size_t tensor_offset = 0; size_t size = 0; };
         std::unordered_map<ggml_tensor *, SrcLoc> loc;
@@ -1794,6 +2430,7 @@ bool load_nemochonk_model(const std::string & path,
                     gguf_get_tensor_size(shards[s].gctx, tid) };
             }
         }
+        kept_fused_srcs.reserve(fused_srcs.size());
         for (const FusedSrc & fs : fused_srcs) {
             auto it = loc.find(fs.src);
             if (it == loc.end()) return fail("fused source tensor missing from GGUF table");
@@ -1805,6 +2442,7 @@ bool load_nemochonk_model(const std::string & path,
                                               ggml_type_name(fs.src->type),
                                               l.data_offset, l.tensor_offset, l.size, mmap.size()));
             }
+            kept_fused_srcs.push_back({fs.fused, fs.offset, l.shard, l.data_offset, l.tensor_offset, l.size});
             const uint8_t * ptr =
                 static_cast<const uint8_t *>(mmap.data()) + l.data_offset + l.tensor_offset;
             const size_t piece = (size_t) 64 << 20;
@@ -1836,240 +2474,41 @@ bool load_nemochonk_model(const std::string & path,
     }
     {
         const auto t0 = std::chrono::steady_clock::now();
-        bool upload_ok = false;
-        size_t bytes = upload_pieces(pieces, 0, &upload_ok);
-        if (!upload_ok) {
-            return fail("weight upload failed");
+        size_t bytes = 0;
+        std::string helper_err;
+        if (!safe_upload_pieces(pieces, bytes, helper_err, "weight upload")) {
+            return fail(helper_err);
         }
         if (synth_draft_q4 && out.mtp.draft_output && has_output_src_info) {
-            const GgufMmap & mmap = mmaps[output_src_info.shard];
-            if (!gguf_tensor_in_file(output_src_info.data_offset, output_src_info.tensor_offset,
-                                     output_src_info.file_size, mmap.size()) ||
-                output_src_info.file_size != ggml_nbytes(out.output)) {
-                return fail("output.weight out of GGUF bounds for Q4_0 draft shadow");
+            if (!upload_synth_draft_q4(out, mmaps, output_src_info.shard,
+                                       output_src_info.data_offset,
+                                       output_src_info.tensor_offset,
+                                       output_src_info.file_size, bytes, helper_err)) {
+                return fail(helper_err);
             }
-            const auto t_q4 = std::chrono::steady_clock::now();
-            const uint8_t * src_base = static_cast<const uint8_t *>(mmap.data()) +
-                                       output_src_info.data_offset + output_src_info.tensor_offset;
-            const int64_t blocks_per_row = out.n_embd / 32;
-            const size_t src_row_b = ggml_row_size(GGML_TYPE_Q8_0, out.n_embd);
-            const size_t dst_row_b = ggml_row_size(GGML_TYPE_Q4_0, out.n_embd);
-            constexpr int64_t kChunkRows = 4096;
-            const int64_t n_chunks = (out.n_vocab + kChunkRows - 1) / kChunkRows;
-            const size_t n_workers = std::min<size_t>(
-                (size_t) std::max(1, std::min(8, (int) std::thread::hardware_concurrency())),
-                (size_t) n_chunks);
-            std::atomic<int64_t> next_chunk{0};
-            std::atomic<bool> failed_q4{false};
-            std::mutex mu_q4;
-            auto worker_q4 = [&]() {
-                try {
-                    std::vector<uint8_t> tmp;
-                    while (!failed_q4.load(std::memory_order_relaxed)) {
-                        const int64_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
-                        if (ci >= n_chunks) break;
-                        const int64_t r0 = ci * kChunkRows;
-                        const int64_t rc = std::min<int64_t>(kChunkRows, (int64_t) out.n_vocab - r0);
-                        tmp.resize((size_t) rc * dst_row_b);
-                        quantize_q8_0_to_q4_0(src_base + (size_t) r0 * src_row_b, tmp.data(), rc * blocks_per_row);
-                        std::lock_guard<std::mutex> lk(mu_q4);
-                        ggml_backend_tensor_set(out.mtp.draft_output, tmp.data(),
-                                                (size_t) r0 * dst_row_b, tmp.size());
-                    }
-                } catch (...) {
-                    failed_q4.store(true, std::memory_order_relaxed);
-                }
-            };
-            {
-                std::vector<std::thread> q4_threads;
-                q4_threads.reserve(n_workers);
-                struct JoinAll {
-                    std::vector<std::thread> & ts;
-                    ~JoinAll() { for (std::thread & th : ts) if (th.joinable()) th.join(); }
-                } joiner{q4_threads};
-                try {
-                    for (size_t wi = 0; wi < n_workers; ++wi) q4_threads.emplace_back(worker_q4);
-                } catch (...) {
-                    failed_q4.store(true, std::memory_order_relaxed);
-                }
-            }
-            if (failed_q4.load(std::memory_order_relaxed)) {
-                return fail("Q4_0 MTP draft_output synthesis failed");
-            }
-            const size_t q4_bytes = ggml_nbytes(out.mtp.draft_output);
-            bytes += q4_bytes;
-            const double q4_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_q4).count();
-            std::fprintf(stderr, "[nemochonk] synthesized q4_0 MTP draft_output (%.0f MiB in %.2f s)\n",
-                         q4_bytes / 1048576.0, q4_s);
         }
         // Upload Asymmetric Expert TP slices in parallel across worker threads
         // (64-expert chunks per task so peak extra host staging RAM stays modest
         // while saturating both memory packing and concurrent dual-GPU uploads).
-        if (!tp_slices.empty()) {
-            struct TpChunkTask {
-                size_t slice_idx;
-                int64_t e0;
-                int64_t cnt;
-            };
-            constexpr int64_t kChunkExperts = 64;
-            std::vector<TpChunkTask> tasks;
-            std::vector<UploadPiece> flat_2d_pieces;
-            for (size_t si = 0; si < tp_slices.size(); ++si) {
-                const PendingTpSlice & ts = tp_slices[si];
-                const GgufMmap & mmap = mmaps[ts.shard];
-                if (!gguf_tensor_in_file(ts.data_offset, ts.tensor_offset,
-                                         ts.file_size, mmap.size()) ||
-                    ts.file_size != ggml_nbytes(ts.src_meta)) {
-                    return fail(gguf_bounds_error("nemochonk TP", ts.src_meta->name,
-                                                  ggml_type_name(ts.src_meta->type),
-                                                  ts.data_offset, ts.tensor_offset,
-                                                  ts.file_size, mmap.size()));
-                }
-                const uint8_t * src_base =
-                    static_cast<const uint8_t *>(mmap.data()) + ts.data_offset + ts.tensor_offset;
-                const int64_t n_exp = ts.src_meta->ne[2];
-                if (ts.is_up && n_exp == 1) {
-                    const size_t tgt_b = ggml_nbytes(ts.dst_target);
-                    const size_t exp_b = ggml_nbytes(ts.dst_expert);
-                    if (tgt_b + exp_b != ts.file_size) {
-                        return fail("TP 2D ne[1] slice size mismatch");
-                    }
-                    append_upload_pieces(flat_2d_pieces, ts.dst_target, src_base, tgt_b);
-                    append_upload_pieces(flat_2d_pieces, ts.dst_expert, src_base + tgt_b, exp_b);
-                } else {
-                    if (!ts.is_up) {
-                        const size_t src_row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
-                        const size_t tgt_row_b = ggml_row_size(ts.dst_target->type, ts.dst_target->ne[0]);
-                        const size_t exp_row_b = ggml_row_size(ts.dst_expert->type, ts.dst_expert->ne[0]);
-                        if (tgt_row_b + exp_row_b != src_row_b) {
-                            return fail("TP ffn_down_exps row size mismatch");
-                        }
-                    }
-                    for (int64_t e0 = 0; e0 < n_exp; e0 += kChunkExperts) {
-                        tasks.push_back({si, e0, std::min(kChunkExperts, n_exp - e0)});
-                    }
-                }
-            }
-            if (!flat_2d_pieces.empty()) {
-                bool ok_s = false;
-                bytes += upload_pieces(flat_2d_pieces, 0, &ok_s);
-                if (!ok_s) return fail("TP 2D ne[1] slice upload failed");
-            }
-            if (!tasks.empty()) {
-                const size_t n_workers = std::min<size_t>(
-                    (size_t) std::max(1, std::min(8, upload_threads())), tasks.size());
-                std::atomic<size_t> next_task{0};
-                std::atomic<size_t> total_tp_bytes{0};
-                std::mutex mu_target, mu_expert;
-                auto worker = [&]() {
-                    std::vector<uint8_t> buf_t, buf_e;
-                    while (true) {
-                        const size_t ti = next_task.fetch_add(1, std::memory_order_relaxed);
-                        if (ti >= tasks.size()) break;
-                        const TpChunkTask & task = tasks[ti];
-                        const PendingTpSlice & ts = tp_slices[task.slice_idx];
-                        const GgufMmap & mmap = mmaps[ts.shard];
-                        const uint8_t * src_base =
-                            static_cast<const uint8_t *>(mmap.data()) + ts.data_offset + ts.tensor_offset;
-                        size_t tgt_off = 0, exp_off = 0;
-                        if (ts.is_up) {
-                            const size_t row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
-                            const size_t src_exp_b = (size_t) ts.src_meta->ne[1] * row_b;
-                            const size_t tgt_exp_b = (size_t) ts.dst_target->ne[1] * row_b;
-                            const size_t exp_exp_b = (size_t) ts.dst_expert->ne[1] * row_b;
-                            buf_t.resize((size_t) task.cnt * tgt_exp_b);
-                            buf_e.resize((size_t) task.cnt * exp_exp_b);
-                            for (int64_t i = 0; i < task.cnt; ++i) {
-                                const uint8_t * sp = src_base + (size_t) (task.e0 + i) * src_exp_b;
-                                std::memcpy(buf_t.data() + (size_t) i * tgt_exp_b, sp, tgt_exp_b);
-                                std::memcpy(buf_e.data() + (size_t) i * exp_exp_b, sp + tgt_exp_b, exp_exp_b);
-                            }
-                            tgt_off = (size_t) task.e0 * tgt_exp_b;
-                            exp_off = (size_t) task.e0 * exp_exp_b;
-                        } else {
-                            const int64_t dim = ts.src_meta->ne[1];
-                            const size_t src_row_b = ggml_row_size(ts.src_meta->type, ts.src_meta->ne[0]);
-                            const size_t tgt_row_b = ggml_row_size(ts.dst_target->type, ts.dst_target->ne[0]);
-                            const size_t exp_row_b = ggml_row_size(ts.dst_expert->type, ts.dst_expert->ne[0]);
-                            const size_t tgt_exp_b = (size_t) dim * tgt_row_b;
-                            const size_t exp_exp_b = (size_t) dim * exp_row_b;
-                            buf_t.resize((size_t) task.cnt * tgt_exp_b);
-                            buf_e.resize((size_t) task.cnt * exp_exp_b);
-                            const int64_t rows_total = task.cnt * dim;
-                            const uint8_t * chunk_src = src_base + (size_t) (task.e0 * dim) * src_row_b;
-                            for (int64_t r = 0; r < rows_total; ++r) {
-                                const uint8_t * sp = chunk_src + (size_t) r * src_row_b;
-                                std::memcpy(buf_t.data() + (size_t) r * tgt_row_b, sp, tgt_row_b);
-                                std::memcpy(buf_e.data() + (size_t) r * exp_row_b, sp + tgt_row_b, exp_row_b);
-                            }
-                            tgt_off = (size_t) task.e0 * tgt_exp_b;
-                            exp_off = (size_t) task.e0 * exp_exp_b;
-                        }
-                        // Alternate lock order across tasks so target DMA and expert
-                        // writes proceed concurrently without head-of-line blocking.
-                        if ((ti & 1) == 0) {
-                            {
-                                std::lock_guard<std::mutex> lk(mu_target);
-                                ggml_backend_tensor_set(ts.dst_target, buf_t.data(), tgt_off, buf_t.size());
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(mu_expert);
-                                ggml_backend_tensor_set(ts.dst_expert, buf_e.data(), exp_off, buf_e.size());
-                            }
-                        } else {
-                            {
-                                std::lock_guard<std::mutex> lk(mu_expert);
-                                ggml_backend_tensor_set(ts.dst_expert, buf_e.data(), exp_off, buf_e.size());
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(mu_target);
-                                ggml_backend_tensor_set(ts.dst_target, buf_t.data(), tgt_off, buf_t.size());
-                            }
-                        }
-                        total_tp_bytes.fetch_add(buf_t.size() + buf_e.size(), std::memory_order_relaxed);
-                    }
-                };
-                std::vector<std::thread> threads;
-                threads.reserve(n_workers);
-                for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker);
-                for (std::thread & th : threads) th.join();
-                bytes += total_tp_bytes.load(std::memory_order_relaxed);
-            }
+        if (!upload_tp_slices_common(tp_slices, mmaps, /*upload_expert=*/true, bytes, helper_err)) {
+            return fail(helper_err);
         }
         // Dynamic Hot-Expert EP: allocate hot slots on target within target_budget
-        // and pre-seed slots [0..slots) directly from mmap so token #1 starts warm.
-        if (out.expert_mode == NemoChonkExpertMode::DynamicHotEP && target_budget > 0) {
-            auto hot = std::make_shared<NemochonkHotSet>();
-            const uint64_t hot_budget = (uint64_t) std::max<long long>(0, target_budget - ((long long) 64 << 20));
-            if (hot->init(backend, out, hot_budget)) {
-                std::vector<UploadPiece> hot_pieces;
-                for (const PendingHotSeed & hs : hot_seeds) {
-                    ggml_tensor * dst = hs.is_up ? hot->up[(size_t) hs.layer] : hot->down[(size_t) hs.layer];
-                    if (!dst) continue;
-                    const GgufMmap & mmap = mmaps[hs.shard];
-                    const size_t copy_bytes = ggml_nbytes(dst);
-                    if (copy_bytes > hs.file_size ||
-                        !gguf_tensor_in_file(hs.data_offset, hs.tensor_offset, copy_bytes, mmap.size())) {
-                        return fail("hot-expert EP seed slice out of GGUF bounds");
-                    }
-                    append_upload_pieces(hot_pieces, dst,
-                        static_cast<const uint8_t *>(mmap.data()) + hs.data_offset + hs.tensor_offset,
-                        copy_bytes);
-                }
-                bool hot_ok = false;
-                bytes += upload_pieces(hot_pieces, 0, &hot_ok);
-                if (!hot_ok) return fail("hot-expert EP initial upload failed");
-                for (int il = 0; il < out.n_layer; ++il) {
-                    if (!hot->up[(size_t) il]) continue;
-                    for (int s = 0; s < hot->slots; ++s) {
-                        hot->seed_slot(il, s, s);
+        // (or frozen plan->ep_slots on replay) and pre-seed slots directly from mmap.
+        if (out.expert_mode == NemoChonkExpertMode::DynamicHotEP) {
+            if (replaying) {
+                if (plan->ep_slots > 0) {
+                    if (!upload_hot_ep_set(backend, out, hot_seeds, mmaps, 0, plan->ep_slots,
+                                           /*required=*/true, bytes, helper_err)) {
+                        return fail(helper_err);
                     }
                 }
-                hot->start(backend);
-                out.hot = std::move(hot);
-            } else {
-                std::fprintf(stderr, "[nemochonk] hot-expert EP init skipped (insufficient target budget %.2f GiB)\n",
-                             hot_budget / 1073741824.0);
+            } else if (target_budget > 0) {
+                const uint64_t hot_budget = (uint64_t) std::max<long long>(0, target_budget - ((long long) 64 << 20));
+                if (!upload_hot_ep_set(backend, out, hot_seeds, mmaps, hot_budget, 0,
+                                       /*required=*/false, bytes, helper_err)) {
+                    return fail(helper_err);
+                }
             }
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2112,9 +2551,93 @@ bool load_nemochonk_model(const std::string & path,
     if (out.tok_embd_gpu) {
         std::vector<UploadPiece> emb_pieces;
         append_upload_pieces(emb_pieces, out.tok_embd_gpu, out.embedder.tok_embd_owned.data(), token_size);
-        bool emb_ok = false;
-        upload_pieces(emb_pieces, 0, &emb_ok);
-        if (!emb_ok) return fail("GPU token_embd upload failed");
+        size_t emb_bytes = 0;
+        std::string emb_err;
+        if (!safe_upload_pieces(emb_pieces, emb_bytes, emb_err, "GPU token_embd upload")) {
+            return fail(emb_err);
+        }
+    }
+
+    // Capture target-only reload plan whenever routed experts live on expert_buf.
+    out.kept_target_plan = NemoChonkKeptTargetPlan{};
+    if (out.expert_buf != nullptr) {
+        NemoChonkKeptTargetPlan & kt = out.kept_target_plan;
+        kt.shard_paths.reserve(shards.size());
+        kt.shard_identities.reserve(shards.size());
+        bool ids_ok = true;
+        for (size_t s = 0; s < shards.size(); ++s) {
+            kt.shard_paths.push_back(shards[s].path);
+            kt.shard_identities.push_back(mmaps[s].identity());
+            if (!mmaps[s].identity().valid) ids_ok = false;
+        }
+        if (ids_ok) {
+            kt.target_alloc_size = allocation_size;
+            kt.expert_size = expert_size;
+            kt.target_tensors.reserve(allocations.size());
+            for (const TensorAllocation & a : allocations) {
+                if (a.on_expert) continue;
+                kt.target_tensors.push_back({a.tensor, a.shard, a.data_offset, a.tensor_offset,
+                                             a.file_size, a.buffer_offset});
+            }
+            kt.fused_allocs = fused_allocs;
+            kt.fused_srcs = std::move(kept_fused_srcs);
+            kt.tp_targets = tp_slices;
+            kt.has_synth_draft_q4 = (synth_draft_q4 && out.mtp.draft_output != nullptr && has_output_src_info);
+            if (kt.has_synth_draft_q4) {
+                kt.output_src_info = {out.output, output_src_info.shard, output_src_info.data_offset,
+                                      output_src_info.tensor_offset, output_src_info.file_size, 0};
+            }
+            kt.has_tok_embd_gpu = (out.tok_embd_gpu != nullptr);
+            kt.ep_slots = out.hot ? out.hot->slots : 0;
+            kt.hot_seeds = hot_seeds;
+            kt.valid = true;
+        } else {
+            kt = NemoChonkKeptTargetPlan{};
+        }
+    }
+
+    // Freeze first-load placement decisions so full reload after release_gpus()
+    // reproduces this exact layout regardless of transient free VRAM.
+    if (plan && !plan->valid) {
+        plan->expert_mode = out.expert_mode;
+        plan->n_layer = out.n_layer;
+        plan->mtp_present = out.mtp.present;
+        plan->layer_on_target.assign((size_t) n_blocks_total, 0);
+        for (int il = 0; il < n_blocks_total; ++il) {
+            plan->layer_on_target[(size_t) il] = layer_on_target[(size_t) il] ? 1 : 0;
+        }
+        plan->tp_ff_target = tp_ff_target;
+        plan->tp_ff_expert = tp_ff_expert;
+        plan->ff_exp_prefill_target.assign((size_t) n_blocks_total, 0);
+        for (int il = 0; il < out.n_layer; ++il) {
+            plan->ff_exp_prefill_target[(size_t) il] = out.layers[(size_t) il].ff_exp_prefill_target;
+        }
+        plan->synth_draft_q4 = (synth_draft_q4 && out.mtp.draft_output != nullptr);
+        plan->vocab_target = out.vocab_target;
+        plan->vocab_expert = out.vocab_expert;
+        plan->dense_tp_ff_e = dense_tp_ff_e;
+        plan->opt_post_moe = opt_post_moe;
+        plan->opt_router_exp = opt_router_exp;
+        plan->tok_embd_gpu = (out.tok_embd_gpu != nullptr);
+        plan->ep_slots = out.hot ? out.hot->slots : 0;
+        plan->shard_paths.clear();
+        plan->shard_identities.clear();
+        bool plan_ids_ok = true;
+        for (size_t s = 0; s < shards.size(); ++s) {
+            if (!mmaps[s].identity().valid) {
+                plan_ids_ok = false;
+                break;
+            }
+        }
+        if (plan_ids_ok) {
+            plan->shard_paths.reserve(shards.size());
+            plan->shard_identities.reserve(shards.size());
+            for (size_t s = 0; s < shards.size(); ++s) {
+                plan->shard_paths.push_back(shards[s].path);
+                plan->shard_identities.push_back(mmaps[s].identity());
+            }
+        }
+        plan->valid = true;
     }
 
     for (ShardSource & shard : shards) {
@@ -2143,10 +2666,43 @@ bool load_nemochonk_model(const std::string & path,
     return true;
 }
 
-void free_nemochonk_weights(NemoChonkWeights & w) {
+void free_nemochonk_weights(NemoChonkWeights & w, bool keep_experts) {
+    // Always stop and join the hot-expert copier thread BEFORE freeing any
+    // weight buffer or metadata context.
     w.hot.reset();
+
+    if (keep_experts && w.expert_buf && w.kept_target_plan.valid) {
+        auto clear_if_on_target = [&](ggml_tensor * t) {
+            if (t && t->buffer == w.buf) {
+                t->buffer = nullptr;
+                t->data = nullptr;
+            }
+        };
+        if (w.buf) {
+            for (const NemoChonkKeptTargetTensor & tt : w.kept_target_plan.target_tensors) {
+                clear_if_on_target(tt.tensor);
+            }
+            for (const auto & fa : w.kept_target_plan.fused_allocs) {
+                clear_if_on_target(fa.first);
+            }
+            for (const NemoChonkKeptTpTarget & ts : w.kept_target_plan.tp_targets) {
+                clear_if_on_target(ts.dst_target);
+            }
+            clear_if_on_target(w.output_target);
+            clear_if_on_target(w.tok_embd_gpu);
+            clear_if_on_target(w.mtp.draft_output);
+            ggml_backend_buffer_free(w.buf);
+            w.buf = nullptr;
+        }
+        w.kept_expert_buf = w.expert_buf;
+        w.expert_buf = nullptr;
+        return;
+    }
+
     if (w.buf) { ggml_backend_buffer_free(w.buf); w.buf = nullptr; }
     if (w.expert_buf) { ggml_backend_buffer_free(w.expert_buf); w.expert_buf = nullptr; }
+    if (w.kept_expert_buf) { ggml_backend_buffer_free(w.kept_expert_buf); w.kept_expert_buf = nullptr; }
+    w.kept_target_plan = NemoChonkKeptTargetPlan{};
     w.embedder.tok_embd_owned.clear();
     w.embedder.tok_embd_bytes = nullptr;
     w.embedder.tok_embd_type = GGML_TYPE_COUNT;

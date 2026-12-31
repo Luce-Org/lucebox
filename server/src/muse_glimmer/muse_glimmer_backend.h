@@ -23,8 +23,10 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include "pflash/pflash_drafter.h"
 #include <list>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "ggml.h"
@@ -95,18 +97,27 @@ bool  create_muse_glimmer_cache(ggml_backend_t backend, const MuseGlimmerWeights
 bool  create_muse_glimmer_cache_sharded(const std::vector<MuseGlimmerShardSpec> & shards,
                                         const MuseGlimmerWeights & w,
                                         int max_ctx, MuseGlimmerCache & out,
-                                        int min_swa_headroom = 2048);
+                                        int min_swa_headroom = 2048,
+                                        int swa_cap_override = 0,
+                                        ggml_type type_swa_override = GGML_TYPE_COUNT,
+                                        ggml_type type_global_override = GGML_TYPE_COUNT);
 void  free_muse_glimmer_cache(MuseGlimmerCache & c);
 bool  create_muse_glimmer_target_feat(ggml_backend_t backend, MuseGlimmerCache & cache,
-                                      int n_capture_layers, int hidden_size, int cap);
+                                      int n_capture_layers, int hidden_size, int cap,
+                                      ggml_type feat_type_override = GGML_TYPE_COUNT);
 
 struct MuseGlimmerSnapshot {
     int  cur_pos = 0;
     int  swa_rows = 0;
     int  feat_rows = 0;
+    bool paged_layout = false;
+    bool state_only = false;
+    bool has_tokens = false;
+    uint64_t generation = 0;
     std::vector<ggml_tensor *> k_snap;
     std::vector<ggml_tensor *> v_snap;
     ggml_tensor *         feat_snap = nullptr;
+    ggml_tensor *         meta_snap = nullptr;
     std::vector<int32_t>  tokens;
     std::vector<float>    last_logits;
     int32_t               last_tok = -1;
@@ -114,11 +125,20 @@ struct MuseGlimmerSnapshot {
     ggml_backend_buffer_t buf = nullptr;
 };
 
+constexpr int32_t kMuseSnapMetaVersion = 1;
+constexpr int     kMuseSnapMetaElems   = 6;  // {version, cur_pos, swa_rows, feat_rows, paged_layout, state_only}
+
 void free_muse_glimmer_snapshot(MuseGlimmerSnapshot & s);
+void write_muse_snap_meta(ggml_tensor * meta, int cur_pos, int swa_rows,
+                          int feat_rows, bool paged_layout, bool state_only);
+bool drop_muse_glimmer_snapshot_kv(MuseGlimmerSnapshot & snap,
+                                   const MuseGlimmerWeights & w);
 
 class MuseGlimmerDFlashTarget;
 class MuseGlimmerBatchEngine;
 class PagedKvPool;
+struct PagedKvTensor;
+struct MuseGlimmerResidencyTestAccess;
 
 // Hybrid paged KV cache for concurrent serving (--paged-attention):
 //   - Full layers (il % 4 == 3): dynamic PagedKvPool-backed [D, full_rows, Hk]
@@ -199,7 +219,56 @@ int32_t mg_sample_or_argmax_row(
 
 class MuseGlimmerBackend : public ModelBackend {
     friend class MuseGlimmerBatchEngine;
+    friend struct MuseGlimmerResidencyTestAccess;
 public:
+    struct FrozenLayout {
+        bool valid = false;
+
+        // Model geometry & placement
+        int n_layer = 0;
+        int n_embd = 0;
+        int head_dim = 0;
+        int n_head_kv = 0;
+        int swa_window = 0;
+        std::vector<uint8_t> layer_is_swa;
+        ggml_type compute_type = GGML_TYPE_F16;
+
+        // Serial KV layout
+        int max_ctx = 0;
+        int swa_cap = 0;
+        ggml_type serial_type_swa = GGML_TYPE_F16;
+        ggml_type serial_type_global = GGML_TYPE_F16;
+
+        // Draft layout
+        bool has_draft = false;
+        int draft_gpu = -1;
+        int draft_block_size = 16;
+        bool draft_rope_neox = true;
+        bool draft_no_conv = false;
+        int n_capture_layers = 0;
+        std::vector<int> capture_layer_ids;
+        int serial_feat_cap = 0;
+        ggml_type feat_type = GGML_TYPE_BF16;
+        int mirror_cap = 0;
+
+        // Paged layout (when cfg_.paged_attention)
+        bool paged = false;
+        bool paged_has_spec = false;
+        int paged_n_slots = 0;
+        int paged_pool_tokens = 0;
+        int paged_max_blocks_per_seq = 0;
+        int paged_swa_ring_blocks = 0;
+        int paged_swa_ring_tokens = 0;
+        int paged_tree_scratch_stride = 0;
+        ggml_type paged_type_full = GGML_TYPE_F16;
+        ggml_type paged_type_swa = GGML_TYPE_F16;
+        int paged_feat_cap = 0;
+
+        // Vision layout
+        bool has_vision = false;
+        int vision_gpu = -1;
+    };
+
     explicit MuseGlimmerBackend(MuseGlimmerBackendConfig cfg);
     ~MuseGlimmerBackend() override;
 
@@ -224,6 +293,11 @@ public:
     bool unpark(ParkTarget target) override;
     bool is_target_parked() const override { return parked_; }
 
+    Residency residency() const override;
+    bool release_gpus(const std::vector<int> & gpus, std::string & error) override;
+    bool reinstate(std::string & error) override;
+    void release_scratch() override;
+
     GenerateResult generate_impl(const GenerateRequest & req,
                                  const DaemonIO & io) override;
 
@@ -239,12 +313,22 @@ public:
                                              const DaemonIO & io) override;
 
     SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
     bool snapshot_adopt(int slot, ggml_context * ctx,
                         ggml_backend_buffer_t buf, int cur_pos,
                         int32_t last_tok = -1) override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
     MemoryReport memory_report() const override;
 
+    bool pflash_gives_candidate_scores() const override { return true; }
+    CompressResult compress(const CompressRequest & req) override;
+    std::vector<CompressResult> compress_batch(
+        const std::vector<CompressRequest> & requests);
     void free_drafter() override;
 
     bool handle_compress(const std::string & line,
@@ -279,7 +363,7 @@ public:
     const std::vector<int> & draft_capture_ids() const { return dw_.capture_layer_ids; }
     int draft_n_target_layers() const { return dw_.n_target_layers; }
 
-    bool load_decode_draft();
+    bool load_decode_draft(bool reinstate_mode = false);
     void free_decode_draft();
 
 private:
@@ -288,6 +372,9 @@ private:
     MuseGlimmerWeights    w_;
     MuseGlimmerCache      cache_;
     bool                  parked_ = false;
+    bool                  released_ = false;
+    FrozenLayout          frozen_;
+    bool                  unpark_pending_ = false;
 
     std::unique_ptr<vision::MuseGlimmerVisionTower> vision_;
     vision::MuseGlimmerVisionConfig vision_config_;
@@ -325,12 +412,22 @@ private:
     DFlash2BatchSelectorCache dflash2_selector_cache_;
     MuseGlimmerDFlashTarget * dflash_target_ = nullptr;
     bool                  draft_parked_ = false;
+    bool                  draft_unpark_pending_ = false;
+    void retry_pending_unpark();
+
+    // PFlash drafter state (separate from DFlash2 decode drafter)
+    DrafterContext        pflash_drafter_ctx_;
+    bool                  pflash_drafter_loaded_ = false;
+    std::mutex            pflash_drafter_mu_;
+    void free_pflash_drafter_locked();
 
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};
 
     static constexpr int PREFIX_SLOTS = ModelBackend::kMaxSlots;
     MuseGlimmerSnapshot   snapshots_[PREFIX_SLOTS];
+    MuseGlimmerSnapshot   displaced_snapshots_[PREFIX_SLOTS];
+    uint64_t              next_snap_gen_ = 1;
     int                   live_slot_ = -1;
     std::vector<int32_t>  live_kv_tokens_;
     bool                  live_kv_valid_ = false;
@@ -365,8 +462,15 @@ private:
     MuseGlimmerPagedCache                   paged_cache_;
     std::unique_ptr<PagedKvPool>            paged_pool_;
     std::unique_ptr<MuseGlimmerBatchEngine> batch_engine_;
+    std::vector<int> all_gpus() const;
+    void add_shard_for_test(int gpu, int layer_begin, int layer_end, ggml_backend_t backend);
+    void record_frozen_layout();
+    bool flush_deferred_snapshot_checked();
+    void release_all_device_state();
+    std::vector<PagedKvTensor> build_paged_offload_tensors() const;
+    bool allocate_paged_cache(bool reinstate_mode);
     bool init_paged_cache_and_engine();
-    bool alloc_paged_target_feat();
+    bool alloc_paged_target_feat(bool reinstate_mode = false);
     void free_paged_target_feat();
     void free_paged_cache();
 };

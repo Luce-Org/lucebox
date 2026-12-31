@@ -20,6 +20,7 @@
 #include "inkling2_internal.h"
 #include "inkling2_cache.h"
 #include "inkling2_graph.h"
+#include "inkling2_shortlist.h"
 
 #include <array>
 #include <memory>
@@ -47,22 +48,10 @@ struct Inkling2BackendConfig {
     std::vector<LoraAdapterSpec> loras;
 };
 
-struct Inkling2Snapshot {
-    bool                  used    = false;
-    int                   cur_pos = 0;
-    int                   dspark_ctx_pos = 0;
-    ggml_context *        ctx     = nullptr;
-    ggml_backend_buffer_t buf     = nullptr;
-    std::vector<ggml_tensor *> k_cache;
-    std::vector<ggml_tensor *> v_cache;
-    std::vector<ggml_tensor *> conv_state;
-    std::vector<ggml_tensor *> dspark_k;
-    std::vector<ggml_tensor *> dspark_v;
-    ggml_tensor *         last_taps = nullptr;
-    std::vector<float>    logits;
-};
+class Inkling2SeqEngine;
 
 class Inkling2Backend final : public ModelBackend {
+    friend class Inkling2SeqEngine;
 public:
     explicit Inkling2Backend(Inkling2BackendConfig cfg);
     ~Inkling2Backend() override;
@@ -92,10 +81,21 @@ public:
                                  const DaemonIO & io) override;
 
     bool snapshot_save(int slot) override;
+    void snapshot_flush_deferred() override;
     void snapshot_free(int slot) override;
     bool snapshot_used(int slot) const override;
     int  snapshot_cur_pos(int slot) const override;
     size_t snapshot_bytes_estimate(int tokens) const override;
+    size_t snapshot_state_bytes_estimate(int tokens) const override;
+    bool snapshot_drop_kv(int slot) override;
+    bool snapshot_state_only(int slot) const override;
+    SnapshotRef snapshot_ref(int slot) const override;
+    OwnedSnapshot snapshot_detach(int slot) override;
+    OwnedSnapshot snapshot_take_displaced(int slot) override;
+    void snapshot_drop_displaced(int slot) override;
+    bool snapshot_adopt(int slot, ggml_context * ctx,
+                        ggml_backend_buffer_t buf, int cur_pos,
+                        int32_t last_tok = -1) override;
     MemoryReport memory_report() const override;
     static MemoryReport memory_report_for(const Inkling2Cache & cache,
                                             const Inkling2Snapshot * snapshots,
@@ -134,6 +134,7 @@ private:
     Inkling2Weights       weights_;
     std::vector<std::array<uint8_t, 20>> lora_digests_;
     Inkling2Cache         cache_;
+    Inkling2DraftShortlist shortlist_;
     std::unique_ptr<BatchEngine> seq_engine_;
     int                   chunk_          = 512;
     int                   fitted_max_ctx_ = 0;
@@ -143,7 +144,9 @@ private:
     DrafterContext        drafter_ctx_;          // PFlash drafter, loaded at the first compress
     bool                  drafter_loaded_ = false;
     std::vector<float>    last_logits_;
+    int                   last_logits_pos_ = -1;
     std::array<Inkling2Snapshot, kMaxSlots> snapshots_;
+    std::array<Inkling2Snapshot, kMaxSlots> displaced_snapshots_;
     AdaptiveSpecWidth     spec_width_{kInkling2MaxVerify};
     bool                  spec_width_init_ = false;
     bool                  spec_dual_mode_  = false;

@@ -4,12 +4,15 @@
 #include "inkling2_2dsd_draft.h"
 #include "inkling2_2dsd_executor.h"
 #include "inkling2_2dsd_graph.h"
-#include "inkling2_top_cands.h"
+#include "inkling2_2dsd_sampling.h"
 #include "inkling2_seq_engine.h"
 
 #include "common/peer_access.h"
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "pflash/pflash_window.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -33,61 +36,6 @@ static ggml_backend_t init_gpu_backend(int gpu_id) {
         std::fprintf(stderr, "[inkling2] failed to initialize GPU backend %d\n", gpu_id);
     }
     return b;
-}
-
-static void free_snapshot(Inkling2Snapshot & s) {
-    if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
-    if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
-    s.k_cache.clear();
-    s.v_cache.clear();
-    s.conv_state.clear();
-    s.dspark_k.clear();
-    s.dspark_v.clear();
-    s.last_taps = nullptr;
-    s.logits.clear();
-    s.cur_pos = 0;
-    s.dspark_ctx_pos = 0;
-    s.used = false;
-}
-
-static bool try_build_exact_cands_2dsd(const int32_t * rc,
-                                       const SamplerCfg & sampler,
-                                       std::vector<std::pair<int32_t, float>> & out_probs,
-                                       double & out_cum) {
-    const int cnt = rc[0];
-    if (cnt <= 0 || cnt > 256) return false;
-    float gmax = 0.0f, Z = 0.0f;
-    std::memcpy(&gmax, &rc[1], sizeof(float));
-    std::memcpy(&Z,    &rc[2], sizeof(float));
-    if (!(Z > 0.0f) || !std::isfinite(Z)) return false;
-    struct Cand { float v; int32_t id; };
-    Cand cands[256];
-    for (int j = 0; j < cnt; ++j) {
-        std::memcpy(&cands[j].v, &rc[4 + 2 * j], sizeof(float));
-        cands[j].id = rc[4 + 2 * j + 1];
-        if (!std::isfinite(cands[j].v)) return false;
-    }
-    std::sort(cands, cands + cnt, [](const Cand & a, const Cand & b) {
-        return a.v > b.v || (a.v == b.v && a.id < b.id);
-    });
-    const int k_lim = (sampler.top_k > 0 && sampler.top_k < cnt) ? sampler.top_k : cnt;
-    const float inv_t = 1.0f / std::max(sampler.temp, 1e-6f);
-    out_probs.clear();
-    out_probs.reserve((size_t) k_lim);
-    out_cum = 0.0;
-    for (int j = 0; j < k_lim; ++j) {
-        const float p = std::exp((cands[j].v - gmax) * inv_t) / Z;
-        out_probs.push_back({ cands[j].id, p });
-        out_cum += p;
-        if (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) {
-            break;
-        }
-    }
-    const bool exact_ok =
-        (sampler.top_k > 0 && cnt >= sampler.top_k) ||
-        (sampler.top_p > 0.0f && sampler.top_p < 1.0f && out_cum >= sampler.top_p) ||
-        (out_cum >= 0.9995);
-    return exact_ok && !out_probs.empty() && out_cum > 0.0;
 }
 
 } // namespace
@@ -283,7 +231,7 @@ bool Inkling2Backend::load_all() {
     if (n_seq_slots > 1) {
         if (!seq_engine_) {
             seq_engine_ = std::make_unique<Inkling2SeqEngine>(
-                backend_, weights_, cache_, n_seq_slots, chunk_);
+                *this, n_seq_slots, chunk_);
         } else if (!static_cast<Inkling2SeqEngine *>(seq_engine_.get())->reinstate_device_state(chunk_)) {
             std::fprintf(stderr, "[inkling2] failed to reinstate Inkling2SeqEngine device state\n");
             return false;
@@ -295,26 +243,34 @@ bool Inkling2Backend::load_all() {
 
 void Inkling2Backend::release_device_state(bool keep_plan) {
     if (seq_engine_) {
-        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->release_device_state();
+        auto * eng = static_cast<Inkling2SeqEngine *>(seq_engine_.get());
+        eng->invalidate_live_slots();
+        eng->release_device_state();
     }
     if (backend_) ggml_backend_synchronize(backend_);
     if (expert_backend_) ggml_backend_synchronize(expert_backend_);
     last_logits_.clear();
+    last_logits_pos_ = -1;
     free_drafter();
     free_inkling2_cache(cache_);
+    shortlist_.release();
     free_inkling2_weights(weights_, keep_plan);
-    if (backend_) {
-        ggml_backend_cuda_trim_pool(backend_);
-        ggml_backend_synchronize(backend_);
-    }
-    if (expert_backend_) {
-        ggml_backend_cuda_trim_pool(expert_backend_);
-        ggml_backend_synchronize(expert_backend_);
-    }
+    auto release_thread_scratch = [](int gpu) {
+        if (gpu < 0) return;
+        luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+        geometric_sampler_release_device(gpu);
+#endif
+    };
+    release_thread_scratch(cfg_.device.gpu);
+    if (cfg_.expert_device.has_value()) release_thread_scratch(cfg_.expert_device->gpu);
+    if (backend_) ggml_backend_cuda_release_device(backend_);
+    if (expert_backend_) ggml_backend_cuda_release_device(expert_backend_);
 }
 
 void Inkling2Backend::release_all() {
-    for (auto & s : snapshots_) free_snapshot(s);
+    for (auto & s : snapshots_) free_inkling2_snapshot(s);
+    for (auto & d : displaced_snapshots_) free_inkling2_snapshot(d);
     release_device_state(/*keep_plan=*/false);
 }
 
@@ -350,6 +306,7 @@ void Inkling2Backend::warm_up() {
     if (cap_taps) {
         const int max_vw = std::min(kInkling2MaxVerify, weights_.dspark.block_size);
         const int v_pos = n_pre + 2;
+        cache_.dspark_shortlist.begin(weights_, {});
         std::vector<int32_t> drafts;
         const int buckets[3] = {1, 3, std::max(1, max_vw - 1)};
         for (int b : buckets) {
@@ -371,6 +328,7 @@ void Inkling2Backend::warm_up() {
 
     reset_inkling2_cache(cache_);
     last_logits_.clear();
+    last_logits_pos_ = -1;
 }
 
 void Inkling2Backend::shutdown() {
@@ -558,112 +516,166 @@ void Inkling2Backend::free_drafter() {
 
 // ─── Prefix Snapshots (Host RAM) ────────────────────────────────────────
 size_t Inkling2Backend::snapshot_bytes_estimate(int tokens) const {
-    if (!cache_.buf) return 0;
-    const int n_tok = std::clamp(tokens, 0, cache_.max_ctx);
-    const size_t kv_row_b = ggml_row_size(cache_.kv_type, weights_.head_dim);
-    size_t total = 0;
-    for (int il = 0; il < weights_.n_layer_eff; ++il) {
-        const bool is_swa = weights_.layers[weights_.phys_layer_for_slot(il)].is_swa;
-        const int rows = is_swa ? cache_.swa_cap : n_tok;
-        total += (size_t) rows * 2 * weights_.n_head_kv * kv_row_b;
-        total += ggml_nbytes(cache_.conv_state[il]);
-    }
-    if (weights_.dspark.loaded) {
-        total += (size_t) weights_.dspark.n_layer * 2 * n_tok * weights_.dspark.n_head_kv * weights_.dspark.head_dim * 2;
-        total += (size_t) weights_.n_embd * 4 * sizeof(float);
-    }
-    return total;
+    return inkling2_snapshot_bytes_estimate(weights_, cache_, tokens, /*state_only=*/false);
+}
+
+size_t Inkling2Backend::snapshot_state_bytes_estimate(int tokens) const {
+    return inkling2_snapshot_bytes_estimate(weights_, cache_, tokens, /*state_only=*/true);
 }
 
 bool Inkling2Backend::snapshot_save(int slot) {
-    if (slot < 0 || slot >= kMaxSlots || parked_ || released_ || cache_.cur_pos <= 0) return false;
-    // Skip snapshots when 2DSD 60-plane tree cache is active or state spilled into remote Split-KV pool
-    if (cache_.tree.active || (cache_.remote_backend && cache_.cur_pos > cache_.global_local_cap)) return false;
-
-    if (backend_) ggml_backend_synchronize(backend_);
-    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
-
-    Inkling2Snapshot & s = snapshots_[slot];
-    free_snapshot(s);
-
-    const int pos = cache_.cur_pos;
-    const int n_slots = weights_.n_layer_eff;
-    const size_t n_tensors = (size_t) n_slots * 3 + (weights_.dspark.loaded ? (size_t) weights_.dspark.n_layer * 2 + 1 : 0) + 4;
-    struct ggml_init_params gp = { n_tensors * ggml_tensor_overhead() + 4096, nullptr, true };
-    s.ctx = ggml_init(gp);
-    if (!s.ctx) return false;
-
-    s.k_cache.resize(n_slots, nullptr);
-    s.v_cache.resize(n_slots, nullptr);
-    s.conv_state.resize(n_slots, nullptr);
-    for (int il = 0; il < n_slots; ++il) {
-        const bool is_swa = weights_.layers[weights_.phys_layer_for_slot(il)].is_swa;
-        const int rows = is_swa ? cache_.swa_cap : pos;
-        s.k_cache[il]    = ggml_new_tensor_3d(s.ctx, cache_.kv_type, weights_.head_dim, rows, weights_.n_head_kv);
-        s.v_cache[il]    = ggml_new_tensor_3d(s.ctx, cache_.kv_type, weights_.head_dim, rows, weights_.n_head_kv);
-        s.conv_state[il] = ggml_dup_tensor(s.ctx, cache_.conv_state[il]);
+    if (slot < 0 || slot >= kMaxSlots || parked_ || released_) return false;
+    const int cur_pos = cache_.tree.active ? cache_.tree.prefix_len : cache_.cur_pos;
+    const bool use_logits = !last_logits_.empty() && last_logits_pos_ == cur_pos;
+    const float * lp = use_logits ? last_logits_.data() : nullptr;
+    const int n_vocab = use_logits ? (int) last_logits_.size() : 0;
+    if (!save_inkling2_snapshot(weights_, cache_, snap_backend_, snapshots_[slot],
+                                lp, n_vocab, /*last_tok=*/-1,
+                                /*base_snap=*/nullptr, /*transfer=*/nullptr,
+                                /*state_only=*/false)) {
+        return false;
     }
-    if (weights_.dspark.loaded) {
-        const int dl = weights_.dspark.n_layer;
-        s.dspark_k.resize(dl, nullptr);
-        s.dspark_v.resize(dl, nullptr);
-        for (int i = 0; i < dl; ++i) {
-            s.dspark_k[i] = ggml_new_tensor_3d(s.ctx, GGML_TYPE_F16, weights_.dspark.head_dim, pos, weights_.dspark.n_head_kv);
-            s.dspark_v[i] = ggml_new_tensor_3d(s.ctx, GGML_TYPE_F16, weights_.dspark.head_dim, pos, weights_.dspark.n_head_kv);
-        }
-        s.last_taps = ggml_dup_tensor(s.ctx, cache_.last_taps_dev);
+    if (seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->clear_deferred_checkpoint_ref(slot);
     }
-
-    s.buf = ggml_backend_alloc_ctx_tensors(s.ctx, snap_backend_);
-    if (!s.buf) { free_snapshot(s); return false; }
-
-    auto copy_kv_to_host = [](ggml_tensor * src, ggml_tensor * dst, int rows) {
-        const size_t row_bytes = (size_t) rows * src->nb[1];
-        for (int64_t h = 0; h < src->ne[2]; ++h) {
-            ggml_backend_tensor_get(src, (char *) dst->data + (size_t) h * dst->nb[2], (size_t) h * src->nb[2], row_bytes);
-        }
-    };
-    for (int il = 0; il < n_slots; ++il) {
-        const bool is_swa = weights_.layers[weights_.phys_layer_for_slot(il)].is_swa;
-        const int rows = is_swa ? cache_.swa_cap : pos;
-        copy_kv_to_host(cache_.k_cache[il], s.k_cache[il], rows);
-        copy_kv_to_host(cache_.v_cache[il], s.v_cache[il], rows);
-        ggml_backend_tensor_get(cache_.conv_state[il], s.conv_state[il]->data, 0, ggml_nbytes(s.conv_state[il]));
-    }
-    if (weights_.dspark.loaded) {
-        for (int i = 0; i < weights_.dspark.n_layer; ++i) {
-            copy_kv_to_host(cache_.dspark_k[i], s.dspark_k[i], pos);
-            copy_kv_to_host(cache_.dspark_v[i], s.dspark_v[i], pos);
-        }
-        ggml_backend_tensor_get(cache_.last_taps_dev, s.last_taps->data, 0, ggml_nbytes(s.last_taps));
-    }
-
-    s.cur_pos = pos;
-    s.dspark_ctx_pos = cache_.dspark_ctx_pos;
-    s.logits = last_logits_;
-    s.used = true;
     return true;
 }
 
+void Inkling2Backend::snapshot_flush_deferred() {
+    if (seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->flush_all_deferred_slots();
+    }
+}
+
 void Inkling2Backend::snapshot_free(int slot) {
-    if (slot >= 0 && slot < kMaxSlots) free_snapshot(snapshots_[slot]);
+    if (slot < 0 || slot >= kMaxSlots) return;
+    if (seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->clear_deferred_checkpoint_ref(slot);
+    }
+    free_inkling2_snapshot(snapshots_[slot]);
 }
 
 bool Inkling2Backend::snapshot_used(int slot) const {
-    return slot >= 0 && slot < kMaxSlots && snapshots_[slot].used;
+    if (slot < 0 || slot >= kMaxSlots) return false;
+    const Inkling2Snapshot & s = snapshots_[slot];
+    return s.used || s.ctx != nullptr || s.deferred;
 }
 
 int Inkling2Backend::snapshot_cur_pos(int slot) const {
     return snapshot_used(slot) ? snapshots_[slot].cur_pos : 0;
 }
 
+bool Inkling2Backend::snapshot_drop_kv(int slot) {
+    if (slot < 0 || slot >= kMaxSlots) return false;
+    Inkling2Snapshot & s = snapshots_[slot];
+    if (s.deferred && s.live_slot >= 0 && seq_engine_) {
+        if (!static_cast<Inkling2SeqEngine *>(seq_engine_.get())->flush_deferred_slot(s.live_slot)) {
+            return false;
+        }
+    }
+    return drop_inkling2_snapshot_kv(s, weights_);
+}
+
+bool Inkling2Backend::snapshot_state_only(int slot) const {
+    return slot >= 0 && slot < kMaxSlots && snapshot_used(slot) && snapshots_[slot].state_only;
+}
+
+ModelBackend::SnapshotRef Inkling2Backend::snapshot_ref(int slot) const {
+    SnapshotRef ref;
+    if (slot < 0 || slot >= kMaxSlots) return ref;
+    const Inkling2Snapshot & s = snapshots_[slot];
+    if (s.deferred || !s.ctx || !s.buf) return ref;
+    ref.ctx = s.ctx;
+    ref.buf = s.buf;
+    ref.cur_pos = s.cur_pos;
+    ref.last_tok = s.last_tok;
+    ref.pooled = s.state_only;
+    return ref;
+}
+
+OwnedSnapshot Inkling2Backend::snapshot_detach(int slot) {
+    if (slot < 0 || slot >= kMaxSlots) return {};
+    Inkling2Snapshot & s = snapshots_[slot];
+    if (s.deferred && s.live_slot >= 0 && seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->flush_deferred_slot(s.live_slot);
+    }
+    if (!s.ctx || !s.buf || s.state_only) {
+        snapshot_free(slot);
+        return {};
+    }
+    if (ggml_backend_buffer_is_host(s.buf)) {
+        if (seq_engine_) {
+            static_cast<Inkling2SeqEngine *>(seq_engine_.get())->clear_deferred_checkpoint_ref(slot);
+        }
+        OwnedSnapshot out(s.ctx, s.buf, s.cur_pos, s.last_tok);
+        s.ctx = nullptr;
+        s.buf = nullptr;
+        free_inkling2_snapshot(s);
+        return out;
+    }
+    return ModelBackend::snapshot_detach(slot);
+}
+
+OwnedSnapshot Inkling2Backend::snapshot_take_displaced(int slot) {
+    if (slot < 0 || slot >= kMaxSlots) return {};
+    Inkling2Snapshot & d = displaced_snapshots_[slot];
+    if (d.ctx && d.buf && !d.state_only && ggml_backend_buffer_is_host(d.buf)) {
+        OwnedSnapshot out(d.ctx, d.buf, d.cur_pos, d.last_tok);
+        d.ctx = nullptr;
+        d.buf = nullptr;
+        free_inkling2_snapshot(d);
+        return out;
+    }
+    free_inkling2_snapshot(d);
+    return {};
+}
+
+void Inkling2Backend::snapshot_drop_displaced(int slot) {
+    if (slot < 0 || slot >= kMaxSlots) return;
+    free_inkling2_snapshot(displaced_snapshots_[slot]);
+}
+
+bool Inkling2Backend::snapshot_adopt(int slot, ggml_context * ctx,
+                                     ggml_backend_buffer_t buf, int cur_pos,
+                                     int32_t last_tok) {
+    if (parked_ || released_ || slot < 0 || slot >= kMaxSlots) return false;
+    Inkling2Snapshot adopted;
+    if (!adopt_inkling2_snapshot(weights_, cache_, ctx, buf, cur_pos, last_tok, adopted)) {
+        return false;
+    }
+    if (seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->clear_deferred_checkpoint_ref(slot);
+    }
+    free_inkling2_snapshot(snapshots_[slot]);
+    std::swap(snapshots_[slot], adopted);
+    std::fprintf(stderr, "[inkling2] snapshot adopted slot=%d pos=%d last_tok=%d\n",
+                 slot, cur_pos, last_tok);
+    return true;
+}
+
 ModelBackend::MemoryReport Inkling2Backend::memory_report() const {
     MemoryReport report =
         memory_report_for(cache_, snapshots_.data(), kMaxSlots);
     if (report.available) {
-        if (seq_engine_) report.cache.live_tokens = -1;
+        report.cache.other_bytes += shortlist_.device_bytes();
         report.cache.host_state_bytes =
             (uint64_t) (last_logits_.capacity() * sizeof(float));
+        if (seq_engine_) {
+            const auto * eng = static_cast<const Inkling2SeqEngine *>(seq_engine_.get());
+            report.cache.live_tokens = -1;
+            report.cache.other_bytes += eng->shortlist_bytes();
+            report.cache.host_state_bytes += eng->host_state_bytes();
+            eng->append_live_slots(report.cache.slots);
+        }
+        for (int slot = 0; slot < kMaxSlots; ++slot) {
+            const Inkling2Snapshot & d = displaced_snapshots_[slot];
+            if (d.buf) {
+                report.cache.host_state_bytes += (uint64_t) ggml_backend_buffer_get_size(d.buf);
+            }
+            report.cache.host_state_bytes +=
+                (uint64_t) (d.logits.capacity() * sizeof(float) +
+                            d.tokens.capacity() * sizeof(int32_t));
+        }
     }
     return report;
 }
@@ -690,6 +702,7 @@ ModelBackend::MemoryReport Inkling2Backend::memory_report_for(
         if (cache.dspark_kv_buf) {
             allocated += ggml_backend_buffer_get_size(cache.dspark_kv_buf);
         }
+        allocated += cache.dspark_shortlist.device_bytes();
 
         // When cache.tree.active is true, k_cache/v_cache/conv_state are zero-copy
         // aliases (alias_ctx) into tree.prefix_* inside cache.buf.
@@ -719,14 +732,27 @@ ModelBackend::MemoryReport Inkling2Backend::memory_report_for(
 
     for (int slot = 0; slot < n_snapshots; ++slot) {
         const auto & s = snapshots[slot];
-        if (!s.used || !s.ctx || !s.buf) continue;
-        report.snapshots.push_back({
-            slot,
-            s.cur_pos,
-            ggml_backend_buffer_get_size(s.buf),
-            ggml_backend_buffer_is_host(s.buf),
-            (uint64_t) (s.logits.capacity() * sizeof(float))
-        });
+        if (!s.used && !s.ctx && !s.deferred) continue;
+        if (s.deferred && !s.ctx) {
+            report.snapshots.push_back({
+                slot,
+                s.cur_pos,
+                0,
+                false,
+                (uint64_t) (s.tokens.capacity() * sizeof(int32_t)),
+                s.live_slot
+            });
+        } else if (s.ctx && s.buf) {
+            report.snapshots.push_back({
+                slot,
+                s.cur_pos,
+                ggml_backend_buffer_get_size(s.buf),
+                ggml_backend_buffer_is_host(s.buf),
+                (uint64_t) (s.logits.capacity() * sizeof(float) +
+                            s.tokens.capacity() * sizeof(int32_t)),
+                -1
+            });
+        }
     }
     return report;
 }
@@ -737,47 +763,56 @@ GenerateResult Inkling2Backend::restore_and_generate_impl(int slot,
     if (!snapshot_used(slot) || parked_ || released_) {
         return generate_impl(req, io);
     }
-    const Inkling2Snapshot & s = snapshots_[slot];
-    if (s.cur_pos > (int) req.prompt.size() ||
-        (s.cur_pos == (int) req.prompt.size() && s.logits.empty()) ||
-        (cache_.remote_backend && s.cur_pos > cache_.global_local_cap)) {
-        return generate_impl(req, io);
+    Inkling2Snapshot & s = snapshots_[slot];
+    if (s.deferred && s.live_slot >= 0 && seq_engine_) {
+        static_cast<Inkling2SeqEngine *>(seq_engine_.get())->flush_deferred_slot(s.live_slot);
     }
-
-    if (backend_) ggml_backend_synchronize(backend_);
-    if (expert_backend_ && expert_backend_ != backend_) ggml_backend_synchronize(expert_backend_);
-
-    auto copy_kv_to_dev = [](ggml_tensor * src, ggml_tensor * dst, int rows) {
-        const size_t row_bytes = (size_t) rows * dst->nb[1];
-        for (int64_t h = 0; h < dst->ne[2]; ++h) {
-            ggml_backend_tensor_set(dst, (const char *) src->data + (size_t) h * src->nb[2], (size_t) h * dst->nb[2], row_bytes);
-        }
+    auto cold_fallback = [&](const char * why) {
+        std::fprintf(stderr,
+                     "[inkling2] restore slot=%d fallback cold prefill: %s (snap_pos=%d prompt=%zu)\n",
+                     slot, why, s.cur_pos, req.prompt.size());
+        GenerateResult cold = generate_impl(req, io);
+        cold.restored_prefix_tokens = 0;
+        cold.restore_cut_reported = true;
+        return cold;
     };
-    const int n_slots = weights_.n_layer_eff;
-    for (int il = 0; il < n_slots; ++il) {
-        const bool is_swa = weights_.layers[weights_.phys_layer_for_slot(il)].is_swa;
-        const int rows = is_swa ? cache_.swa_cap : s.cur_pos;
-        copy_kv_to_dev(s.k_cache[il], cache_.k_cache[il], rows);
-        copy_kv_to_dev(s.v_cache[il], cache_.v_cache[il], rows);
-        ggml_backend_tensor_set(cache_.conv_state[il], s.conv_state[il]->data, 0, ggml_nbytes(s.conv_state[il]));
+    if (!s.ctx || !s.buf) {
+        return cold_fallback("snapshot payload missing");
     }
-    if (weights_.dspark.loaded && s.last_taps) {
-        for (int i = 0; i < weights_.dspark.n_layer; ++i) {
-            copy_kv_to_dev(s.dspark_k[i], cache_.dspark_k[i], s.cur_pos);
-            copy_kv_to_dev(s.dspark_v[i], cache_.dspark_v[i], s.cur_pos);
-        }
-        ggml_backend_tensor_set(cache_.last_taps_dev, s.last_taps->data, 0, ggml_nbytes(s.last_taps));
+    if (s.cur_pos > (int) req.prompt.size() ||
+        (s.cur_pos == (int) req.prompt.size() && req.n_gen > 0 && s.logits.empty())) {
+        return cold_fallback("snapshot position or logits incompatible");
     }
-    cache_.cur_pos = s.cur_pos;
-    cache_.dspark_ctx_pos = s.dspark_ctx_pos;
-    last_logits_ = s.logits;
 
-    return run(req, io, s.cur_pos);
+    const Inkling2Snapshot * kv_source = nullptr;
+    if (req.restore_kv_slot >= 0 && req.restore_kv_slot < kMaxSlots &&
+        req.restore_kv_slot != slot) {
+        Inkling2Snapshot & kv_snap = snapshots_[req.restore_kv_slot];
+        if (kv_snap.deferred && kv_snap.live_slot >= 0 && seq_engine_) {
+            static_cast<Inkling2SeqEngine *>(seq_engine_.get())->flush_deferred_slot(kv_snap.live_slot);
+        }
+        kv_source = &kv_snap;
+    }
+
+    if (!restore_inkling2_snapshot(weights_, s, cache_, kv_source,
+                                   /*skip_global_kv=*/false,
+                                   /*skip_swa_kv=*/false,
+                                   /*skip_draft_kv=*/false,
+                                   /*transfer=*/nullptr)) {
+        return cold_fallback("snapshot does not match live cache");
+    }
+    last_logits_ = s.logits;
+    last_logits_pos_ = s.logits.empty() ? -1 : s.cur_pos;
+
+    GenerateResult res = run(req, io, s.cur_pos);
+    res.restore_cut_reported = true;
+    return res;
 }
 
 GenerateResult Inkling2Backend::generate_impl(const GenerateRequest & req,
                                               const DaemonIO & io) {
     last_logits_.clear();
+    last_logits_pos_ = -1;
     if (!parked_ && !released_) reset_inkling2_cache(cache_);
     return run(req, io, 0);
 }
@@ -865,52 +900,95 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     // ─── 2DSD Path (Greedy & Lossless Stochastic temp > 0 via GPU subop 32) ──
     const bool use_2dsd = (weights_.draft_mode == Inkling2DraftMode::TwoDSD) &&
                           weights_.twodsd.loaded && cache_.tree.active &&
-                          !req.force_ar_decode && vw != 1 && req.n_gen > 2 && restored == 0;
+                          !req.force_ar_decode && vw != 1 &&
+                          (req.n_gen > 2 || req.n_gen == 0 || req.snap_slot >= 0);
     if (use_2dsd) {
+        std::mt19937_64 rng_2d;
+        if (!is_greedy) rng_2d.seed(request_rng_seed(req.sampler));
         const auto t_pre0 = std::chrono::steady_clock::now();
-        int pos_2d = 0;
+        int pos_2d = restored;
         int32_t first_tok = -1;
-        std::vector<float> first_logits;
-        std::vector<float> * first_logits_ptr = is_greedy ? nullptr : &first_logits;
+        const bool have_restored_logits = (restored > 0 && !last_logits_.empty() && last_logits_pos_ == restored);
+        std::vector<float> first_logits = have_restored_logits ? last_logits_ : std::vector<float>{};
         const int n_prompt_2d = (int) req.prompt.size();
+        const bool snap_full_prompt = (req.snap_slot >= 0 && req.snap_pos == n_prompt_2d);
+        std::vector<float> * first_logits_ptr = (is_greedy && !snap_full_prompt) ? nullptr : &first_logits;
         // Tail-only drafter prefix KV window (2048 tokens):
         // skips drafter K/V projection on early prompt chunks and keeps drafter FlashAttention O(1).
         constexpr int kDraftWindow2DSD = 2048;
-        cache_.tree.draft_pref_start = (n_prompt_2d > kDraftWindow2DSD)
-            ? (n_prompt_2d - kDraftWindow2DSD)
-            : 0;
+        if (!rebase_inkling2_draft_window(cache_, restored, n_prompt_2d, kDraftWindow2DSD)) {
+            result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd draft window rebase failed");
+            return result;
+        }
 
         const int wf_chunk_2d = (n_prompt_2d >= 2048 && cache_.swa_cap >= 2048) ? std::max(chunk_, 1024) : chunk_;
-        const bool use_2dsd_wf = weights_.is_loop && weights_.n_passes == 3 &&
-            !cache_.remote_backend && n_prompt_2d > wf_chunk_2d;
-        if (use_2dsd_wf) {
-            if (io.is_cancelled()) {
-                result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
-                return result;
-            }
-            if (!inkling2_2dsd_prefill_wavefront(backend_, weights_, cache_, req.prompt.data(),
-                                                 n_prompt_2d, 0, wf_chunk_2d, first_tok, first_logits_ptr)) {
-                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd wavefront prefill failed");
-                return result;
-            }
-            pos_2d = n_prompt_2d;
-            if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
-        }
+        const bool can_2dsd_wf = weights_.is_loop && weights_.n_passes == 3 && !cache_.remote_backend;
         while (pos_2d < n_prompt_2d) {
             if (io.is_cancelled()) {
                 result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
                 return result;
             }
-            const int end = std::min(n_prompt_2d, pos_2d + chunk_);
-            const int n   = end - pos_2d;
-            const bool is_last = (end == n_prompt_2d);
-            if (!inkling2_2dsd_prefill_chunk(backend_, weights_, cache_, req.prompt.data() + pos_2d, n, pos_2d, is_last,
-                                             first_tok, is_last ? first_logits_ptr : nullptr)) {
-                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd prefill failed");
-                return result;
+            int seg_end = n_prompt_2d;
+            if (req.snap_slot >= 0 && req.snap_pos > pos_2d && req.snap_pos < seg_end) {
+                seg_end = req.snap_pos;
             }
-            pos_2d = end;
-            if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
+            const int seg_len = seg_end - pos_2d;
+            const bool seg_is_last = (seg_end == n_prompt_2d);
+            const bool seg_want_logits = seg_is_last && (!is_greedy || snap_full_prompt);
+            if (can_2dsd_wf && seg_len > wf_chunk_2d) {
+                int32_t seg_tok = -1;
+                last_logits_.clear();
+                last_logits_pos_ = -1;
+                if (!seg_want_logits) first_logits.clear();
+                if (!inkling2_2dsd_prefill_wavefront(
+                        backend_, weights_, cache_, req.prompt.data() + pos_2d,
+                        seg_len, pos_2d, wf_chunk_2d,
+                        seg_is_last ? first_tok : seg_tok,
+                        seg_want_logits ? first_logits_ptr : nullptr)) {
+                    result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd wavefront prefill failed");
+                    return result;
+                }
+                pos_2d = seg_end;
+                if (seg_want_logits && !first_logits.empty()) {
+                    last_logits_ = first_logits;
+                    last_logits_pos_ = pos_2d;
+                }
+                if (req.snap_slot >= 0 && req.snap_pos == pos_2d) {
+                    snapshot_save(req.snap_slot);
+                }
+                if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
+                continue;
+            }
+            while (pos_2d < seg_end) {
+                if (io.is_cancelled()) {
+                    result.fail(GenerateErrorCode::Cancelled, "cancelled during 2dsd prefill");
+                    return result;
+                }
+                const int end = std::min(seg_end, pos_2d + chunk_);
+                const int n   = end - pos_2d;
+                const bool is_last = (end == n_prompt_2d);
+                const bool want_logits = is_last && (!is_greedy || snap_full_prompt);
+                last_logits_.clear();
+                last_logits_pos_ = -1;
+                if (!want_logits) first_logits.clear();
+                if (!inkling2_2dsd_prefill_chunk(backend_, weights_, cache_, req.prompt.data() + pos_2d, n, pos_2d, is_last,
+                                                 first_tok, want_logits ? &first_logits : nullptr)) {
+                    result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd prefill failed");
+                    return result;
+                }
+                pos_2d = end;
+                if (want_logits && !first_logits.empty()) {
+                    last_logits_ = first_logits;
+                    last_logits_pos_ = pos_2d;
+                }
+                if (req.snap_slot >= 0 && req.snap_pos == pos_2d) {
+                    snapshot_save(req.snap_slot);
+                }
+                if (io.observer) io.observer("prefill_chunk", { pos_2d, n_prompt_2d });
+            }
+        }
+        if (restored == n_prompt_2d && is_greedy && first_tok < 0 && !first_logits.empty()) {
+            first_tok = (int32_t) (std::max_element(first_logits.begin(), first_logits.end()) - first_logits.begin());
         }
         const auto t_pre1 = std::chrono::steady_clock::now();
         result.prefill_s = std::chrono::duration<double>(t_pre1 - t_pre0).count();
@@ -919,30 +997,30 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             result.succeed();
             return result;
         }
+        last_logits_.clear();
+        last_logits_pos_ = -1;
 
-        // Exact stochastic sampling state (used only when !is_greedy; zero overhead for greedy!)
-        const bool use_fast_gpu_2d = !is_greedy && req.sampler.temp > 0.0f &&
-            req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
-            req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
-        const float fast_temp_2d = use_fast_gpu_2d ? req.sampler.temp : 0.0f;
         const int n_vocab_2d = weights_.n_vocab_unpadded;
-        std::mt19937_64 rng_2d(request_rng_seed(req.sampler));
         std::vector<int32_t> history_2d;
-        std::vector<float> scratch_2d;
         if (!is_greedy) {
             history_2d = req.prompt;
-            scratch_2d.resize((size_t) n_vocab_2d);
-            if (!first_logits.empty()) {
-                std::memcpy(scratch_2d.data(), first_logits.data(), (size_t) n_vocab_2d * sizeof(float));
-                first_tok = sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
+            Inkling2TwoDSDDepthRSample first;
+            first.logits = std::move(first_logits);
+            first_tok = inkling2_sample_target(first, n_vocab_2d, req.sampler,
+                                                history_2d, rng_2d);
+            if (first_tok < 0) {
+                result.fail(GenerateErrorCode::PrefillFailed, "inkling2 2dsd missing prefill logits");
+                return result;
             }
         }
         ThinkingBudget budget(req.budget_hook, req.n_gen);
         bool cancelled = false;
+        shortlist_.begin(weights_, req.prompt);
         auto commit_2d = [&](int32_t & tok) -> bool {
             tok = budget.apply(tok).token;
             result.budget_forced_close = budget.forced_close();
             result.tokens.push_back(tok);
+            shortlist_.observe(tok);
             if (!is_greedy) history_2d.push_back(tok);
             io.emit(tok);
             if (io.is_cancelled()) {
@@ -953,13 +1031,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         };
 
         Inkling2TwoDSDAdvanceSampleOut last_sample;
-        last_sample.fast_temp = fast_temp_2d;
+        if (!req.sampler.seeded() && inkling2_can_use_candidates(req.sampler)) {
+            last_sample.fast_temp = req.sampler.temp;
+        }
 
         class GpuTwoDSDRunner final : public Inkling2TwoDSDRunner {
         public:
             GpuTwoDSDRunner(ggml_backend_t b, const Inkling2Weights & w, Inkling2Cache & c, bool split,
-                            Inkling2TwoDSDAdvanceSampleOut * sample_out)
-                : b_(b), w_(w), c_(c), split_(split), sample_out_(sample_out) {}
+                            Inkling2DraftShortlist & shortlist, Inkling2TwoDSDAdvanceSampleOut * sample_out)
+                : b_(b), w_(w), c_(c), split_(split), shortlist_(shortlist), sample_out_(sample_out) {}
             int prefix_length() const override { return c_.tree.prefix_len; }
             int max_nodes() const override { return c_.tree.max_nodes; }
             int max_ctx() const override { return c_.max_ctx; }
@@ -975,62 +1055,30 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
             }
             bool draft_batch(const std::vector<Inkling2TwoDSDDraftReq> & reqs,
                              std::vector<Inkling2TwoDSDDraftOut> & out) override {
-                return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out);
+                return inkling2_2dsd_draft_batch(b_, w_, c_, reqs, out, &shortlist_);
             }
         private:
             ggml_backend_t b_;
             const Inkling2Weights & w_;
             Inkling2Cache & c_;
             bool split_;
+            Inkling2DraftShortlist & shortlist_;
             Inkling2TwoDSDAdvanceSampleOut * sample_out_;
         };
 
         Inkling2TwoDSDSamplerHooks sample_hooks;
         if (!is_greedy) {
-            sample_hooks.capture = [&](int row_idx, Inkling2TwoDSDDepthRSample & out) {
-                out.top_cands.clear();
-                out.logits.clear();
-                if (use_fast_gpu_2d && (size_t) (row_idx + 1) * 516 <= last_sample.top_cands.size()) {
-                    const int32_t * rc = last_sample.top_cands.data() + (size_t) row_idx * 516;
-                    std::vector<std::pair<int32_t, float>> tmp_probs;
-                    double tmp_cum = 0.0;
-                    if (try_build_exact_cands_2dsd(rc, req.sampler, tmp_probs, tmp_cum)) {
-                        out.top_cands.assign(rc, rc + 516);
-                        return;
-                    }
-                }
-                // Rare flat high-temperature row or active penalties/grammar: fetch only this 1 row
-                if (last_sample.logits_dev) {
-                    out.logits.resize((size_t) n_vocab_2d);
-                    ggml_backend_tensor_get(last_sample.logits_dev, out.logits.data(),
-                        (size_t) row_idx * n_vocab_2d * sizeof(float), (size_t) n_vocab_2d * sizeof(float));
-                }
+            sample_hooks.capture = [&](int row, Inkling2TwoDSDDepthRSample & out) {
+                inkling2_capture_target(last_sample, row, req.sampler, out);
             };
-            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int32_t greedy_tok) -> int32_t {
-                if (payload.top_cands.size() >= 516) {
-                    std::vector<std::pair<int32_t, float>> probs;
-                    double cum = 0.0;
-                    if (try_build_exact_cands_2dsd(payload.top_cands.data(), req.sampler, probs, cum)) {
-                        std::uniform_real_distribution<double> u01(0.0, cum);
-                        const double r = u01(rng_2d);
-                        double acc = 0.0;
-                        for (size_t j = 0; j < probs.size(); ++j) {
-                            acc += probs[j].second;
-                            if (r <= acc || j + 1 == probs.size()) return probs[j].first;
-                        }
-                    }
-                }
-                if (!payload.logits.empty()) {
-                    std::memcpy(scratch_2d.data(), payload.logits.data(), (size_t) n_vocab_2d * sizeof(float));
-                    return sample_logits(scratch_2d.data(), n_vocab_2d, req.sampler, history_2d, rng_2d);
-                }
-                return greedy_tok;
+            sample_hooks.sample = [&](const Inkling2TwoDSDDepthRSample & payload, int) {
+                return inkling2_sample_target(payload, n_vocab_2d, req.sampler, history_2d, rng_2d);
             };
         }
 
         const auto td_cfg = inkling2_2dsd_default_config(weights_.n_passes, weights_.twodsd.block_size);
         const bool is_dual_2dsd = (weights_.expert_backend && weights_.split_exp > 0);
-        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, is_greedy ? nullptr : &last_sample);
+        GpuTwoDSDRunner runner(backend_, weights_, cache_, is_dual_2dsd, shortlist_, is_greedy ? nullptr : &last_sample);
         Inkling2TwoDSDStats td_stats;
         std::string td_err;
 
@@ -1055,12 +1103,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         result.succeed();
         return result;
     }
-    // Exact GPU top-candidate fast path for standard stochastic sampling (temp > 0, no penalties/grammar):
-    // Extracts <=256 candidates + exact full-vocab Z on GPU in ~20 us (cuts non-greedy CPU stall from 17 ms -> 0.02 ms!).
-    const bool use_fast_gpu_sample = !is_greedy && req.sampler.temp > 0.0f &&
-        req.sampler.min_p <= 0.0f &&
-        req.sampler.rep_pen <= 1.0f && req.sampler.freq_pen == 0.0f &&
-        req.sampler.pres_pen == 0.0f && req.sampler.constraint == nullptr;
+    // Seeded draws always use sample_logits, including its CDF ordering.
+    const bool use_fast_gpu_sample = !req.sampler.seeded() && inkling2_can_use_candidates(req.sampler);
     const float fast_temp = use_fast_gpu_sample ? req.sampler.temp : 0.0f;
     const int n_vocab = weights_.n_vocab_unpadded;
     const bool use_stochastic_dspark = use_dspark &&
@@ -1068,7 +1112,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         stochastic_spec_eligible(req.sampler);
 
     int pos = restored;
-    std::vector<float> logits = last_logits_;
+    const bool have_restored_logits = (restored > 0 && !last_logits_.empty() && last_logits_pos_ == restored);
+    std::vector<float> logits = have_restored_logits ? last_logits_ : std::vector<float>{};
     int32_t greedy_tok = -1;
 
     // ─── Prefill (3-Pass Wavefront Loop-Fused when >= 2 chunks, else chunked) ──
@@ -1085,6 +1130,9 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     const bool use_wavefront = weights_.is_loop && weights_.n_passes == 3 &&
         req.snap_slot < 0 && wf_chunk >= 32 && (wf_rem >= wf_chunk * 2);
     if (use_wavefront) {
+        last_logits_.clear();
+        last_logits_pos_ = -1;
+        if (cache_.tree.active) cache_.tree.tree_synced = false;
         const bool wf_covers_all = (wf_end == (int) req.prompt.size());
         Inkling2ForwardOut r = inkling2_prefill_wavefront(
             backend_, weights_, cache_, req.prompt.data() + pos, wf_rem, pos, wf_chunk,
@@ -1098,6 +1146,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (!r.logits.empty()) {
             logits.assign(r.logits.end() - n_vocab, r.logits.end());
             last_logits_ = logits;
+            last_logits_pos_ = pos;
         }
     }
     while (pos < (int) req.prompt.size()) {
@@ -1113,6 +1162,9 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         const bool is_last_chunk = (end == (int) req.prompt.size());
         const bool need_l = is_last_chunk && !is_greedy;
 
+        last_logits_.clear();
+        last_logits_pos_ = -1;
+        if (cache_.tree.active) cache_.tree.tree_synced = false;
         Inkling2ForwardOut r = inkling2_forward(
             backend_, weights_, cache_, req.prompt.data() + pos, n, pos,
             /*verify=*/false, /*need_logits=*/need_l || (req.snap_slot >= 0 && req.snap_pos == end),
@@ -1126,6 +1178,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
         if (!r.logits.empty()) {
             logits.assign(r.logits.end() - n_vocab, r.logits.end());
             last_logits_ = logits;
+            last_logits_pos_ = pos;
         }
         if (req.snap_slot >= 0 && req.snap_pos == pos) {
             snapshot_save(req.snap_slot);
@@ -1147,22 +1200,13 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     auto sample_row = [&](const float * row) -> int32_t {
         return (int32_t) sample_logits(row, n_vocab, req.sampler, history, rng);
     };
-    // Exact fast sampler over GPU-extracted top-256 candidates + exact full-vocab Z (auto-fallback to full row if needed!)
     std::vector<float> fallback_row;
-    std::vector<std::pair<double, int32_t>> fast_cands;
+    Inkling2Distribution fast_cands;
     auto sample_row_fast = [&](const Inkling2ForwardOut & fr, int row_idx) -> int32_t {
         if (!fr.top_cands.empty()) {
             const int32_t * rc = fr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
-            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands)) {
-                double cum = 0.0;
-                for (const auto & c : fast_cands) cum += c.first;
-                std::uniform_real_distribution<double> u01(0.0, cum);
-                double r = u01(rng);
-                double acc = 0.0;
-                for (size_t j = 0; j < fast_cands.size(); ++j) {
-                    acc += fast_cands[j].first;
-                    if (r <= acc || j + 1 == fast_cands.size()) return fast_cands[j].second;
-                }
+            if (inkling2_top_cands_sample_distribution(rc, n_vocab, req.sampler, fast_cands)) {
+                return sampler_draw(fast_cands, std::uniform_real_distribution<double>()(rng));
             }
             // Rare fallback (flat high-temperature distribution): fetch only this single row
             if (fr.logits_dev) {
@@ -1177,11 +1221,15 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
     ThinkingBudget budget(req.budget_hook, req.n_gen);
 
     bool cancelled = false;
+    if (use_dspark) {
+        cache_.dspark_shortlist.begin(weights_, req.prompt);
+    }
     auto commit = [&](int32_t & tok) -> bool {
         tok = budget.apply(tok).token;
         result.budget_forced_close = budget.forced_close();
         result.tokens.push_back(tok);
         history.push_back(tok);
+        if (use_dspark) cache_.dspark_shortlist.observe(tok);
         io.emit(tok);
         if (io.is_cancelled()) {
             cancelled = true;
@@ -1192,6 +1240,8 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
     const auto t_dec0 = std::chrono::steady_clock::now();
     int32_t next_tok = (is_greedy && greedy_tok >= 0) ? greedy_tok : sample_row(logits.data());
+    last_logits_.clear();
+    last_logits_pos_ = -1;
     bool more = commit(next_tok);
 
     long long total_drafts = 0;
@@ -1298,6 +1348,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                 verify_ids[0] = next_tok;
                 for (int i = 0; i < n_d; ++i) verify_ids[1 + i] = drafts[i];
 
+                if (cache_.tree.active) cache_.tree.tree_synced = false;
                 Inkling2ForwardOut vr = inkling2_forward(
                     backend_, weights_, cache_, verify_ids.data(), 1 + n_d, pos,
                     /*verify=*/true, /*need_logits=*/!is_greedy, /*capture_taps=*/true,
@@ -1317,18 +1368,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
                         p_dist.clear();
                         if (!vr.top_cands.empty() && use_fast_gpu_sample) {
                             const int32_t * rc = vr.top_cands.data() + (size_t) row_idx * kInkling2TopCandsRow;
-                            if (inkling2_top_cands_weights(rc, n_vocab, req.sampler, fast_cands) &&
-                                !fast_cands.empty()) {
-                                double Z = 0.0;
-                                for (const auto & c : fast_cands) Z += c.first;
-                                if (Z > 0.0 && std::isfinite(Z)) {
-                                    p_dist.reserve(fast_cands.size());
-                                    for (const auto & c : fast_cands) {
-                                        p_dist.push_back({(float) (c.first / Z), (int) c.second});
-                                    }
-                                    return;
-                                }
-                            }
+                            if (inkling2_top_cands_distribution(rc, n_vocab, req.sampler, p_dist)) return;
                         }
                         const float * row_ptr = nullptr;
                         if (!vr.top_cands.empty() && vr.logits_dev) {
@@ -1467,6 +1507,7 @@ GenerateResult Inkling2Backend::run(const GenerateRequest & req, const DaemonIO 
 
         // Autoregressive fallback / T=1 decode (zero PCIe hops on R9700!)
         const auto tar0 = std::chrono::steady_clock::now();
+        if (cache_.tree.active) cache_.tree.tree_synced = false;
         Inkling2ForwardOut r = inkling2_forward(
             backend_, weights_, cache_, &next_tok, 1, pos,
             /*verify=*/false, /*need_logits=*/!is_greedy, /*capture_taps=*/weights_.dspark.loaded,

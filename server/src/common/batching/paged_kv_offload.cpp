@@ -261,6 +261,7 @@ void PagedKvOffload::discard(int slot) {
 
 void PagedKvOffload::detach_tensors() {
     for (int s = 0; s < static_cast<int>(saved_.size()); ++s) discard(s);
+    transfer_.release();
     tensors_.clear();
     backend_ = nullptr;
 }

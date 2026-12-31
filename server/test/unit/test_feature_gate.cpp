@@ -472,6 +472,38 @@ void test_feature_gate_paged_attention_allows_fixed_local_chains() {
     CHECK(!gate_result(
         remote_chain, "qwen35", PlacementBackend::Cuda).empty());
 
+    // Local HIP DeepSeek V4.1 accepts --paged-attention + --draft (batched DSpark),
+    // while rejecting CUDA, DDTree, layer-split, tensor-parallel, remote draft, and fa_window.
+    {
+        BackendArgs ds41_dspark = gate_args_hip_deepseek4();
+        ds41_dspark.paged_attention = true;
+        ds41_dspark.max_concurrency = 4;
+        ds41_dspark.draft_path = "/nonexistent/dspark.gguf";
+        CHECK(gate_result(ds41_dspark, "deepseek41", PlacementBackend::Hip).empty());
+        CHECK(!gate_result(ds41_dspark, "deepseek41", PlacementBackend::Cuda).empty());
+        CHECK(!gate_result(ds41_dspark, "deepseek4", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_ddtree = ds41_dspark;
+        ds41_ddtree.ddtree_mode = true;
+        CHECK(!gate_result(ds41_ddtree, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_remote = ds41_dspark;
+        ds41_remote.remote_draft.ipc_bin = "/usr/bin/draft-ipc";
+        CHECK(!gate_result(ds41_remote, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_split = ds41_dspark;
+        CHECK(parse_placement_device_list("hip:0,hip:1", ds41_split.device));
+        CHECK(!gate_result(ds41_split, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_tp = ds41_split;
+        ds41_tp.device.split_mode = TargetSplitMode::Tensor;
+        CHECK(!gate_result(ds41_tp, "deepseek41", PlacementBackend::Hip).empty());
+
+        BackendArgs ds41_win = ds41_dspark;
+        ds41_win.fa_window = 4096;
+        CHECK(!gate_result(ds41_win, "deepseek41", PlacementBackend::Hip).empty());
+    }
+
     BackendArgs ddtree = base;
     ddtree.ddtree_mode = true;
     CHECK(!gate_result(ddtree, "qwen35", PlacementBackend::Cuda).empty());
@@ -794,17 +826,17 @@ void test_model_capability_tables() {
     // arch_is_supported() must match create_backend()'s dispatch chain.
     for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "laguna",
                               "qwen3", "gemma4", "deepseek4", "muse_glimmer",
-                              "muse-glimmer"}) {
+                              "muse-glimmer", "nemochonk"}) {
         CHECK(arch_is_supported(arch));
     }
     CHECK(!arch_is_supported(""));
     CHECK(!arch_is_supported("qwen36"));  // model_card has a branch; the factory does not
     CHECK(!arch_is_supported("llama"));
 
-    CHECK(arch_supports_pflash_compression("deepseek4"));
     // The drafter scores for any target: every model Lucebox serves compresses.
     for (const char * arch : {"qwen35", "qwen3", "qwen4exp", "deepseek4", "deepseek41",
-                              "inkling2_loop", "inkling2"}) {
+                              "inkling2_loop", "inkling2", "muse_glimmer", "muse-glimmer",
+                              "nemochonk"}) {
         CHECK(arch_supports_pflash_compression(arch));
     }
 
@@ -815,7 +847,6 @@ void test_model_capability_tables() {
 
     CHECK(!arch_supports_layer_split("qwen4exp"));
     CHECK(!arch_supports_remote_draft("qwen4exp"));
-    CHECK(arch_supports_pflash_compression("qwen4exp"));
 
     // Muse Glimmer rows: supports layer splitting and decode_draft in both
     // placements; paged attention is monolithic-only.
@@ -852,11 +883,16 @@ void test_qwen4exp_mtp_options() {
 
 void test_deepseek41_paged_unqualified_switches() {
     // The backend refuses these under paged V4.1 serving, and the server
-    // leaves a profile's defaults for them out; ordinary switches stay.
+    // leaves a profile's defaults for them out; qualified and ordinary switches stay.
     CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_GROUPED_MMVQ"));
     CHECK(deepseek41_paged_unqualified_env("LUCE_CUDA_MMVQ_MOE_ROWS_PER_BLOCK"));
-    CHECK(deepseek41_paged_unqualified_env("GGML_CUDA_BATCH_PEER_COPIES"));
+    CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_COARSE_OWNER"));
+    CHECK(deepseek41_paged_unqualified_env("LUCE_DS4_TP_FUSED_HC_JOIN"));
     CHECK(deepseek41_paged_unqualified_env("LUCE_MOE_Q8_HANDOFF"));
+    // Qualified on resident dual-GPU paged V4.1 serving:
+    CHECK(!deepseek41_paged_unqualified_env("GGML_CUDA_BATCH_PEER_COPIES"));
+    CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_DEVICE_JOIN"));
+    CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_ROUTE_PREFORK"));
     CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_FUSE_ROUTER"));
     // Paged steps always run what this one selects, so it changes nothing.
     CHECK(!deepseek41_paged_unqualified_env("LUCE_DS4_TP_NATIVE_ROUTE_WIDTH"));
@@ -1025,6 +1061,56 @@ void test_feature_gate_ple_requires_qwen4exp() {
     CHECK(!gate_result(args, "deepseek41", PlacementBackend::Hip).empty());
 }
 
+void test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency() {
+    BackendAdmissionContext pflash;
+    pflash.pflash_enabled = true;
+    pflash.pflash_drafter_configured = true;
+
+    // Muse Glimmer: PFlash + --paged-attention + --max-concurrency > 1 OK;
+    // paged C=1 + PFlash rejected.
+    for (const char * arch : {"muse_glimmer", "muse-glimmer"}) {
+        BackendArgs conc;
+        conc.model_path = "/nonexistent/muse.gguf";
+        conc.device.backend = PlacementBackend::Hip;
+        conc.device.gpu = 0;
+        conc.paged_attention = true;
+        conc.max_concurrency = 4;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip, pflash).empty());
+        BackendArgs cuda_conc = conc;
+        cuda_conc.device.backend = PlacementBackend::Cuda;
+        CHECK(gate_result(cuda_conc, arch, PlacementBackend::Cuda, pflash).empty());
+
+        BackendArgs paged_c1 = conc;
+        paged_c1.max_concurrency = 1;
+        CHECK(gate_result(paged_c1, arch, PlacementBackend::Hip, pflash)
+                  .find("--max-concurrency > 1") != std::string::npos);
+    }
+
+    // NemoChonk: non-paged --max-concurrency 2 (with/without PFlash) OK,
+    // --max-concurrency 3 rejected, --paged-attention rejected.
+    BackendArgs nemo;
+    nemo.model_path = "/nonexistent/nemochonk.gguf";
+    nemo.device.backend = PlacementBackend::Hip;
+    nemo.device.gpu = 0;
+    nemo.device.max_ctx = 32768;
+
+    BackendArgs nemo_c2 = nemo;
+    nemo_c2.max_concurrency = 2;
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip).empty());
+    CHECK(gate_result(nemo_c2, "nemochonk", PlacementBackend::Hip, pflash).empty());
+
+    BackendArgs nemo_c3 = nemo;
+    nemo_c3.max_concurrency = 3;
+    CHECK(gate_result(nemo_c3, "nemochonk", PlacementBackend::Hip)
+              .find("1..2") != std::string::npos);
+
+    BackendArgs nemo_paged = nemo;
+    nemo_paged.paged_attention = true;
+    CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
+    nemo_paged.max_concurrency = 2;
+    CHECK(!gate_result(nemo_paged, "nemochonk", PlacementBackend::Hip).empty());
+}
+
 void test_feature_gate_lora_by_architecture_and_placement() {
     CHECK(arch_supports_lora("qwen35", false));
     CHECK(arch_supports_lora("qwen35", true));
@@ -1158,5 +1244,6 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_inkling2_hip_only_and_verify_width();
     test_paged_kv_auto_pool_sizing();
     test_feature_gate_ple_requires_qwen4exp();
+    test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency();
     test_feature_gate_lora_by_architecture_and_placement();
 }

@@ -1067,4 +1067,13 @@ done:
     return result;
 }
 
+void geometric_sampler_release_device(int device) {
+    if (scratch.device == device) {
+        scratch.reset();
+    }
+    if (g_dev_scratch.device == device) {
+        g_dev_scratch.reset();
+    }
+}
+
 }  // namespace luce::common

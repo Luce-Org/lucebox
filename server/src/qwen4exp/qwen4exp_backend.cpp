@@ -9,6 +9,9 @@
 #include "common/parallel_upload.h"
 #include "common/peer_access.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#endif
 #include "common/snapshot_backend.h"
 #include "pflash/pflash_window.h"
 
@@ -977,6 +980,14 @@ int Qwen4ExpBackend::plan_chunk(Qwen4ExpChunkPlan * plan) {
     return chosen;
 }
 
+static void release_qwen4exp_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
 void Qwen4ExpBackend::release_target() {
     for (int i = 0; i < kMaxSlots; ++i) {
         snapshot_free(i);
@@ -990,7 +1001,12 @@ void Qwen4ExpBackend::release_target() {
     free_qwen4exp_slot_states(slot_states_);
     vision_.reset();
     free_qwen4exp_weights(weights_);
-    ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
+    release_qwen4exp_gpu_thread_scratch(target_gpu());
+    ggml_backend_cuda_release_device(backend_);
+    if (weights_.expert_backend) {
+        release_qwen4exp_gpu_thread_scratch(expert_gpu());
+        ggml_backend_cuda_release_device(weights_.expert_backend);
+    }
 }
 
 // Slot 0 of the concurrency engine; with concurrent slots its recurrent state is
@@ -1306,14 +1322,19 @@ void Qwen4ExpBackend::release_device_state(bool keep_experts) {
     vision_.reset();
     free_qwen4exp_weights(weights_, keep_experts);
     const double s_weights = lap();
-    // The pools' cached blocks, retained graphs and the weight shadows keyed by the freed weights' addresses.
+    // Release the target GPU's pools, graphs, streams, BLAS handles and static scratch so a peer process
+    // takes the device cleanly with no lingering KFD queues or VRAM footprint under CWSR.
     if (backend_) {
-        ggml_backend_cuda_trim_pool(backend_); // also frees the bf16 weight shadows keyed by the freed weights' addresses
-        ggml_backend_synchronize(backend_);
+        release_qwen4exp_gpu_thread_scratch(target_gpu());
+        ggml_backend_cuda_release_device(backend_);
     }
     if (weights_.expert_backend) {
-        ggml_backend_cuda_trim_pool(weights_.expert_backend);
-        if (!keep_experts) ggml_backend_synchronize(weights_.expert_backend);
+        if (keep_experts) {
+            ggml_backend_cuda_trim_pool(weights_.expert_backend);
+        } else {
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
+        }
     }
     std::fprintf(stderr, "[qwen4exp] release stages: engine %.2f, caches %.2f, weights %.2f, pools %.2f s\n",
                  s_engine, s_caches, s_weights, lap());
@@ -1344,8 +1365,8 @@ bool Qwen4ExpBackend::release_gpus(const std::vector<int> & gpus, std::string & 
         free_qwen4exp_weights(weights_, /*keep_experts=*/false);
         free_kept_remote_bufs();
         if (weights_.expert_backend) {
-            ggml_backend_cuda_trim_pool(weights_.expert_backend);
-            ggml_backend_synchronize(weights_.expert_backend);
+            release_qwen4exp_gpu_thread_scratch(expert_gpu());
+            ggml_backend_cuda_release_device(weights_.expert_backend);
         }
     }
     held_ = want;
@@ -1745,7 +1766,15 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
     const auto t_dec0 = std::chrono::steady_clock::now();
     int32_t next = sample(logits.data());
     bool more = req.n_gen > 0 && commit(next);
-    if (mtp) mtp_pending.tok.assign(1, next);
+    const uint64_t vocab_owner = (mtp && spec && more) ? weights_.mtp_vocab_dyn.alloc_owner() : 0;
+    if (mtp) {
+        mtp_pending.tok.assign(1, next);
+        if (vocab_owner != 0) {
+            qwen4exp_mtp_vocab_reset(backend_, weights_, vocab_owner,
+                                     req.prompt.data(), (int) req.prompt.size());
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner, &next, 1);
+        }
+    }
     if (use_lookup) {   // the sequence so far: the prompt and the next input
         lookup_.reset();
         lookup_.append(history.data(), history.size());
@@ -1822,6 +1851,10 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
         accepted += step.decision.n_accepted;
         draft_s += step.draft_s;
         const int retained = step.decision.n_emitted;
+        if (vocab_owner != 0 && more && retained > 0) {
+            qwen4exp_mtp_vocab_observe(backend_, weights_, vocab_owner,
+                                       step.decision.emitted.data(), retained);
+        }
         next = step.decision.emitted[retained - 1];
         if (rows == Qwen4ExpRows::all) {
             logits_.assign(logits.begin() + (size_t) (retained - 1) * weights_.n_vocab,
@@ -2031,7 +2064,14 @@ ModelBackend::MemoryReport Qwen4ExpBackend::memory_report() const {
         cache_, seq_caches_, slot_states_, snapshots_.data(), kMaxSlots,
         live_slot_, displaced_.data(), &kept_remote_bufs_);
     if (report.available) {
-        if (batch_engine_) report.cache.live_tokens = -1;
+        if (batch_engine_) {
+            report.cache.live_tokens = -1;
+            batch_engine_->append_live_slots(report.cache.slots);
+        } else if (cache_.buf && live_slot_ >= 0 && live_slot_ < kMaxSlots) {
+            report.snapshots.push_back(
+                {live_slot_, cache_.cur_pos, /*bytes=*/0,
+                 /*host=*/false, /*host_copy_bytes=*/0, /*live_slot=*/0});
+        }
         report.cache.host_state_bytes +=
             (uint64_t) (tokens_.capacity() * sizeof(int32_t)) +
             (uint64_t) (logits_.capacity() * sizeof(float));
@@ -2250,12 +2290,15 @@ GenerateResult Qwen4ExpBackend::restore_and_generate_impl(
         // ponytail: otherwise cold; falling back to the deepest whole snapshot needs the server to know, add if
         // interleaved sessions on a pooled cache matter.
         const auto & snap = snapshots_[slot];
-        if (snap.rows_in_pager && (tokens_.size() < snap.tokens.size() ||
+        const bool live_text_ok = !cache_.rope.has_images() ||
+            (cache_.rope.first_image_begin > 0 && snap.cur_pos <= cache_.rope.first_image_begin);
+        if (snap.rows_in_pager && (!live_text_ok ||
+                                   tokens_.size() < snap.tokens.size() ||
                                    !std::equal(snap.tokens.begin(), snap.tokens.end(), tokens_.begin()))) {
             return generate_impl(req, io);
         }
         const bool live_kv_prefix =
-            !snap.rows_in_pager && !cache_.kvflash &&
+            live_text_ok && !snap.rows_in_pager && !cache_.kvflash &&
             cache_.cur_pos >= snap.cur_pos &&
             tokens_.size() >= snap.tokens.size() &&
             snap.tokens.size() == (size_t) snap.cur_pos &&

@@ -2,6 +2,7 @@
 #include "pinned_stage.h"
 
 #include "ggml-alloc.h"
+#include "ggml-cuda.h"
 #include "ddtree.h"
 
 #include <cstdio>
@@ -13,6 +14,153 @@
 namespace luce::common {
 
 namespace {
+
+struct MarkovChainGraph {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph *  gf  = nullptr;
+    ggml_tensor *  inp_hidden = nullptr;
+    ggml_tensor *  inp_confidence_hidden = nullptr;
+    ggml_tensor *  inp_seed   = nullptr;
+    ggml_tensor *  base       = nullptr;          // [vocab, n_positions]
+    std::vector<ggml_tensor *> toks;              // corrected argmax per depth
+    std::vector<ggml_tensor *> corrected;         // corrected logits per depth
+    std::vector<ggml_tensor *> confidence;        // optional sigmoid score per depth
+    std::vector<ggml_tensor *> logit_margin;      // optional |top1 - top2| per depth
+};
+
+// Compose PR 705's graph reuse with the optional confidence and logit-margin
+// outputs used by adaptive verification. The graph closes over tensor
+// identities, so all optional weights and output modes belong in the key.
+struct MarkovChainGraphCache {
+    MarkovChainGraph graph;
+    uint64_t generation = 0;
+    std::vector<uint8_t> arena;
+    ggml_gallocr_t allocator = nullptr;
+    bool built = false;
+    const void * lm_head = nullptr;
+    const void * markov_w1 = nullptr;
+    const void * markov_w2 = nullptr;
+    const void * confidence_w = nullptr;
+    const void * confidence_b = nullptr;
+    ggml_backend_t backend = nullptr;
+    int n_candidates = -1;
+    bool want_confidence = false;
+    bool want_logit_margin = false;
+    // Pinned staging for the per-call uploads and readbacks.
+    PinnedStage stage;
+
+    bool matches(const DraftWeights & dw, ggml_tensor * head,
+                 ggml_backend_t candidate_backend, int candidate_count,
+                 bool confidence, bool logit_margin,
+                 uint64_t current_generation) const {
+        return built && generation == current_generation &&
+               lm_head == head && backend == candidate_backend &&
+               n_candidates == candidate_count &&
+               want_confidence == confidence &&
+               want_logit_margin == logit_margin &&
+               markov_w1 == dw.dspark.markov_w1 &&
+               markov_w2 == dw.dspark.markov_w2 &&
+               confidence_w == dw.dspark.confidence_w &&
+               confidence_b == dw.dspark.confidence_b;
+    }
+
+    // Free the context before build_markov_chain_graph() may grow the arena
+    // that backs it. Keep the allocator so its backend buffer can be reused.
+    void invalidate() {
+        if (graph.ctx) ggml_free(graph.ctx);
+        graph = MarkovChainGraph{};
+        built = false;
+    }
+
+    void release() {
+        invalidate();
+        if (allocator) {
+            ggml_gallocr_free(allocator);
+            allocator = nullptr;
+        }
+        stage.release();
+        backend = nullptr;
+        lm_head = markov_w1 = markov_w2 = confidence_w = confidence_b = nullptr;
+    }
+};
+
+struct SplitChainCache {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph *  gf  = nullptr;
+    ggml_tensor *  inp_hidden = nullptr;
+    ggml_tensor *  inp_confidence_hidden = nullptr;
+    ggml_tensor *  inp_seed = nullptr;
+    std::vector<ggml_tensor *> toks;
+    std::vector<ggml_tensor *> confidence;
+    std::vector<uint8_t> arena;
+    ggml_gallocr_t allocator = nullptr;
+    ggml_backend_t alloc_backend = nullptr;
+    PinnedStage stage;
+    bool built = false;
+    uint64_t generation = 0;
+    const void * lm_head = nullptr;
+    const void * w1 = nullptr;
+    const void * w2 = nullptr;
+    const void * id = nullptr;
+    ggml_backend_t backend = nullptr;
+    int64_t row_offset = -1;
+    int64_t n_rows = -1;
+    int n_candidates = -1;
+    bool want_confidence = false;
+
+    void invalidate() {
+        if (ctx) ggml_free(ctx);
+        ctx = nullptr;
+        gf = nullptr;
+        inp_hidden = inp_confidence_hidden = inp_seed = nullptr;
+        toks.clear();
+        confidence.clear();
+        built = false;
+    }
+
+    void release() {
+        invalidate();
+        if (allocator) {
+            ggml_gallocr_free(allocator);
+            allocator = nullptr;
+        }
+        alloc_backend = nullptr;
+        stage.release();
+        backend = nullptr;
+        lm_head = w1 = w2 = id = nullptr;
+    }
+};
+
+struct ThreadDsparkCaches {
+    ggml_gallocr_t step_galloc = nullptr;
+    ggml_backend_t step_backend = nullptr;
+    ggml_gallocr_t topk_galloc = nullptr;
+    ggml_backend_t topk_backend = nullptr;
+    MarkovChainGraphCache fused;
+    SplitChainCache split;
+
+    void release() {
+        if (step_galloc) {
+            ggml_gallocr_free(step_galloc);
+            step_galloc = nullptr;
+            step_backend = nullptr;
+        }
+        if (topk_galloc) {
+            ggml_gallocr_free(topk_galloc);
+            topk_galloc = nullptr;
+            topk_backend = nullptr;
+        }
+        fused.release();
+        split.release();
+    }
+
+    ~ThreadDsparkCaches() { release(); }
+};
+
+ThreadDsparkCaches & thread_dspark_caches() {
+    static thread_local ThreadDsparkCaches caches;
+    return caches;
+}
 
 bool dspark_step(const DraftWeights & dw,
                  ggml_backend_t backend,
@@ -77,11 +225,16 @@ bool dspark_step(const DraftWeights & dw,
         ggml_build_forward_expand(gf, conf);
     }
 
-    static thread_local ggml_gallocr_t galloc = nullptr;
-    if (!galloc) {
-        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ThreadDsparkCaches & tc = thread_dspark_caches();
+    if (tc.step_galloc && tc.step_backend != backend) {
+        ggml_gallocr_free(tc.step_galloc);
+        tc.step_galloc = nullptr;
     }
-    if (!ggml_gallocr_alloc_graph(galloc, gf)) {
+    if (!tc.step_galloc) {
+        tc.step_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        tc.step_backend = backend;
+    }
+    if (!tc.step_galloc || !ggml_gallocr_alloc_graph(tc.step_galloc, gf)) {
         std::fprintf(stderr, "dspark_step: gallocr_alloc_graph failed\n");
         ggml_free(ctx);
         return false;
@@ -189,65 +342,12 @@ uint64_t dspark_chain_graph_build_count() {
     return g_dspark_chain_graph_builds.load(std::memory_order_acquire);
 }
 
+void dspark_release_thread_caches() {
+    dspark_note_drafter_lifecycle();
+    thread_dspark_caches().release();
+}
+
 namespace {
-
-struct MarkovChainGraph {
-    ggml_context * ctx = nullptr;
-    ggml_cgraph *  gf  = nullptr;
-    ggml_tensor *  inp_hidden = nullptr;
-    ggml_tensor *  inp_confidence_hidden = nullptr;
-    ggml_tensor *  inp_seed   = nullptr;
-    ggml_tensor *  base       = nullptr;          // [vocab, n_positions]
-    std::vector<ggml_tensor *> toks;              // corrected argmax per depth
-    std::vector<ggml_tensor *> corrected;         // corrected logits per depth
-    std::vector<ggml_tensor *> confidence;        // optional sigmoid score per depth
-    std::vector<ggml_tensor *> logit_margin;      // optional |top1 - top2| per depth
-};
-
-// Compose PR 705's graph reuse with the optional confidence and logit-margin
-// outputs used by adaptive verification. The graph closes over tensor
-// identities, so all optional weights and output modes belong in the key.
-struct MarkovChainGraphCache {
-    MarkovChainGraph graph;
-    uint64_t generation = 0;
-    std::vector<uint8_t> arena;
-    ggml_gallocr_t allocator = nullptr;
-    bool built = false;
-    const void * lm_head = nullptr;
-    const void * markov_w1 = nullptr;
-    const void * markov_w2 = nullptr;
-    const void * confidence_w = nullptr;
-    const void * confidence_b = nullptr;
-    ggml_backend_t backend = nullptr;
-    int n_candidates = -1;
-    bool want_confidence = false;
-    bool want_logit_margin = false;
-    // Pinned staging for the per-call uploads and readbacks.
-    PinnedStage stage;
-
-    bool matches(const DraftWeights & dw, ggml_tensor * head,
-                 ggml_backend_t candidate_backend, int candidate_count,
-                 bool confidence, bool logit_margin,
-                 uint64_t current_generation) const {
-        return built && generation == current_generation &&
-               lm_head == head && backend == candidate_backend &&
-               n_candidates == candidate_count &&
-               want_confidence == confidence &&
-               want_logit_margin == logit_margin &&
-               markov_w1 == dw.dspark.markov_w1 &&
-               markov_w2 == dw.dspark.markov_w2 &&
-               confidence_w == dw.dspark.confidence_w &&
-               confidence_b == dw.dspark.confidence_b;
-    }
-
-    // Free the context before build_markov_chain_graph() may grow the arena
-    // that backs it. Keep the allocator so its backend buffer can be reused.
-    void invalidate() {
-        if (graph.ctx) ggml_free(graph.ctx);
-        graph = MarkovChainGraph{};
-        built = false;
-    }
-};
 
 bool dspark_chain_graph_cache_disabled() {
     static const bool disabled = [] {
@@ -411,7 +511,7 @@ bool dspark_markov_correct_greedy_chain_fused(const DraftWeights & dw,
     const int hdim   = dw.n_embd;
     const int n_cand = q_len - 1;
 
-    static thread_local MarkovChainGraphCache cache;
+    MarkovChainGraphCache & cache = thread_dspark_caches().fused;
     const bool want_confidence = confidence_out != nullptr;
     const bool want_logit_margin = logit_margin_out != nullptr;
     if (confidence_out) confidence_out->clear();
@@ -529,45 +629,6 @@ bool dspark_markov_correct_greedy_chain_fused(const DraftWeights & dw,
     return true;
 }
 
-namespace {
-
-struct SplitChainCache {
-    ggml_context * ctx = nullptr;
-    ggml_cgraph *  gf  = nullptr;
-    ggml_tensor *  inp_hidden = nullptr;
-    ggml_tensor *  inp_confidence_hidden = nullptr;
-    ggml_tensor *  inp_seed = nullptr;
-    std::vector<ggml_tensor *> toks;
-    std::vector<ggml_tensor *> confidence;
-    std::vector<uint8_t> arena;
-    ggml_gallocr_t allocator = nullptr;
-    ggml_backend_t alloc_backend = nullptr;
-    PinnedStage stage;
-    bool built = false;
-    uint64_t generation = 0;
-    const void * lm_head = nullptr;
-    const void * w1 = nullptr;
-    const void * w2 = nullptr;
-    const void * id = nullptr;
-    ggml_backend_t backend = nullptr;
-    int64_t row_offset = -1;
-    int64_t n_rows = -1;
-    int n_candidates = -1;
-    bool want_confidence = false;
-
-    void invalidate() {
-        if (ctx) ggml_free(ctx);
-        ctx = nullptr;
-        gf = nullptr;
-        inp_hidden = inp_confidence_hidden = inp_seed = nullptr;
-        toks.clear();
-        confidence.clear();
-        built = false;
-    }
-};
-
-}  // namespace
-
 bool dspark_markov_chain_vocab_split(const DraftWeights & dw,
                                      ggml_backend_t backend,
                                      ggml_tensor * lm_head,
@@ -594,7 +655,7 @@ bool dspark_markov_chain_vocab_split(const DraftWeights & dw,
          dw.dspark.confidence_dim == hdim + dw.dspark.markov_rank);
     if (confidence_out) confidence_out->clear();
 
-    static thread_local SplitChainCache c;
+    SplitChainCache & c = thread_dspark_caches().split;
     const uint64_t generation = dspark_drafter_generation();
     const bool reuse = c.built && c.generation == generation && c.lm_head == lm_head &&
         c.w1 == split.markov_w1 && c.w2 == split.markov_w2 && c.id == split.id &&
@@ -760,11 +821,16 @@ bool dspark_markov_project_topk(const DraftWeights & dw,
         return false;
     }
 
-    static thread_local ggml_gallocr_t galloc_topk = nullptr;
-    if (!galloc_topk) {
-        galloc_topk = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ThreadDsparkCaches & tc = thread_dspark_caches();
+    if (tc.topk_galloc && tc.topk_backend != backend) {
+        ggml_gallocr_free(tc.topk_galloc);
+        tc.topk_galloc = nullptr;
     }
-    if (!ggml_gallocr_alloc_graph(galloc_topk, g.gf)) {
+    if (!tc.topk_galloc) {
+        tc.topk_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        tc.topk_backend = backend;
+    }
+    if (!tc.topk_galloc || !ggml_gallocr_alloc_graph(tc.topk_galloc, g.gf)) {
         std::fprintf(stderr, "dspark_topk: gallocr_alloc_graph failed\n");
         ggml_free(g.ctx);
         return false;
@@ -800,6 +866,327 @@ bool dspark_markov_project_topk(const DraftWeights & dw,
                        top_log_probs.data(), top_token_ids.data(), temperature);
 
     ggml_free(g.ctx);
+    return true;
+}
+
+namespace {
+
+struct BatchedMarkovChainEntry {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph *  gf  = nullptr;
+    ggml_tensor *  inp_hidden = nullptr;
+    ggml_tensor *  inp_confidence_hidden = nullptr;
+    ggml_tensor *  inp_seeds = nullptr;
+    std::vector<ggml_tensor *> toks;        // [n_cand], each I32 [n_slots]
+    std::vector<ggml_tensor *> confidence;  // [n_cand], each F32 [1, n_slots]
+    std::vector<uint8_t> arena;
+    ggml_gallocr_t allocator = nullptr;
+    PinnedStage stage;
+    bool built = false;
+    uint64_t generation = 0;
+    uint64_t last_use = 0;
+    const void * lm_head = nullptr;
+    const void * markov_w1 = nullptr;
+    const void * markov_w2 = nullptr;
+    const void * confidence_w = nullptr;
+    const void * confidence_b = nullptr;
+    ggml_backend_t backend = nullptr;
+    int n_slots = -1;
+    int n_cand = -1;
+    bool want_confidence = false;
+
+    void invalidate() {
+        if (ctx) ggml_free(ctx);
+        ctx = nullptr;
+        gf = nullptr;
+        inp_hidden = inp_confidence_hidden = inp_seeds = nullptr;
+        toks.clear();
+        confidence.clear();
+        built = false;
+    }
+
+    void release_all() {
+        invalidate();
+        if (allocator) {
+            ggml_gallocr_free(allocator);
+            allocator = nullptr;
+        }
+        stage.release();
+        arena.clear();
+        arena.shrink_to_fit();
+        backend = nullptr;
+        lm_head = markov_w1 = markov_w2 = confidence_w = confidence_b = nullptr;
+        n_slots = n_cand = -1;
+        want_confidence = false;
+        generation = 0;
+        last_use = 0;
+    }
+
+    bool matches(const DraftWeights & dw, ggml_tensor * head,
+                 ggml_backend_t cand_backend, int slots, int cand,
+                 bool conf, uint64_t gen) const {
+        return built && generation == gen && lm_head == head &&
+               backend == cand_backend && n_slots == slots && n_cand == cand &&
+               want_confidence == conf &&
+               markov_w1 == dw.dspark.markov_w1 &&
+               markov_w2 == dw.dspark.markov_w2 &&
+               confidence_w == dw.dspark.confidence_w &&
+               confidence_b == dw.dspark.confidence_b;
+    }
+};
+
+static constexpr size_t kBatchedChainCacheSlots = 8;
+thread_local BatchedMarkovChainEntry g_batched_chain_cache[kBatchedChainCacheSlots];
+thread_local uint64_t g_batched_chain_clock = 0;
+
+}  // namespace
+
+void dspark_release_batched_head_cache() {
+    for (size_t i = 0; i < kBatchedChainCacheSlots; ++i) {
+        g_batched_chain_cache[i].release_all();
+    }
+    g_batched_chain_clock = 0;
+}
+
+bool dspark_markov_correct_greedy_chain_fused_batched(
+        const DraftWeights & dw,
+        ggml_backend_t backend,
+        ggml_tensor * lm_head,
+        const float * candidate_hidden_depth_major,
+        int n_slots,
+        int q_len,
+        const int32_t * seeds,
+        std::vector<int32_t> & draft_tokens_out,
+        std::vector<float> * confidence_out,
+        const float * confidence_hidden_depth_major,
+        const ggml_tensor * dev_hidden_slot_major,
+        const ggml_tensor * dev_confidence_hidden_slot_major,
+        int dev_block_stride) {
+    if (n_slots <= 0 || q_len <= 1 || !seeds) return false;
+    const int n_cand = q_len - 1;
+    const bool use_dev_input = dev_hidden_slot_major != nullptr &&
+                               dev_hidden_slot_major->data != nullptr &&
+                               dev_block_stride >= n_cand &&
+                               ggml_backend_is_cuda(backend);
+    const float * usability_ptr = use_dev_input
+        ? reinterpret_cast<const float *>(dev_hidden_slot_major->data)
+        : candidate_hidden_depth_major;
+    if (!dspark_fused_usable(dw, backend, lm_head, usability_ptr,
+                             "dspark_fused_batched")) {
+        return false;
+    }
+    const int hdim = dw.n_embd;
+    const int vocab = (int) lm_head->ne[1];
+    const int total_cols = n_slots * n_cand;
+    const bool have_conf = confidence_out != nullptr &&
+        dw.dspark.confidence_w != nullptr &&
+        dw.dspark.confidence_b != nullptr &&
+        (dw.dspark.confidence_dim == hdim ||
+         dw.dspark.confidence_dim == hdim + dw.dspark.markov_rank);
+    if (confidence_out) confidence_out->clear();
+
+    BatchedMarkovChainEntry * cache = g_batched_chain_cache;
+    const uint64_t gen = dspark_drafter_generation();
+
+    BatchedMarkovChainEntry * entry = nullptr;
+    if (!dspark_chain_graph_cache_disabled()) {
+        for (size_t i = 0; i < kBatchedChainCacheSlots; ++i) {
+            if (cache[i].matches(dw, lm_head, backend, n_slots, n_cand, have_conf, gen)) {
+                entry = &cache[i];
+                break;
+            }
+        }
+    }
+    if (!entry) {
+        size_t pick = 0;
+        for (size_t i = 0; i < kBatchedChainCacheSlots; ++i) {
+            if (!cache[i].built) { pick = i; break; }
+            if (cache[i].last_use < cache[pick].last_use) pick = i;
+        }
+        entry = &cache[pick];
+        entry->invalidate();
+
+        const size_t arena_size =
+            ggml_tensor_overhead() * (size_t) (64 + 24 * n_cand) +
+            ggml_graph_overhead_custom(512, false) + 2 * 1024 * 1024;
+        if (entry->arena.size() < arena_size) entry->arena.resize(arena_size);
+
+        ggml_init_params ip{};
+        ip.mem_size = entry->arena.size();
+        ip.mem_buffer = entry->arena.data();
+        ip.no_alloc = true;
+        entry->ctx = ggml_init(ip);
+        if (!entry->ctx) return false;
+        ggml_context * ctx = entry->ctx;
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 512, false);
+        entry->gf = gf;
+
+        entry->inp_hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hdim, total_cols);
+        ggml_set_input(entry->inp_hidden);
+        if (have_conf) {
+            entry->inp_confidence_hidden =
+                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hdim, total_cols);
+            ggml_set_input(entry->inp_confidence_hidden);
+        }
+        entry->inp_seeds = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_slots);
+        ggml_set_input(entry->inp_seeds);
+
+        // One batched lm_head projection over all n_slots * n_cand columns.
+        ggml_tensor * base = ggml_mul_mat(ctx, lm_head, entry->inp_hidden);  // [vocab, n_slots * n_cand]
+        ggml_tensor * prev_ids = entry->inp_seeds;                           // I32 [n_slots]
+        ggml_tensor * conf_bias = have_conf
+            ? ggml_reshape_2d(ctx, dw.dspark.confidence_b, 1, 1) : nullptr;
+        entry->toks.assign((size_t) n_cand, nullptr);
+        entry->confidence.assign((size_t) n_cand, nullptr);
+
+        for (int d = 0; d < n_cand; ++d) {
+            ggml_tensor * prev_emb = ggml_get_rows(ctx, dw.dspark.markov_w1, prev_ids);  // [rank, n_slots]
+            ggml_tensor * bias = ggml_mul_mat(ctx, dw.dspark.markov_w2, prev_emb);       // [vocab, n_slots]
+            ggml_tensor * base_d = ggml_view_2d(
+                ctx, base, vocab, n_slots, base->nb[1],
+                (size_t) d * (size_t) n_slots * base->nb[1]);
+            ggml_tensor * corrected = ggml_add(ctx, base_d, bias);                       // [vocab, n_slots]
+            ggml_tensor * tok = ggml_argmax(ctx, corrected);                             // I32 [n_slots]
+            ggml_set_output(tok);
+            ggml_build_forward_expand(gf, tok);
+            entry->toks[(size_t) d] = tok;
+
+            if (have_conf) {
+                ggml_tensor * hidden_d = ggml_view_2d(
+                    ctx, entry->inp_confidence_hidden, hdim, n_slots,
+                    entry->inp_confidence_hidden->nb[1],
+                    (size_t) d * (size_t) n_slots * entry->inp_confidence_hidden->nb[1]);
+                ggml_tensor * conf_in = hidden_d;
+                if (dw.dspark.confidence_dim == hdim + dw.dspark.markov_rank) {
+                    conf_in = ggml_concat(ctx, hidden_d, prev_emb, 0);
+                }
+                ggml_tensor * conf = ggml_mul_mat(ctx, dw.dspark.confidence_w, conf_in);  // [1, n_slots]
+                conf = ggml_add(ctx, conf, conf_bias);
+                conf = ggml_sigmoid(ctx, conf);
+                ggml_set_output(conf);
+                ggml_build_forward_expand(gf, conf);
+                entry->confidence[(size_t) d] = conf;
+            }
+            prev_ids = tok;
+        }
+
+        if (entry->allocator && entry->backend != backend) {
+            ggml_gallocr_free(entry->allocator);
+            entry->allocator = nullptr;
+        }
+        if (!entry->allocator) {
+            entry->allocator = ggml_gallocr_new(
+                ggml_backend_get_default_buffer_type(backend));
+        }
+        if (!entry->allocator ||
+            !ggml_gallocr_alloc_graph(entry->allocator, entry->gf)) {
+            std::fprintf(stderr, "dspark_fused_batched: gallocr_alloc_graph failed\n");
+            entry->invalidate();
+            return false;
+        }
+        entry->lm_head = lm_head;
+        entry->markov_w1 = dw.dspark.markov_w1;
+        entry->markov_w2 = dw.dspark.markov_w2;
+        entry->confidence_w = dw.dspark.confidence_w;
+        entry->confidence_b = dw.dspark.confidence_b;
+        entry->backend = backend;
+        entry->n_slots = n_slots;
+        entry->n_cand = n_cand;
+        entry->want_confidence = have_conf;
+        entry->generation = gen;
+        entry->built = true;
+        g_dspark_chain_graph_builds.fetch_add(1, std::memory_order_acq_rel);
+    }
+    entry->last_use = ++g_batched_chain_clock;
+
+    const size_t hidden_bytes = sizeof(float) * (size_t) hdim * (size_t) total_cols;
+    const size_t seeds_bytes = sizeof(int32_t) * (size_t) n_slots;
+    const size_t out_bytes = sizeof(int32_t) * (size_t) total_cols +
+                             (have_conf ? sizeof(float) * (size_t) total_cols : 0u);
+    PinnedStage & stage = entry->stage;
+    stage.reserve(backend, (use_dev_input ? 0u : 2 * hidden_bytes) + seeds_bytes + out_bytes + 4096);
+    stage.reset();
+    if (use_dev_input) {
+        const size_t col_bytes = sizeof(float) * (size_t) hdim;
+        const uint8_t * h_src = static_cast<const uint8_t *>(dev_hidden_slot_major->data);
+        uint8_t * h_dst = static_cast<uint8_t *>(entry->inp_hidden->data);
+        const uint8_t * c_src = (have_conf && entry->inp_confidence_hidden)
+            ? static_cast<const uint8_t *>(
+                  (dev_confidence_hidden_slot_major && dev_confidence_hidden_slot_major->data)
+                      ? dev_confidence_hidden_slot_major->data
+                      : dev_hidden_slot_major->data)
+            : nullptr;
+        uint8_t * c_dst = (have_conf && entry->inp_confidence_hidden)
+            ? static_cast<uint8_t *>(entry->inp_confidence_hidden->data) : nullptr;
+        std::vector<ggml_cuda_copy_desc> copies;
+        copies.reserve((size_t) total_cols * (c_dst ? 2u : 1u));
+        for (int d = 0; d < n_cand; ++d) {
+            for (int s = 0; s < n_slots; ++s) {
+                const size_t src_off = (size_t) (s * dev_block_stride + d) * col_bytes;
+                const size_t dst_off = (size_t) (d * n_slots + s) * col_bytes;
+                copies.push_back({h_src + src_off, h_dst + dst_off, col_bytes});
+                if (c_src && c_dst) {
+                    copies.push_back({c_src + src_off, c_dst + dst_off, col_bytes});
+                }
+            }
+        }
+        if (!copies.empty()) {
+            ggml_backend_cuda_copy_batch_async(backend, copies.data(), (int) copies.size());
+        }
+    } else {
+        stage.set(backend, entry->inp_hidden, candidate_hidden_depth_major, 0, hidden_bytes);
+        if (have_conf && entry->inp_confidence_hidden) {
+            const float * conf_src = confidence_hidden_depth_major
+                ? confidence_hidden_depth_major : candidate_hidden_depth_major;
+            stage.set(backend, entry->inp_confidence_hidden, conf_src, 0, hidden_bytes);
+        }
+    }
+    stage.set(backend, entry->inp_seeds, seeds, 0, seeds_bytes);
+
+    if (ggml_backend_graph_compute_async(backend, entry->gf) != GGML_STATUS_SUCCESS) {
+        ggml_backend_synchronize(backend);
+        std::fprintf(stderr, "dspark_fused_batched: graph_compute failed\n");
+        entry->invalidate();
+        return false;
+    }
+
+    std::vector<const void *> t_src((size_t) n_cand, nullptr);
+    std::vector<const void *> c_src((size_t) n_cand, nullptr);
+    for (int d = 0; d < n_cand; ++d) {
+        t_src[(size_t) d] = stage.get(backend, entry->toks[(size_t) d], 0,
+                                      sizeof(int32_t) * (size_t) n_slots);
+        if (have_conf && entry->confidence[(size_t) d]) {
+            c_src[(size_t) d] = stage.get(backend, entry->confidence[(size_t) d], 0,
+                                          sizeof(float) * (size_t) n_slots);
+        }
+    }
+    ggml_backend_synchronize(backend);
+
+    draft_tokens_out.assign((size_t) n_slots * (size_t) q_len, 0);
+    for (int s = 0; s < n_slots; ++s) {
+        draft_tokens_out[(size_t) s * (size_t) q_len] = seeds[s];
+    }
+    std::vector<int32_t> row_toks((size_t) n_slots);
+    std::vector<float> row_conf(have_conf ? (size_t) n_slots : 0u);
+    if (have_conf) confidence_out->assign((size_t) n_slots * (size_t) n_cand, 0.0f);
+    auto read_row = [&](const void * staged, ggml_tensor * t, void * dst, size_t bytes) {
+        if (staged) std::memcpy(dst, staged, bytes);
+        else ggml_backend_tensor_get(t, dst, 0, bytes);
+    };
+    for (int d = 0; d < n_cand; ++d) {
+        read_row(t_src[(size_t) d], entry->toks[(size_t) d], row_toks.data(),
+                 sizeof(int32_t) * (size_t) n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            draft_tokens_out[(size_t) s * (size_t) q_len + (size_t) d + 1] = row_toks[(size_t) s];
+        }
+        if (have_conf && entry->confidence[(size_t) d]) {
+            read_row(c_src[(size_t) d], entry->confidence[(size_t) d], row_conf.data(),
+                     sizeof(float) * (size_t) n_slots);
+            for (int s = 0; s < n_slots; ++s) {
+                (*confidence_out)[(size_t) s * (size_t) n_cand + (size_t) d] = row_conf[(size_t) s];
+            }
+        }
+    }
     return true;
 }
 

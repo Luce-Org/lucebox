@@ -1033,7 +1033,8 @@ bool DeepSeek4LayerSplitAdapter::snapshot_adopt(int slot, ggml_context * ctx,
         if (info.cur_pos != cur_pos) return reject("shard " + std::to_string(i) + ": position mismatch");
         std::string why;
         if (!deepseek4_snapshot_validate(shards_[i].weights, shards_[i].cache.max_ctx,
-                                         adopted.shards[i], &why)) {
+                                         adopted.shards[i], &why,
+                                         shards_[i].layer_begin, shards_[i].layer_end)) {
             return reject("shard " + std::to_string(i) + ": " + why);
         }
     }

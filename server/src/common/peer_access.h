@@ -34,6 +34,8 @@ bool cross_device_peer_memcpy_ok(int src_device, int dst_device);
 // capture on their own streams). Callers synchronize this stream instead.
 cudaStream_t luce_copy_stream(int device);
 bool luce_copy_stream_sync(int device);
+// Non-allocating: destroys this thread's copy stream for `device` if created.
+void luce_copy_stream_release_device(int device);
 
 // Copy `bytes` from src_device memory to dst_device memory and wait for it.
 // Uses P2P when available and opted-in, otherwise falls back to host staging.

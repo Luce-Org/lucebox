@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <unordered_set>
 #include <utility>
 
 namespace luce::common {
@@ -560,6 +561,10 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
     }
 
     if (plan.restore.valid() && disk_cache_digest_enabled()) {
+        if (!out.disk_restore && !checkpoints_.exports() &&
+            !checkpoints_.ref(EngineCheckpoints::of(plan.restore)).ctx) {
+            checkpoints_.flush_deferred();
+        }
         int n_tensors = 0;
         uint64_t n_bytes = 0;
         const uint64_t digest = snapshot_state_digest(
@@ -711,6 +716,14 @@ void KvCache::restored(const KvPlan & plan, const PrefixStoreAdmission & prefix,
     if (prefix.restored.valid() && plan.restore_slot >= 0) {
         index_.record_inline_hit(plan.restore_slot, prefix.restored.tokens, prompt.size());
         consider_pin(plan.restore_slot, prompt, client);
+        if (engine_ && engine_->in_backend_slots() &&
+            !checkpoints_.used(Checkpoint::of_cache_slot(plan.restore_slot))) {
+            // Live-deferred L1 checkpoint consumed directly in VRAM: clear the
+            // index entry so it never lingers as an empty zombie slot.
+            index_.invalidate_inline_snap(plan.restore_slot);
+            free_orphaned_state_backups();
+            return;
+        }
     }
 }
 
@@ -909,8 +922,12 @@ void KvCache::consider_pin(int slot, const std::vector<int32_t> & prompt,
     pending_pins_.push_back({slot, entry.ids, entry.disk_key, entry.aux, client});
 }
 
-void KvCache::unpin_files(const SharedPrefixPin & pin) {
-    for (const auto & file : pin.files) disk_.unpin_file(file.path);
+bool KvCache::unpin_files(const SharedPrefixPin & pin) {
+    bool ok = true;
+    for (const auto & file : pin.files) {
+        if (!disk_.unpin_file(file.path)) ok = false;
+    }
+    return ok;
 }
 
 void KvCache::drop_pinned(const SharedPrefixPin & dropped) {
@@ -940,6 +957,9 @@ void KvCache::flush_pins(bool force) {
             const Checkpoint checkpoint = Checkpoint::of_cache_slot(pending.slot);
             const bool resident = index_.entry_tokens(pending.slot) == pending.ids &&
                 checkpoints_.used(checkpoint);
+            if (resident && (checkpoints_.exports() || !checkpoints_.ref(checkpoint).ctx)) {
+                checkpoints_.flush_deferred();
+            }
             const bool on_disk = resident
                 ? disk_.save(checkpoint, pending.disk_key, pending.aux)
                 : disk_.contains(pending.disk_key);
@@ -982,12 +1002,64 @@ void KvCache::flush_pins(bool force) {
 
 bool KvCache::unpin(const std::string & id) {
     if (!pins_) return false;
+    const auto existing = pins_->list();
+    auto it = std::find_if(existing.begin(), existing.end(),
+                           [&](const SharedPrefixPin & p) { return p.id == id; });
+    if (it == existing.end()) return false;
+    if (!unpin_files(*it)) return false;
     const auto pin = pins_->remove(id);
     if (!pin) return false;
-    unpin_files(*pin);
     pins_->save(true);
     std::fprintf(stderr, "[shared-prefix] unpinned %s on request\n", id.c_str());
     return true;
+}
+
+bool KvCache::reconcile_deleted_disk_paths(const std::vector<std::string> & deleted_paths) {
+    if (deleted_paths.empty()) return false;
+    const std::unordered_set<std::string> deleted(deleted_paths.begin(), deleted_paths.end());
+    bool changed_ram = false;
+
+    if (pins_) {
+        pins_->prune_files(deleted);
+    }
+
+    const std::string layout = disk_.layout_name();
+    if (!layout.empty() && !pending_pins_.empty()) {
+        for (auto it = pending_pins_.begin(); it != pending_pins_.end();) {
+            if (!it->disk_key.empty()) {
+                const PrefixHash hash = hash_prefix(
+                    it->disk_key.data(), (int) it->disk_key.size());
+                const std::string rel = layout + "/" + hex_string(hash.data(), 16) + ".dkv";
+                if (deleted.count(rel) > 0) {
+                    if (it->slot >= 0 && index_.entry_tokens(it->slot) == it->ids &&
+                        (!pins_ || !pins_->has(PrefixPins::id_of(it->ids)))) {
+                        index_.set_pinned(it->slot, false);
+                    }
+                    it = pending_pins_.erase(it);
+                    changed_ram = true;
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    if (pins_) {
+        for (const int slot : index_.pinned_slots()) {
+            const std::vector<int32_t> tok_vec = index_.entry_tokens(slot);
+            if (tok_vec.empty()) continue;
+            const bool is_pending = std::any_of(
+                pending_pins_.begin(), pending_pins_.end(),
+                [&](const PendingPin & p) { return p.slot == slot && p.ids == tok_vec; });
+            if (is_pending) continue;
+            if (!pins_->has(PrefixPins::id_of(tok_vec))) {
+                index_.set_pinned(slot, false);
+                changed_ram = true;
+            }
+        }
+    }
+
+    return changed_ram;
 }
 
 size_t KvCache::estimate_bytes(int tokens) const {
@@ -1024,8 +1096,7 @@ void KvCache::load_pins(size_t ram_cap, int max_ctx) {
                 return f && f->path == path;
             });
             if (!listed) {
-                disk_.unpin_file(path);
-                ++cleared;
+                if (disk_.unpin_file(path)) ++cleared;
             }
         }
     }
@@ -1326,6 +1397,149 @@ void KvCache::free_orphaned_state_backups() {
     std::vector<int> tokens;
     const auto slots = index_.take_orphaned_state_backups(&tokens);
     for (size_t i = 0; i < slots.size(); ++i) free_payload(slots[i], tokens[i]);
+}
+
+bool KvCache::free_ram_slot(int slot, bool include_pinned, uint64_t * freed_bytes_out,
+                            const std::unordered_set<int> * deferred_gpu_slots) {
+    if (freed_bytes_out) *freed_bytes_out = 0;
+    if (slot < 0 || slot >= ModelBackend::kMaxSlots) return false;
+    const Checkpoint cp = Checkpoint::of_cache_slot(slot);
+    if (cp == checkpoints_.staging()) return false;
+    if (index_.slot_reserved(slot)) return false;
+
+    const bool backend_stored = !engine_ || engine_->in_backend_slots();
+    auto host_bytes_of = [&](int s, Checkpoint c, bool is_orphan = false, int orphan_tokens = 0) -> uint64_t {
+        const auto ref = checkpoints_.ref(c);
+        if (ref.buf) {
+            return ggml_backend_buffer_is_host(ref.buf)
+                ? (uint64_t) ggml_backend_buffer_get_size(ref.buf)
+                : 0;
+        }
+        if (deferred_gpu_slots && deferred_gpu_slots->count(s) > 0) {
+            return 0;
+        }
+        if (checkpoints_.exports() || deferred_gpu_slots != nullptr) {
+            return is_orphan ? state_payload_bytes(orphan_tokens) : index_.slot_bytes(s);
+        }
+        return 0;
+    };
+    auto release_slot = [this, backend_stored](int s, Checkpoint c, int tok, bool was_used) {
+        if (engine_ && backend_stored && tok <= 0 && was_used) {
+            checkpoints_.free(c);
+        } else {
+            free_payload(s, tok);
+        }
+    };
+
+    const int inline_cap = index_.stats().capacity;
+    if (slot < inline_cap) {
+        const int tokens = index_.tokens(slot);
+        const bool has_index = tokens > 0;
+        const bool used = checkpoints_.used(cp);
+        if (!has_index && !used) return false;
+        if (has_index && index_.pinned(slot)) {
+            if (!include_pinned) return false;
+            // RAM-only clear: drop the pending unsaved pin and clear the
+            // in-memory pin flag without removing pins.json entries or
+            // unpinning .dkv files on disk (including unrelated layouts).
+            const std::vector<int32_t> tok_vec = index_.entry_tokens(slot);
+            pending_pins_.erase(
+                std::remove_if(pending_pins_.begin(), pending_pins_.end(),
+                    [&](const PendingPin & p) {
+                        return p.slot == slot || (!tok_vec.empty() && p.ids == tok_vec);
+                    }),
+                pending_pins_.end());
+            index_.set_pinned(slot, false);
+        }
+        const uint64_t bytes_before = backend_stored
+            ? (used ? host_bytes_of(slot, cp) : 0)
+            : index_.slot_bytes(slot);
+        const int payload_tokens = has_index ? tokens : (used ? checkpoints_.position(cp) : 0);
+        if (has_index) index_.invalidate_inline_snap(slot);
+        release_slot(slot, cp, payload_tokens, used);
+        const bool backend_released = !used || !checkpoints_.used(cp);
+        if (!backend_released && !has_index) return false;
+        uint64_t bytes = (used && backend_released) ? bytes_before
+                       : (!backend_stored && has_index ? bytes_before : 0);
+
+        std::vector<int> orphan_tokens;
+        const auto orphan_slots = index_.take_orphaned_state_backups(&orphan_tokens);
+        for (size_t i = 0; i < orphan_slots.size(); ++i) {
+            const int os = orphan_slots[i];
+            const int ot = orphan_tokens[i];
+            const Checkpoint ocp = Checkpoint::of_cache_slot(os);
+            const bool oused = checkpoints_.used(ocp);
+            const uint64_t ob = backend_stored
+                ? (oused ? host_bytes_of(os, ocp, /*is_orphan=*/true, ot) : 0)
+                : state_payload_bytes(ot);
+            const int op_tokens = ot > 0 ? ot : (oused ? checkpoints_.position(ocp) : 0);
+            release_slot(os, ocp, op_tokens, oused);
+            if (!backend_stored || (oused && !checkpoints_.used(ocp))) {
+                bytes += ob;
+            }
+        }
+        if (freed_bytes_out) *freed_bytes_out = bytes;
+        return true;
+    }
+
+    // Exact-prompt / prefill slot (slot >= inline_cap).
+    const bool used = checkpoints_.used(cp);
+    const uint64_t bytes_before = backend_stored
+        ? (used ? host_bytes_of(slot, cp) : 0)
+        : index_.slot_bytes(slot);
+    const int pos = used ? checkpoints_.position(cp) : 0;
+    const bool removed_index = index_.invalidate_exact_slot(slot);
+    if (!removed_index && !used) return false;
+    if (used) {
+        release_slot(slot, cp, pos, true);
+    }
+    const bool backend_released = !used || !checkpoints_.used(cp);
+    if (!backend_released && !removed_index) return false;
+    const uint64_t freed = (used && backend_released) ? bytes_before
+                         : (!backend_stored && removed_index ? bytes_before : 0);
+    if (freed_bytes_out) *freed_bytes_out = freed;
+    return true;
+}
+
+void KvCache::clear_all_ram(bool include_pinned,
+                            std::vector<int> * freed_slots_out,
+                            std::vector<int> * skipped_slots_out,
+                            uint64_t * freed_bytes_out,
+                            const std::unordered_set<int> * deferred_gpu_slots) {
+    if (freed_slots_out) freed_slots_out->clear();
+    if (skipped_slots_out) skipped_slots_out->clear();
+    uint64_t total_freed = 0;
+    const int staging_slot = checkpoints_.staging().valid()
+        ? checkpoints_.staging().cache_slot() : -1;
+    std::vector<int> slots = index_.all_slots();
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    if (staging_slot > 0 && (!engine_ || engine_->in_backend_slots())) {
+        std::vector<int> extra;
+        const int limit = std::min(staging_slot, PrefixCache::MAX_CACHE_SLOTS);
+        for (int s = 0; s < limit; ++s) {
+            if (std::binary_search(slots.begin(), slots.end(), s)) continue;
+            if (checkpoints_.used(Checkpoint::of_cache_slot(s))) {
+                extra.push_back(s);
+            }
+        }
+        slots.insert(slots.end(), extra.begin(), extra.end());
+    }
+    // Free state-only backups before dense snapshots so each backup is
+    // accounted under its own slot rather than dropped as an orphan.
+    std::stable_partition(slots.begin(), slots.end(),
+        [this](int s) { return index_.state_only(s); });
+    for (const int slot : slots) {
+        if (slot < 0 || slot == staging_slot) continue;
+        uint64_t freed = 0;
+        if (free_ram_slot(slot, include_pinned, &freed, deferred_gpu_slots)) {
+            total_freed += freed;
+            if (freed_slots_out) freed_slots_out->push_back(slot);
+        } else if (skipped_slots_out) {
+            skipped_slots_out->push_back(slot);
+        }
+    }
+    if (freed_bytes_out) *freed_bytes_out = total_freed;
 }
 
 void KvCache::flush(const char * reason, double limit_s,

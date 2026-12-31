@@ -17,10 +17,12 @@
 
 #include "ggml.h"
 #include "internal.h"
+#include "common/platform_io.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct ggml_context;
@@ -161,6 +163,83 @@ struct NemoChonkMtpWeights {
     NemoChonkLayer layer;
 };
 
+struct NemoChonkPlacementPlan {
+    bool valid = false;
+    NemoChonkExpertMode expert_mode = NemoChonkExpertMode::LayerSplit;
+    int n_layer = 0;
+    bool mtp_present = false;
+    std::vector<uint8_t> layer_on_target;       // size n_blocks_total (includes mtp at [n_layer])
+    std::vector<int>     tp_ff_target;          // size n_blocks_total
+    std::vector<int>     tp_ff_expert;          // size n_blocks_total
+    std::vector<int>     ff_exp_prefill_target; // size n_blocks_total (0 = not prefill-TP)
+    bool synth_draft_q4 = false;
+    int  vocab_target = 0;
+    int  vocab_expert = 0;
+    int  dense_tp_ff_e = 0;
+    bool opt_post_moe = false;
+    bool opt_router_exp = false;
+    bool tok_embd_gpu = false;
+    int  ep_slots = 0;
+    std::vector<std::string>  shard_paths;
+    std::vector<FileIdentity> shard_identities;
+};
+
+struct NemoChonkKeptTargetTensor {
+    ggml_tensor * tensor = nullptr;
+    size_t shard = 0;
+    size_t data_offset = 0;
+    size_t tensor_offset = 0;
+    size_t file_size = 0;
+    size_t buffer_offset = 0;
+};
+
+struct NemoChonkKeptFusedSrc {
+    ggml_tensor * fused = nullptr;
+    size_t fused_offset = 0;
+    size_t shard = 0;
+    size_t data_offset = 0;
+    size_t tensor_offset = 0;
+    size_t file_size = 0;
+};
+
+struct NemoChonkKeptTpTarget {
+    bool is_up = false;
+    ggml_tensor * src_meta = nullptr;
+    ggml_tensor * dst_target = nullptr;
+    ggml_tensor * dst_expert = nullptr;
+    size_t target_offset = 0;
+    size_t shard = 0;
+    size_t data_offset = 0;
+    size_t tensor_offset = 0;
+    size_t file_size = 0;
+};
+
+struct NemoChonkKeptHotSeed {
+    int layer = -1;
+    bool is_up = false;
+    size_t shard = 0;
+    size_t data_offset = 0;
+    size_t tensor_offset = 0;
+    size_t file_size = 0;
+};
+
+struct NemoChonkKeptTargetPlan {
+    bool valid = false;
+    std::vector<std::string>  shard_paths;
+    std::vector<FileIdentity> shard_identities;
+    size_t target_alloc_size = 0;
+    std::vector<NemoChonkKeptTargetTensor> target_tensors;
+    std::vector<std::pair<ggml_tensor *, size_t>> fused_allocs;
+    std::vector<NemoChonkKeptFusedSrc> fused_srcs;
+    std::vector<NemoChonkKeptTpTarget> tp_targets;
+    bool has_synth_draft_q4 = false;
+    NemoChonkKeptTargetTensor output_src_info;
+    bool has_tok_embd_gpu = false;
+    int  ep_slots = 0;
+    std::vector<NemoChonkKeptHotSeed> hot_seeds;
+    size_t expert_size = 0;
+};
+
 struct NemoChonkWeights {
     // ggml metadata contexts owning the tensor descriptors: [0] is ctx, the
     // rest are the other shards.
@@ -171,6 +250,7 @@ struct NemoChonkWeights {
     ggml_backend_t        expert_backend = nullptr;  // optional routed experts
     ggml_backend_buffer_t buf            = nullptr;
     ggml_backend_buffer_t expert_buf     = nullptr;
+    ggml_backend_buffer_t kept_expert_buf = nullptr;  // retained during target-only release
 
     CpuEmbedder embedder;  // host token_embd rows (CPU dequant)
 
@@ -239,6 +319,7 @@ struct NemoChonkWeights {
     ggml_context * fused_ctx = nullptr;
     ggml_context * tp_ctx = nullptr;
     std::shared_ptr<NemochonkHotSet> hot;
+    NemoChonkKeptTargetPlan kept_target_plan;
 
     NemoChonkMtpWeights mtp;
 };

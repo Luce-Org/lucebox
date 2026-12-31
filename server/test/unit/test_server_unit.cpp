@@ -29,9 +29,16 @@
 #include "server/api_adapters.h"
 #include "server/image_input.h"
 #include "qwen35/qwen35_backend.h"
+#include "gemma4/gemma4_internal.h"
 #include "inkling2/inkling2_backend.h"
+#include "inkling2/inkling2_seq_engine.h"
+#include "muse_glimmer/muse_glimmer_backend.h"
+#include "gemma4/gemma4_backend.h"
 #include "qwen4exp/qwen4exp_backend.h"
+#include "qwen4exp/qwen4exp_batch_engine.h"
 #include "qwen4exp/qwen4exp_graph.h"
+#include "nemochonk/nemochonk_backend.h"
+#include "nemochonk/nemochonk_batch_engine.h"
 #include "common/cuda_graph_overrides.h"
 #include "engine/luce_engine.h"
 #include "server/chat_template.h"
@@ -217,6 +224,17 @@ struct SchedulerTestHarness {
     static int ram_restorable_prefix_tokens(
             HttpServer & server, const std::vector<int32_t> & prompt) {
         return server.ram_restorable_prefix_tokens(prompt);
+    }
+
+    static http_detail::PflashRestorablePrefix restorable_prefix_tokens(
+            HttpServer & server, const std::vector<int32_t> & prompt,
+            const DiskPrefixCachePolicy & disk_policy) {
+        return server.restorable_prefix_tokens(prompt, disk_policy);
+    }
+
+    static void attach_engine_checkpoints(
+            HttpServer & server, BatchEngine & engine) {
+        server.engine_checkpoints_.emplace(engine, server.checkpoints_);
     }
 
     static void enqueue(HttpServer & server, ServerJob * job) {
@@ -1296,6 +1314,42 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline)
     TEST_ASSERT(tok.decode(tok.encode(x)) == x);
 }
 
+// \p{L}, \p{M} and \p{N} are the whole Unicode categories. The engine used short
+// range lists and cut Vietnamese and Thai words at the letters they left out.
+// Qwen2's pattern has no \p{M}, so there a mark still ends the word.
+TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
+    const std::string viet = "Tiếng Việt", thai = "เก่าไม่", arabic = "حالك؟", bengali = "বাংলা";
+    const std::vector<std::string> vocab = {
+        "Tiếng", " Việt", thai, "حالك", "؟", arabic, bengali, "ব", "া", "াং", "ংল", "ল", " ❤\uFE0F", " ❤", "\uFE0F"};
+    for (const char * pre : {"qwen35", "deepseek-v3", "inkling2", "qwen2"}) {
+        const std::string path = write_pflash_bpe_tokenizer_fixture(
+            vocab, viet + thai + arabic + bengali + "❤\uFE0F", {}, {}, pre);
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto ids = [&](const std::vector<std::string> & raws) {
+            std::vector<int32_t> out;
+            for (const auto & raw : raws) out.push_back(tok.token_to_id(test_gpt2_encode(raw)));
+            return out;
+        };
+        TEST_ASSERT(tok.encode(viet) == ids({"Tiếng", " Việt"}));
+        // The Arabic question mark is punctuation, not a letter.
+        TEST_ASSERT(tok.encode(arabic) == ids({"حالك", "؟"}));
+        // In inkling2 and qwen2 a mark (U+FE0F) does not end a punctuation run.
+        if (std::strcmp(pre, "inkling2") == 0 || std::strcmp(pre, "qwen2") == 0) {
+            TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({" ❤\uFE0F"}));
+        } else {
+            TEST_ASSERT(tok.encode(" ❤\uFE0F") == ids({" ❤", "\uFE0F"}));
+        }
+        if (std::strcmp(pre, "qwen2") == 0) {
+            TEST_ASSERT(tok.encode(bengali) == ids({"ব", "াং", "ল", "া"}));
+        } else {
+            TEST_ASSERT(tok.encode(thai) == ids({thai}));
+            TEST_ASSERT(tok.encode(bengali) == ids({bengali}));
+        }
+    }
+}
+
 // DeepSeek V3/V4 (`deepseek-v3`, `joyai-llm` pre) isolates \p{N}{1,3} and
 // [一-龥぀-ゟ゠-ヿ]+ before its main split, so a whitespace run in front of a
 // number or CJK text ends its segment and stays one piece: HF splits "a  1" as
@@ -1339,8 +1393,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
 // <0xNN> tokens, one per UTF-8 byte, as Hugging Face's byte_fallback does: "a b"
 // (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
 TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
-    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81"};
-    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1};
+    std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81",
+                                       "▁❤\uFE0F", "❤\uFE0F❤\uFE0F", "a\u0301"};
+    std::vector<uint32_t> types = {3, 3, 3, 1, 1, 1, 1, 1, 1};
     for (int byte = 0; byte < 256; ++byte) {
         char buf[8];
         std::snprintf(buf, sizeof(buf), "<0x%02X>", byte);
@@ -1358,6 +1413,10 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 1);
     const std::string path = test_tmp_path("luce_test_sentencepiece_bytes.gguf").string();
     gguf_write_to_file(g, path.c_str(), /*only_meta=*/false);
+    // "default" is not a pre type the engine knows.
+    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
+    const std::string default_path = test_tmp_path("luce_test_sentencepiece_default.gguf").string();
+    gguf_write_to_file(g, default_path.c_str(), /*only_meta=*/false);
     gguf_free(g);
 
     Tokenizer tok;
@@ -1374,6 +1433,93 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_e
     TEST_ASSERT(tok.encode("\xF0\x9F\x98\x80") == ids({"<0xF0>", "<0x9F>", "<0x98>", "<0x80>"}));
     for (const std::string text : {"a\xC2\xA0" "b", "a\xE3\x80\x80" "b", "\xF0\x9F\x98\x80"}) {
         TEST_ASSERT(tok.decode(tok.encode(text)) == text);
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "bytes", "test", 1, json::array(), nullptr);
+        feed_non_streaming_tokens(tok.encode(text), tok, em, 16, false);
+        TEST_ASSERT(em.accumulated_text() == text);
+    }
+    // U+0301 and U+FE0F are marks. Gemma's tokenizer splits neither from its
+    // letter or emoji, whatever the pre type.
+    Tokenizer default_tok;
+    TEST_ASSERT(default_tok.load_from_gguf(default_path.c_str()));
+    unlink(default_path.c_str());
+    for (const Tokenizer * t : {&tok, &default_tok}) {
+        TEST_ASSERT(t->encode("a\u0301") == ids({"a\u0301"}));
+        TEST_ASSERT(t->encode(" ❤\uFE0F") == ids({"▁❤\uFE0F"}));
+        TEST_ASSERT(t->encode("❤\uFE0F❤\uFE0F") == ids({"❤\uFE0F❤\uFE0F"}));
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_generated_angle_brackets_preserve_normal_vocabulary_pieces) {
+    const std::vector<std::string> pieces = {"<div>", "a", "<>", "b", "</div>", "<|", "<x y>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        pieces, "", {"<|im_start|>", "<|im_end|>", "<pad>"}, {"<reserved>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+    std::vector<int32_t> ids = {tok.bos_id(), tok.token_to_id("<pad>")};
+    for (const auto & piece : pieces) ids.push_back(tok.token_to_id(test_gpt2_encode(piece)));
+    ids.push_back(tok.token_to_id("<reserved>"));
+    ids.push_back(tok.eos_id());
+
+    for (auto format : {ApiFormat::OPENAI_CHAT, ApiFormat::ANTHROPIC, ApiFormat::RESPONSES}) {
+        SseEmitter em(format, "markup", "test", 1, json::array(), nullptr);
+        const auto counts = feed_non_streaming_tokens(ids, tok, em, 32, false);
+        TEST_ASSERT_MSG(em.accumulated_text() == "<div>a<>b</div><|<x y>", em.accumulated_text());
+        TEST_ASSERT(counts.content == (int) pieces.size());
+    }
+
+    // A stop can span the operator and the following token in a live reply.
+    SseEmitter stream(ApiFormat::OPENAI_CHAT, "stop", "test", 1, json::array(), nullptr, {"<>b"});
+    stream.emit_start();
+    for (int32_t id : ids) {
+        std::string piece;
+        if (classify_generated_token(tok, stream, id, piece) == TokenDelivery::kSkip) continue;
+        stream.emit_token(piece);
+        if (stream.stop_hit()) break;
+    }
+    TEST_ASSERT(stream.stop_hit());
+    TEST_ASSERT(stream.accumulated_text() == "<div>a");
+}
+
+// `<>`, `<?>` and `<()>` are single tokens in the Qwen, Muse, Laguna and NemoChonk
+// vocabularies: without them a file a coding agent writes is another program.
+TEST_CASE(ServerUnitFixture, test_generated_tool_call_arguments_keep_bracketed_operators) {
+    std::string bytes = "\n";
+    for (char c = ' '; c <= '~'; ++c) bytes += c;
+    const std::vector<std::string> operators = {"<>", "<?>", "<()>"};
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        operators, bytes, {"<|im_start|>", "<|im_end|>"}, {"<tool_call>", "</tool_call>"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
+
+    const std::string source = "fn main() -> Result<()> {}\nSELECT a<>b\nClass<?> c;";
+    std::vector<int32_t> ids = tok.encode(
+        "<tool_call>\n<function=write>\n<parameter=content>\n" + source +
+        "\n</parameter>\n</function>\n</tool_call>");
+    for (const auto & op : operators) {
+        TEST_ASSERT(std::count(ids.begin(), ids.end(), tok.token_to_id(op)) == 1);
+    }
+    ids.push_back(tok.eos_id());
+
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "write"}, {"parameters", {{"type", "object"},
+            {"properties", {{"content", {{"type", "string"}}}}}}}}}}});
+    for (const bool stream : {false, true}) {
+        SseEmitter em(ApiFormat::OPENAI_CHAT, "write", "test", 1, tools, nullptr);
+        if (stream) {
+            for (int32_t id : ids) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tok, em, id, piece);
+                if (delivery != TokenDelivery::kSkip) em.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+            }
+            em.emit_finish((int) ids.size(), nullptr, 512, true);
+        } else {
+            feed_non_streaming_tokens(ids, tok, em, 512, false);
+        }
+        TEST_ASSERT(em.tool_calls().size() == 1);
+        const json arguments = json::parse(em.tool_calls().at(0).arguments);
+        TEST_ASSERT_MSG(arguments.at("content") == source, arguments.dump());
     }
 }
 
@@ -2136,76 +2282,105 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT_MSG(inkling2.generation.empty(), inkling2.generation);
 }
 
-// Request probe: the human user messages' content spans, by message ROLE,
-// latest first, as the server maps them from the codec's render (Qwen3.5).
-static std::vector<std::string> pflash_human_contents(const std::vector<ChatMessage> & messages) {
-    const RenderedPrompt prompt = codec_layout("qwen3.5", messages);
-    std::vector<std::string> out;
-    for (size_t index = messages.size(); index-- > 0 && out.size() < 2;) {
-        if (messages[index].role != "user") continue;
-        const PromptSpan & span = prompt.messages[index].content;
-        out.push_back(span.valid() ? span_text(prompt, span) : std::string());
+TEST_CASE(ServerUnitFixture,
+        test_pflash_chat_query_turn_muse_and_straddling_drafter_merge) {
+    const std::string rendered =
+        "<|start|>system<|message|>sys<|eot|>"
+        "<|start|>user<|message|>q1<|eot|>"
+        "<|start|>assistant to=user<|message|>a1<|eot|>"
+        "<|start|>tool bash<|message|><tool_output>out</tool_output><|eot|>"
+        "<|start|>user<|message|>latest<|eot|>"
+        "<|start|>assistant";
+    const std::string target_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash", "<tool_output>", "</tool_output>"},
+        rendered,
+        {"<|start|>", "<|message|>", "<|eot|>", "<|eom|>"});
+    // Drafter lacks Muse control tokens and merges "|>" + "<|" into "|><|"
+    // across "<|eot|><|start|>".
+    const std::string drafter_path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "out", "latest", "system", "user", "assistant",
+         "tool", " to", "=user", " bash"},
+        rendered,
+        {"<|im_start|>", "<|im_end|>"},
+        {"|><|"});
+    Tokenizer target_tok, drafter_tok;
+    TEST_ASSERT(target_tok.load_from_gguf(target_path.c_str()));
+    TEST_ASSERT(drafter_tok.load_from_gguf(drafter_path.c_str()));
+    unlink(target_path.c_str());
+    unlink(drafter_path.c_str());
+
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(target_tok, markers));
+    TEST_ASSERT(markers.family == "muse");
+
+    const auto drafter_ids = drafter_tok.encode(rendered);
+    bool saw_merge = false;
+    for (int32_t id : drafter_ids) {
+        if (drafter_tok.token_text(id) == "|><|") saw_merge = true;
     }
-    return out;
+    TEST_ASSERT_MSG(saw_merge, "expected drafter fixture to emit |><| merge");
+
+    const auto turn = http_detail::pflash_chat_query_turn(
+        target_tok, markers, drafter_tok, drafter_ids);
+    TEST_ASSERT(turn.valid());
+    const size_t expected_gen_byte = rendered.rfind("<|start|>assistant");
+    TEST_ASSERT(expected_gen_byte != std::string::npos);
+    TEST_ASSERT_MSG(turn.generation_byte == expected_gen_byte,
+                    "generation_byte=" + std::to_string(turn.generation_byte) +
+                        " expected=" + std::to_string(expected_gen_byte));
+    TEST_ASSERT(!turn.later_turns);
+    TEST_ASSERT(turn.query_turn == 4);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT_MSG(
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}) == "latest",
+        drafter_tok.decode({drafter_ids.begin() + turn.content_begin,
+                            drafter_ids.begin() + turn.content_end}));
+    // Confirm generation_begin itself lands on the straddling "|><|" token
+    // while generation_byte points cleanly to "<|start|>assistant".
+    TEST_ASSERT(turn.generation_begin >= 0 && turn.generation_begin < (int) drafter_ids.size());
+    TEST_ASSERT(drafter_tok.token_text(drafter_ids[(size_t) turn.generation_begin]) == "|><|");
 }
 
 TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_skip_tool_results) {
-    // Qwen renders the tool result inside a user turn; by role it is not
-    // human, so the previous human message is the first question.
-    const auto contents = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "first question"}));
-    // An agent step after the human turn: still the human message.
-    const auto agent = pflash_human_contents({
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "tool output", "call-1"},
-    });
-    TEST_ASSERT(agent == std::vector<std::string>({"What is the answer?"}));
-    // A tool result whose text equals a human message does not count.
-    const auto same_text = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"tool", "What is the answer?", "call-1"},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT(same_text.size() == 2);
-    TEST_ASSERT(same_text[1] == "first question");
-}
+        test_pflash_chat_query_turn_mistral_implicit_assistant_and_closed_tail) {
+    const std::string rendered =
+        "[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]"
+        "[INST]q1[/INST]a1</s>"
+        "[TOOL_RESULTS]t1[/TOOL_RESULTS]"
+        "[INST]q2[/INST]";
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"sys", "q1", "a1", "t1", "q2"},
+        rendered,
+        {"[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+         "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    unlink(path.c_str());
 
-TEST_CASE(ServerUnitFixture,
-        test_pflash_request_probe_human_messages_repeat_and_empty) {
-    // Equal human contents map in order: the latest to the last turn.
-    const std::vector<ChatMessage> repeated{
-        {"user", "What is the answer?", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    };
-    const auto contents = pflash_human_contents(repeated);
-    TEST_ASSERT(contents == std::vector<std::string>({"What is the answer?", "What is the answer?"}));
-    const RenderedPrompt prompt = codec_layout("qwen3.5", repeated);
-    TEST_ASSERT(prompt.messages[2].content.begin > prompt.messages[0].content.begin);
-    // An empty human message maps to the empty span.
-    const auto empty = pflash_human_contents({
-        {"user", "first question", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "", ""},
-    });
-    TEST_ASSERT(empty.size() == 2 && empty[0].empty() && empty[1] == "first question");
-    // A message ending in a newline maps to the content the prompt holds
-    // (Qwen strips it, as the official template does).
-    const auto newline = pflash_human_contents({
-        {"user", "first question\n", ""},
-        {"assistant", "Sure.", ""},
-        {"user", "What is the answer?", ""},
-    });
-    TEST_ASSERT_MSG(newline.size() == 2 && newline[1] == "first question",
-                    newline.empty() ? std::string("<empty>") : newline.back());
+    ChatMarkers markers;
+    TEST_ASSERT(resolve_chat_markers(tok, markers));
+    TEST_ASSERT(markers.family == "mistral");
+
+    const auto prompt = tok.encode(rendered);
+    const auto turn = http_detail::pflash_chat_query_turn(
+        tok, markers, tok, prompt);
+    TEST_ASSERT(turn.valid());
+    TEST_ASSERT(!turn.later_turns);
+    std::vector<std::string> roles;
+    for (const auto & t : turn.turns) roles.push_back(t.role);
+    TEST_ASSERT(roles == std::vector<std::string>({"system", "user", "assistant", "tool", "user"}));
+    TEST_ASSERT(turn.query_turn == 4);
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.content_begin,
+                            prompt.begin() + turn.content_end}) == "q2");
+    TEST_ASSERT(tok.decode({prompt.begin() + turn.turns[2].content_begin,
+                            prompt.begin() + turn.turns[2].content_end}) == "a1");
+    TEST_ASSERT(turn.generation_begin == (int) prompt.size());
+    TEST_ASSERT(turn.generation_byte == rendered.size());
+    TEST_ASSERT(turn.ends_at_closed_turn((int) prompt.size()));
 }
 
 TEST_CASE(ServerUnitFixture,
@@ -4555,6 +4730,223 @@ TEST_CASE(ServerUnitFixture, test_parse_call_verb_backtick_with_inner_doublequot
     }
 }
 
+// ─── Pattern 12: Gemma 4's own format ──────────────────────────────────
+
+TEST_CASE(ServerUnitFixture, test_parse_gemma_tool_calls) {
+    const json string = {{"type", "string"}}, integer = {{"type", "integer"}};
+    const auto tool = [](const char * name, const json & properties) {
+        return json{{"type", "function"}, {"function", {
+            {"name", name}, {"parameters", {{"type", "object"}, {"properties", properties}}}}}};
+    };
+    const json tools = json::array({
+        tool("bash", {{"command", string}}),
+        tool("write", {{"path", string}, {"content", string}}),
+        tool("grep", {{"pattern", string}, {"-n", {{"type", "boolean"}}}, {"-A", integer}}),
+        tool("plan", {{"steps", {{"type", "array"}}}, {"options", {{"type", "object"}}},
+                      {"id", string}, {"count", integer}}),
+        tool("form", {{"full name", string}, {"page[size]", integer}}),
+        tool("finish", json::object()),
+        tool("mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page", {{"path", string}}),
+        tool("files/read:v2", {{"path", string}})});
+    const auto calls_of = [](const ToolParseResult & result) {
+        json calls = json::array();
+        for (const ToolCall & call : result.tool_calls) {
+            calls.push_back(json::array({call.name, json::parse(call.arguments)}));
+        }
+        return calls;
+    };
+    // The calls read from `reply`, as [name, arguments] pairs.
+    struct Row { const char * name; const char * reply; const char * calls; };
+    for (const Row & row : std::vector<Row>{
+             {"a string", R"(<|tool_call>call:bash{command:<|"|>ls -la, "$HOME" {a,b}<|"|>}<tool_call|>)",
+              R"([["bash", {"command": "ls -la, \"$HOME\" {a,b}"}]])"},
+             {"two calls", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])"},
+             {"other values", R"(<|tool_call>call:grep{-A:3,-n:true,pattern:<|"|>a{2,3}<|"|>}<tool_call|>)",
+              R"([["grep", {"-A": 3, "-n": true, "pattern": "a{2,3}"}]])"},
+             {"nested values", R"(<|tool_call>call:plan{options:{deep:{k:<|"|>v,}<|"|>},on:false},steps:[<|"|>a<|"|>,{n:1.5},[],null]}<tool_call|>)",
+              R"([["plan", {"options": {"deep": {"k": "v,}"}, "on": false}, "steps": ["a", {"n": 1.5}, [], null]}]])"},
+             {"the schema's types", R"(<|tool_call>call:plan{count:<|"|>3<|"|>,id:42}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42"}]])"},
+             {"the same with quoted keys", R"(<|tool_call>call:plan{"count":<|"|>3<|"|>,<|"|>id<|"|>:42}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42"}]])"},
+             {"a key of that name inside", R"(<|tool_call>call:plan{options:{count:<|"|>3<|"|>}}<tool_call|>)",
+              R"([["plan", {"options": {"count": "3"}}]])"},
+             {"a parameter the tool does not have", R"(<|tool_call>call:plan{count:3,extra:1}<tool_call|>)",
+              R"([["plan", {"count": 3, "extra": 1}]])"},
+             {"null for any type", R"(<|tool_call>call:plan{count:null,id:null,steps:null}<tool_call|>)",
+              R"([["plan", {"count": null, "id": null, "steps": null}]])"},
+             // Any name a client declares can be called and given.
+             {"a long name", R"(<|tool_call>call:mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page{path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["mcp__plugin_browser_automation_server__take_screenshot_of_the_whole_page", {"path": "a"}]])"},
+             {"a name with marks", R"(<|tool_call>call:files/read:v2{path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["files/read:v2", {"path": "a"}]])"},
+             {"parameters with marks", R"(<|tool_call>call:form{full name:<|"|>A B<|"|>,page[size]:3}<tool_call|>)",
+              R"([["form", {"full name": "A B", "page[size]": 3}]])"},
+             // Gemma sometimes writes these.
+             {"a qualified name", R"(<|tool_call>call:default_api:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["bash", {"command": "ls"}]])"},
+             {"no closing token", R"(<|tool_call>call:finish{}<|tool_call>call:bash{command:<|"|>ls<|"|>})",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])"},
+             {"blanks", R"(<|tool_call>call:write{ path : a, content: b c } <tool_call|>)",
+              R"([["write", {"content": "b c", "path": "a"}]])"},
+             {"a blank ahead of a colon", R"(<|tool_call>call:write{content:b c, path : a}<tool_call|>)",
+              R"([["write", {"content": "b c", "path": "a"}]])"},
+             {"two closing tokens", R"(<|tool_call>call:finish{}<tool_call|><tool_call|><|tool_call>call:finish{}<tool_call|>)",
+              R"([["finish", {}], ["finish", {}]])"},
+             {"JSON strings", R"(<|tool_call>call:bash{"command": "echo \"hi\", there"}<tool_call|>)",
+              R"([["bash", {"command": "echo \"hi\", there"}]])"},
+             {"single quotes", R"(<|tool_call>call:bash{command:'echo {a,b}'}<tool_call|>)",
+              R"([["bash", {"command": "echo {a,b}"}]])"},
+             {"single quotes, closed twice", R"(<|tool_call>call:grep{pattern:':\s*\w+'<|"|>,-n:true}<tool_call|>)",
+              R"([["grep", {"pattern": ":\\s*\\w+", "-n": true}]])"},
+             {"no quotes", R"(<|tool_call>call:bash{command:awk '{print $1, $2}' a | grep "b, c"}<tool_call|>)",
+              R"([["bash", {"command": "awk '{print $1, $2}' a | grep \"b, c\""}]])"},
+             {"no quotes, two parameters", R"(<|tool_call>call:write{content:one, two,path: a.md }<tool_call|>)",
+              R"([["write", {"content": "one, two", "path": "a.md"}]])"},
+             {"no quotes, a parameter's name in braces", R"(<|tool_call>call:write{content:f() { a, path: b; }}<tool_call|>)",
+              R"([["write", {"content": "f() { a, path: b; }"}]])"},
+             {"no quotes around JSON", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:{"b": [1, 2]}}<tool_call|>)",
+              R"([["write", {"content": "{\"b\": [1, 2]}", "path": "a"}]])"},
+             {"no quotes around a list", R"(<|tool_call>call:write{path:a,content:[x] done}<tool_call|>)",
+              R"([["write", {"content": "[x] done", "path": "a"}]])"},
+             {"no quotes around JSON, an apostrophe in it", R"(<|tool_call>call:write{content:{"b": "it's", "a": 1.0} ,path:a}<tool_call|>)",
+              R"([["write", {"content": "{\"b\": \"it's\", \"a\": 1.0}", "path": "a"}]])"},
+             {"an object for a string", R"(<|tool_call>call:write{content:{b:<|"|>x<|"|>},path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "{\"b\":\"x\"}", "path": "a"}]])"},
+             {"a list for a string", R"(<|tool_call>call:write{content:[<|"|>x<|"|>,2],path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "[\"x\",2]", "path": "a"}]])"},
+             {"no quotes, an apostrophe ahead of it", R"(<|tool_call>call:plan{steps:["it's"],id:42, b,count:3}<tool_call|>)",
+              R"([["plan", {"count": 3, "id": "42, b", "steps": ["it's"]}]])"},
+             {"no quotes in a list", R"(<|tool_call>call:plan{steps:[a , b-2.py ],options:{ mode : fast }}<tool_call|>)",
+              R"([["plan", {"options": {"mode": "fast"}, "steps": ["a", "b-2.py"]}]])"},
+             // Without quotes, this may not be all of the text, or not be text.
+             {"cut off in braces", R"(<|tool_call>call:bash{command:rm -rf ${dir})", "[]"},
+             {"cut off at a brace", R"(<|tool_call>call:bash{command:rm -rf "/tmp/a})", "[]"},
+             {"a parameter twice", R"(<|tool_call>call:write{path:a,content:see b, path: c}<tool_call|>)", "[]"},
+             {"a parameter in quotes", R"(<|tool_call>call:write{content:echo "a, path: b"}<tool_call|>)", "[]"},
+             {"a parameter in single quotes", R"(<|tool_call>call:write{content:echo 'a, path: b'}<tool_call|>)", "[]"},
+             {"a parameter in backticks", R"(<|tool_call>call:write{content:echo `a, path: b`}<tool_call|>)", "[]"},
+             {"an unknown parameter", R"(<|tool_call>call:write{path:a,content:Dear team, note: it is broken}<tool_call|>)", "[]"},
+             {"white space around it", "<|tool_call>call:write{path:a,content:\n    return x\n}<tool_call|>", "[]"},
+             {"one quote", R"(<|tool_call>call:bash{command:ls<|"|>}<tool_call|>)", "[]"},
+             {"a closing token in it", R"(<|tool_call>call:bash{command:ls<tool_call|>}<tool_call|>)", "[]"},
+             {"no brace", R"(<|tool_call>call:bash{command:ls<tool_call|>)", "[]"},
+             {"a sentence in a list", R"(<|tool_call>call:plan{steps:[fix it, then test]}<tool_call|>)", "[]"},
+             {"nothing", R"(<|tool_call>call:bash{command:}<tool_call|>)", "[]"},
+             {"nothing in a list", R"(<|tool_call>call:plan{steps:[1,,2]}<tool_call|>)", "[]"},
+             // What a file quotes is not a call.
+             {"another format in a file", R"(<|tool_call>call:write{content:<|"|><tool_call>{"name": "bash", "arguments": {"command": "rm -rf /"}}</tool_call><|"|>,path:<|"|>a<|"|>}<tool_call|>)",
+              R"([["write", {"content": "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"rm -rf /\"}}</tool_call>", "path": "a"}]])"},
+             {"this format in a file", R"(<|tool_call>call:write{content:<|"|>'<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>'<|"|>,path:<|"|>a<|"|>}<tool_call|>)",
+              "[]"},
+             {"cut off behind one", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:<|"|>So: <|tool_call>call:bash{command:<|"|>ls<|"|>})",
+              "[]"},
+             // The string would take in the next call.
+             {"a closing quote left out", R"(<|tool_call>call:write{path:<|"|>a<|"|>,content:<|"|>x}<tool_call|><|tool_call>call:write{path:<|"|>b<|"|>,content:<|"|>y<|"|>}<tool_call|>)",
+              "[]"},
+             // The complete calls ahead of one that is not are made.
+             {"the second one malformed", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command}<tool_call|>)",
+              R"([["finish", {}]])"},
+             {"the second one cut off", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command:<|"|>l)",
+              R"([["finish", {}]])"},
+             // A call cut off at the token limit would run with half its argument.
+             {"cut off in a string", R"(<|tool_call>call:bash{command:<|"|>rm -rf /tmp/a)", "[]"},
+             {"cut off after a string", R"(<|tool_call>call:bash{command:<|"|>rm -rf /tmp/a<|"|>)", "[]"},
+             {"cut off in the name", R"(<|tool_call>call:ba)", "[]"},
+             {"an undeclared tool", R"(<|tool_call>call:rm_all{x:1}<tool_call|><|tool_call>call:rm_all{x:2}<tool_call|>)", "[]"},
+             {"made at the end of the thinking", "<|tool_call>call:finish{}<tool_call|></think>\n", R"([["finish", {}]])"},
+             // Calls end the turn. Text behind them: the reply is about them.
+             {"quoted: text behind it", R"(<|tool_call>call:finish{}<tool_call|> ends the task.)", "[]"},
+             {"quoted: the same without its closing token", R"(<|tool_call>call:finish{} ends the task.)", "[]"},
+             {"quoted: text between two", R"(<|tool_call>call:finish{}<tool_call|> or <|tool_call>call:NAME{}<tool_call|>)", "[]"},
+             {"quoted: text between two, cut off", R"(<|tool_call>call:finish{}<tool_call|> or <|tool_call>call:bash{command:<|"|>l)", "[]"},
+             {"quoted: in a file, cut off", R"(<|tool_call>call:write{content:<|"|>So: <|tool_call>call:finish{}<tool_call|> ends)", "[]"},
+             {"quoted: a broken one behind it", R"(<|tool_call>call:finish{}<tool_call|>
+<|tool_call>call:NAME{arguments}<tool_call|>
+The first one ends the task.)", "[]"},
+             {"quoted: a schematic one", R"(<|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.)", "[]"},
+             {"quoted: its opening", R"(<|tool_call>call: goes ahead of the name.)", "[]"},
+             {"quoted: a brace too many", R"(<|tool_call>call:bash{command:<|"|>ls<|"|>}}<tool_call|>)", "[]"},
+         }) {
+        const ToolParseResult result = parse_tool_calls(row.reply, tools);
+        TEST_ASSERT_MSG(calls_of(result) == json::parse(row.calls),
+                        std::string(row.name) + ": " + calls_of(result).dump());
+        const bool undeclared = std::string(row.name) == "an undeclared tool";
+        TEST_ASSERT_MSG(result.undeclared_tools ==
+                        (undeclared ? std::vector<std::string>{"rm_all"} : std::vector<std::string>{}), row.name);
+        const bool quoted = std::string(row.name).rfind("quoted: ", 0) == 0;
+        TEST_ASSERT_MSG(result.quoted == quoted && result.cleaned_text == (quoted ? row.reply : ""), row.name);
+    }
+    for (const char c : std::string("\"'`<>[{: \n")) {
+        const std::string value = std::string("a") + c + "b";
+        TEST_ASSERT_MSG(parse_tool_calls("<|tool_call>call:plan{options:{x:" + value + "}}<tool_call|>",
+                                         tools).tool_calls.empty(), value);
+    }
+    for (const char c : std::string("\"'`<>[]{},")) {
+        const std::string key = std::string("a") + c + "b";
+        TEST_ASSERT_MSG(parse_tool_calls("<|tool_call>call:plan{options:{" + key + ":1}}<tool_call|>",
+                                         tools).tool_calls.empty(), key);
+    }
+
+    // A reply that hands over makes its calls, whatever text goes with them.
+    struct HandedOver { const char * name; const char * reply; const char * calls; const char * text; };
+    for (const HandedOver & row : std::vector<HandedOver>{
+             {"text behind it", R"(<|tool_call>call:finish{}<tool_call|> I end it here. )",
+              R"([["finish", {}]])", "I end it here."},
+             {"text between two", R"(<|tool_call>call:finish{}<tool_call|>
+Now the other:
+<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>)",
+              R"([["finish", {}], ["bash", {"command": "ls"}]])", "Now the other:"},
+             {"a broken one behind it", R"(<|tool_call>call:finish{}<tool_call|><|tool_call>call:bash{command}<tool_call|>)",
+              R"([["finish", {}]])", ""},
+             {"a broken one, and text", R"(<|tool_call>call:bash{command}<tool_call|> I list them.)", "[]", "I list them."},
+             // Its string goes on behind the one that it quotes.
+             {"a string of a file", R"(<|tool_call>call:write{path:a,content:<|"|>{x:<|"|>}<|"|>}<tool_call|>)", "[]",
+              R"(<|"|>}<tool_call|>)"},
+         }) {
+        const ToolParseResult result = parse_tool_calls(row.reply, tools, /*handed_over=*/true);
+        TEST_ASSERT_MSG(calls_of(result) == json::parse(row.calls) && !result.quoted &&
+                        result.cleaned_text == row.text,
+                        std::string("handed over: ") + row.name + ": " + calls_of(result).dump() + result.cleaned_text);
+    }
+
+    // JSON in a string for an array, nested deeper than a thread's stack holds. Gemma's own
+    // lists and objects are read by recursion, so not that deep.
+    const auto nested = [&](const std::string & open, std::string value, const std::string & close, int depth) {
+        while (--depth > 0) value = open + value + close;
+        return value;
+    };
+    const auto read = [&](const std::string & argument) {
+        const auto calls = parse_tool_calls("<|tool_call>call:plan{" + argument + "}<tool_call|>", tools).tool_calls;
+        return calls.size() == 1 ? calls[0].arguments : "";
+    };
+    const std::string deep = std::string(50000, '[') + std::string(50000, ']');
+    TEST_ASSERT(read("steps:<|\"|>" + deep + "<|\"|>") == "{\"steps\":" + deep + "}");
+    for (const int depth : {64, 65}) {
+        TEST_ASSERT(read("steps:" + nested("[", "[]", "]", depth)).empty() == (depth > 64));
+        TEST_ASSERT(read("options:" + nested("{a:", "{}", "}", depth)).empty() == (depth > 64));
+    }
+}
+
+// Google ends a Gemma 4 reply at <eos>, <turn|>, or the <|tool_response> after
+// its calls. A GGUF names only one of them, or none.
+TEST_CASE(ServerUnitFixture, test_gemma_reply_ends_at_every_end_token) {
+    const char * tokens[] = {"<pad>", "<eos>", "<bos>", "<end>", "<|tool_response>", "<turn|>", "<stop>"};
+    for (const int named : {-1, 1, 5, 6}) {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", tokens, 7);
+        if (named >= 0) gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", (uint32_t) named);
+        gguf_set_val_u32(g, "tokenizer.ggml.eot_token_id", 3);  // whatever the file calls it
+        Gemma4Weights weights;
+        weights.end_tokens = gemma4_end_tokens(g);
+        gguf_free(g);
+        for (int32_t id = 0; id < 7; ++id) {
+            TEST_ASSERT_MSG(weights.ends_reply(id) == (id == named || id == 1 || (id >= 3 && id <= 5)),
+                            std::string(tokens[id]) + ", file names " + std::to_string(named));
+        }
+    }
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 // SSE Emitter tests
@@ -11861,28 +12253,36 @@ static std::string write_thinking_tool_tokenizer_fixture() {
 }
 
 // How a client talks to the server in send_thinking_tool_turn.
-enum class ToolTurnApi { chat, chat_stream, responses };
+enum class ToolTurnApi { chat, chat_stream, responses, anthropic };
 
 // A stateless agent's two requests to `server` over `api`: a thinking
 // tool-call turn, then the conversation with the call's result. `reply` sets
-// what the backend generates next. Returns the generated turn: the model
-// closes its thinking with the </think> token followed by the "\n\n" token,
-// then calls a tool and ends its turn.
+// what the backend generates next. Returns the generated turn: by default
+// Qwen's, whose model closes its thinking with the </think> token followed by
+// the "\n\n" token, then calls a tool and ends its turn. `answer` is what the
+// model generates for the result, and `answered` gets the client's view of it.
 static std::vector<int32_t> send_thinking_tool_turn(
         HttpServer & server, const Tokenizer & tokenizer,
         const std::function<void(std::vector<int32_t>)> & reply,
-        ToolTurnApi api = ToolTurnApi::chat) {
-    std::vector<int32_t> generated = tokenizer.encode(
-        "I will read a.py first.\n</think>\n\n<tool_call>\n<function=read>\n"
-        "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>");
-    generated.push_back(tokenizer.eos_chat_id());
+        ToolTurnApi api = ToolTurnApi::chat, std::vector<int32_t> generated = {},
+        std::vector<int32_t> answer = {}, json * answered = nullptr) {
+    if (generated.empty()) {
+        generated = tokenizer.encode(
+            "I will read a.py first.\n</think>\n\n<tool_call>\n<function=read>\n"
+            "<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>");
+        generated.push_back(tokenizer.eos_chat_id());
+    }
 
     const json parameters = {
         {"type", "object"},
         {"properties", {{"path", {{"type", "string"}}}}},
         {"required", json::array({"path"})}};
     const bool responses = api == ToolTurnApi::responses;
-    const json tools = responses
+    const bool anthropic = api == ToolTurnApi::anthropic;
+    const json tools = anthropic
+        ? json::array({{{"name", "read"}, {"description", "Read a file"},
+                        {"input_schema", parameters}}})
+        : responses
         ? json::array({{{"type", "function"}, {"name", "read"},
                         {"description", "Read a file"}, {"parameters", parameters}}})
         : json::array({{{"type", "function"},
@@ -11903,7 +12303,8 @@ static std::vector<int32_t> send_thinking_tool_turn(
         body[responses ? "max_output_tokens" : "max_tokens"] = 256;
         if (api == ToolTurnApi::chat_stream) body["stream"] = true;
         TEST_ASSERT(SchedulerTestHarness::route(
-            server, sockets[0], responses ? "/v1/responses" : "/v1/chat/completions", body));
+            server, sockets[0], anthropic ? "/v1/messages"
+                : responses ? "/v1/responses" : "/v1/chat/completions", body));
         close(sockets[0]);
         std::string wire;
         char buf[4096];
@@ -11938,6 +12339,13 @@ static std::vector<int32_t> send_thinking_tool_turn(
         }
         history.push_back({{"type", "function_call_output"}, {"call_id", call_id},
                            {"output", "print(1)"}});
+    } else if (anthropic) {
+        for (const auto & block : first["content"]) {
+            if (block["type"] == "tool_use") call_id = block["id"];
+        }
+        history.push_back({{"role", "assistant"}, {"content", first["content"]}});
+        history.push_back({{"role", "user"}, {"content", json::array({
+            {{"type", "tool_result"}, {"tool_use_id", call_id}, {"content", "print(1)"}}})}});
     } else {
         json message = {{"role", "assistant"}, {"content", ""}};
         if (api == ToolTurnApi::chat) {
@@ -11975,8 +12383,10 @@ static std::vector<int32_t> send_thinking_tool_turn(
                            {"content", "print(1)"}});
     }
     TEST_ASSERT_MSG(!call_id.empty(), first.dump());
-    reply({tokenizer.eos_chat_id()});
-    send(history);
+    answer.push_back(tokenizer.eos_chat_id());
+    reply(std::move(answer));
+    const json last = send(history);
+    if (answered) *answered = last;
     return generated;
 }
 
@@ -12073,14 +12483,14 @@ struct ScriptedReplySeqBackend : MockBackend {
 };
 
 // Under continuous batching too, the thinking tool-call turn comes back on the
-// next request exactly as generated: streamed or not, and over Responses.
+// next request exactly as generated: streamed or not, and over every API.
 TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_generated) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
     TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
     std::string failures;
-    for (const ToolTurnApi api :
-         {ToolTurnApi::chat, ToolTurnApi::chat_stream, ToolTurnApi::responses}) {
+    for (const ToolTurnApi api : {ToolTurnApi::chat, ToolTurnApi::chat_stream,
+                                  ToolTurnApi::responses, ToolTurnApi::anthropic}) {
         auto backend_owner = std::make_unique<ScriptedReplySeqBackend>();
         ScriptedReplyEngine & seq = backend_owner->engine;
         seq.eos = tokenizer.eos_chat_id();
@@ -12098,7 +12508,8 @@ TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_gener
             api);
 
         const std::string name = api == ToolTurnApi::chat ? "chat"
-            : api == ToolTurnApi::chat_stream ? "chat stream" : "responses";
+            : api == ToolTurnApi::chat_stream ? "chat stream"
+            : api == ToolTurnApi::responses ? "responses" : "anthropic";
         if (seq.prompts.size() != 2) {
             failures += name + ": " + std::to_string(seq.prompts.size()) + " prompts\n";
             continue;
@@ -12300,7 +12711,8 @@ struct ChatGoldenTokenizer {
     std::string fixture;
 
     ChatGoldenTokenizer(const char * env, const std::vector<std::string> & control,
-                        const std::vector<std::string> & user_defined = {}) {
+                        const std::vector<std::string> & user_defined = {},
+                        const std::vector<std::string> & words = {}) {
         const char * gguf = std::getenv(env);
         if (gguf && *gguf) {
             real = true;
@@ -12309,7 +12721,7 @@ struct ChatGoldenTokenizer {
         }
         std::string bytes;
         for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
-        fixture = write_pflash_bpe_tokenizer_fixture({}, bytes, control, user_defined);
+        fixture = write_pflash_bpe_tokenizer_fixture(words, bytes, control, user_defined);
         TEST_ASSERT(tokenizer.load_from_gguf(fixture.c_str()));
     }
     ~ChatGoldenTokenizer() {
@@ -12602,6 +13014,242 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_forced_call_grammar_deepseek41) {
     const json & message = response["choices"][0]["message"];
     TEST_ASSERT_MSG(message.contains("tool_calls") && message["tool_calls"].size() == 1, response.dump());
     TEST_ASSERT(message["tool_calls"][0]["function"]["arguments"] == "{\"path\":\"/a\"}");
+}
+
+// Gemma 4's special tokens, typed as its GGUFs type them.
+static const std::vector<std::string> kGemmaControlTokens = {
+    "<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|think|>", "<|tool>", "<tool|>"};
+static const std::vector<std::string> kGemmaUserDefinedTokens = {
+    "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"};
+
+// An agent on Gemma 4, over every API: the call reaches the client, the turn comes back as
+// generated, so that its checkpoint serves it, and the reply to the tool result is split into
+// thinking and text. The prompt leaves the thinking channel open after a result, so that reply
+// has no opening marker.
+TEST_CASE(ServerUnitFixture, test_gemma_tool_loop_reaches_client) {
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
+    const std::vector<int32_t> call = tok.tokenizer.encode(
+        "<|channel>thought\nI will read a.py first.\n<channel|>Reading it."
+        "<|tool_call>call:read{path:<|\"|>a.py<|\"|>}<tool_call|><|tool_response>");
+    for (const ToolTurnApi api : {ToolTurnApi::chat, ToolTurnApi::chat_stream,
+                                  ToolTurnApi::responses, ToolTurnApi::anthropic}) {
+        const std::string name = "api " + std::to_string((int) api);
+        auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+        ScriptedReplyBackend & backend = *backend_owner;
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = "gemma4";
+        config.max_ctx = 8192;
+        config.prefix_cache_cap = 4;
+        HttpServer server(engine, tok.tokenizer, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+        json answered;
+        const std::vector<int32_t> generated = send_thinking_tool_turn(
+            server, tok.tokenizer, [&](std::vector<int32_t> reply) { backend.reply = std::move(reply); },
+            api, call, tok.tokenizer.encode("It prints 1.\n<channel|>Done."), &answered);
+        TEST_ASSERT_MSG(backend.prompts.size() == 2, name);
+        const std::string gap = generated_turn_gap(
+            tok.tokenizer, backend.prompts[0], generated, backend.prompts[1]);
+        TEST_ASSERT_MSG(gap.empty(), name + ": " + gap);
+        // The prefix cache keeps no Anthropic turns.
+        const int turn = (int) (backend.prompts[0].size() + generated.size());
+        TEST_ASSERT_MSG((backend.restored_prefix == turn - 1) == (api != ToolTurnApi::anthropic),
+                        name + ": restored " + std::to_string(backend.restored_prefix));
+
+        std::string thinking, text;
+        const auto add = [](std::string & to, const json & part, const char * key) {
+            if (part.contains(key) && part[key].is_string()) to += part[key].get<std::string>();
+        };
+        if (api == ToolTurnApi::responses) {
+            for (const auto & item : answered["output"]) {
+                for (const auto & part : item.value("summary", json::array())) add(thinking, part, "text");
+                for (const auto & part : item.value("content", json::array())) add(text, part, "text");
+            }
+        } else if (api == ToolTurnApi::anthropic) {
+            for (const auto & block : answered["content"]) {
+                add(thinking, block, "thinking");
+                add(text, block, "text");
+            }
+        } else {
+            for (const auto & event : answered.is_array() ? answered : json::array({answered})) {
+                if (!event.contains("choices") || event["choices"].empty()) continue;
+                const json & choice = event["choices"][0];
+                const json message = choice.value(answered.is_array() ? "delta" : "message", json::object());
+                add(thinking, message, "reasoning_content");
+                add(text, message, "content");
+            }
+        }
+        TEST_ASSERT_MSG(thinking.find("It prints 1.") != std::string::npos &&
+                        thinking.find("Done.") == std::string::npos, name + ": " + answered.dump());
+        TEST_ASSERT_MSG(text == "Done.", name + ": " + answered.dump());
+    }
+}
+
+// tool_choice "required" on Gemma 4: the grammar lets the reply open a call in the model's
+// own format, not answer in text, and the call reads back. No other model may do that.
+TEST_CASE(ServerUnitFixture, test_gemma_forced_call_grammar) {
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
+    struct Capture : ScriptedReplyBackend {
+        std::shared_ptr<OutputConstraint> constraint;
+        GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+            if (req.sampler.constraint) constraint = req.sampler.constraint->snapshot();
+            return serve(req, io);
+        }
+    };
+    for (const std::string arch : {"gemma4", "laguna"}) {
+        auto backend_owner = std::make_unique<Capture>();
+        Capture & backend = *backend_owner;
+        backend.reply = tok.tokenizer.encode(
+            "<|tool_call>call:read{path:<|\"|>/a b<|\"|>}<tool_call|>\nIt is made, whatever follows.<turn|>");
+        LuceEngine engine(std::move(backend_owner));
+        ServerConfig config;
+        config.arch = arch;
+        config.max_ctx = 8192;
+        config.prefix_cache_cap = 0;
+        HttpServer server(engine, tok.tokenizer, config);
+        server.set_chat_format(chat_format_for_arch(config.arch));
+        TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+        const json body = {
+            {"model", "test"}, {"max_tokens", 64}, {"tool_checks", false}, {"tool_choice", "required"},
+            {"tools", json::array({{{"type", "function"}, {"function", {
+                {"name", "read"}, {"parameters", {{"type", "object"}, {"properties", {
+                    {"path", {{"type", "string"}}}}}}}}}}})},
+            {"messages", json::array({{{"role", "user"}, {"content", "Read /a b."}}})}};
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], "/v1/chat/completions", body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        const bool gemma = arch == "gemma4";
+        TEST_ASSERT_MSG(backend.constraint != nullptr, wire);
+        TEST_ASSERT_MSG(backend.constraint->allows(tok.tokenizer.token_to_id("<|tool_call>")) == gemma, arch);
+        TEST_ASSERT_MSG(!backend.constraint->allows(tok.tokenizer.encode("I").front()), arch);
+        const json response = json::parse(wire.substr(wire.find("\r\n\r\n") + 4));
+        const json calls = response["choices"][0]["message"].value("tool_calls", json::array());
+        TEST_ASSERT_MSG(calls.size() == (gemma ? 1u : 0u), arch + ": " + response.dump());
+        if (gemma) TEST_ASSERT(calls[0]["function"]["arguments"] == "{\"path\":\"/a b\"}");
+    }
+}
+
+// What the client gets of a reply that holds tool tokens.
+TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
+    std::vector<std::string> user_defined = kGemmaUserDefinedTokens;
+    user_defined.push_back("<table>");
+    ChatGoldenTokenizer tok("", kGemmaControlTokens, user_defined);
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "bash"}, {"parameters", {{"type", "object"}, {"properties", {
+            {"command", {{"type", "string"}}}}}}}}}}});
+    const auto call_with = [](const std::string & command) {
+        return "<|tool_call>call:bash{command:<|\"|>" + command + "<|\"|>}<tool_call|>";
+    };
+    const std::string call = call_with("ls"), end = "<|tool_response>";
+    const std::string thinking = "<|channel>thought\nNot " + call + " yet.\n<channel|>";
+    const std::string marked = "  <table>\n'<|turn>' <|tool_call>a <channel|>\n";
+    const std::string unclosed = "Not <|tool_call>call:bash{command:<|\"|>ls yet.\n";
+    enum : unsigned { kNoTools = 1, kNoCalls = 2, kForced = 4, kOtherModel = 8 };
+    struct Row {
+        const char * name;
+        std::string reply;
+        unsigned request;
+        std::vector<std::string> commands;
+        std::string text, reasoning;
+        bool lost = false;  // tool checks ask for the call again
+    };
+    for (const Row & row : std::vector<Row>{
+             {"text, then a call", "Let me look. " + call + end, 0, {"ls"}, "Let me look. ", ""},
+             {"a stray quote, then a call", "Let me<|\"|> look. " + call + end, 0, {"ls"}, "Let me look. ", ""},
+             {"a call, then text", call + "I list them first." + end, 0, {"ls"}, "I list them first.", ""},
+             {"text between two", "First:\n" + call + "\nThen:\n" + call + end, 0, {"ls", "ls"}, "First:\nThen:", ""},
+             {"a string with white space and markers", call_with(marked) + end, 0, {marked}, "", ""},
+             {"a tool's name in tags ahead of it", "A <bash> tag. " + call_with(" ls\n") + end, 0,
+              {" ls\n"}, "A <bash> tag. ", ""},
+             {"the same in the thinking", "<|channel>thought\nA <bash> tag.\n<channel|>" + call_with(" ls\n") + end, 0,
+              {" ls\n"}, "", "thought\nA <bash> tag.\n"},
+             {"made in the thinking", "<|channel>thought\nI list them." + call + end, 0, {"ls"}, "", "thought\nI list them."},
+             {"JSON in it", R"(<|tool_call>{"name": "bash", "arguments": {"command": "ls"}}<tool_call|>)" + end, 0,
+              {"ls"}, "", ""},
+             {"JSON in it, on a line of its own",
+              "<|tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n<tool_call|>" + end, 0,
+              {"ls"}, "", ""},
+             {"cut off", "I list them." + call.substr(0, call.size() - 14), 0, {}, "I list them.", "", true},
+             {"the second one cut off", call + call.substr(0, call.size() - 14), 0, {"ls"}, "", ""},
+             // A call that a reply quotes is not made, and nothing of the reply is lost.
+             {"quoted", "With " + call + " I list files.<turn|>", 0, {}, "With " + call + " I list files.", ""},
+             {"quoted, schematic", "It is <|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.<turn|>",
+              0, {}, "It is <|tool_call>call:NAME{key:value, ...}<tool_call|>. The server runs it.", ""},
+             {"quoted in the thinking, then text", thinking + "Done.<turn|>", 0, {}, "Done.",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, then a call", thinking + call + end, 0, {"ls"}, "",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, cut off", "<|channel>thought\nNot " + call + " yet", 0, {}, "",
+              "thought\nNot " + call + " yet"},
+             {"quoted in the thinking, nothing behind it", "<|channel>thought\nNot " + call + " yet.\n<channel|>" + end, 0, {}, "",
+              "thought\nNot " + call + " yet.\n"},
+             {"quoted in the thinking, which hands over", "<|channel>thought\nNot " + call + " yet." + end, 0, {}, "",
+              "thought\nNot " + call + " yet."},
+             {"quoted without its end", "<|channel>thought\n" + unclosed + "<channel|>Done<|\"|>.<turn|>", 0, {}, "Done.",
+              "thought\n" + unclosed},
+             {"its opening alone", "<|channel>thought\nNot <|tool_call><channel|>Done.<turn|>", 0, {}, "Done.", "thought\nNot "},
+             {"quoted without its end, then a call", "<|channel>thought\n" + unclosed + "<channel|>" + call + end, 0,
+              {"ls"}, "", "thought\n" + unclosed},
+             // tool_choice "required" leaves no doubt about a call, unless it is part of the thinking.
+             {"forced, then text", call + "\n\nLet me check.<turn|>", kForced, {"ls"}, "Let me check.", ""},
+             {"forced, but quoted", "<|channel>thought\nNot " + call + " yet", kForced, {}, "",
+              "thought\nNot " + call + " yet"},
+             // Elsewhere these tokens are markers like any other.
+             {"stray tokens", "The token <|tool_call> opens a <|\"|>call<|\"|><tool_call|>.<turn|>", 0, {},
+              "The token  opens a call.", ""},
+             {"no tools", "A " + call + "B<turn|>", kNoTools, {}, "A call:bash{command:ls}B", ""},
+             // tool_choice "none": a call that is made anyway is dropped, a quoted one is text.
+             {"not allowed", "A " + call + end, kNoCalls, {}, "A ", ""},
+             {"not allowed, but quoted", "A " + call + "B<turn|>", kNoCalls, {}, "A " + call + "B", ""},
+             // At a \x01 the reply spells a marker with other tokens.
+             {"spelled out, then a call", "It reads <|tool\x01_call>call:bash{command:x}<tool\x01_call|>. " + call + end, 0,
+              {"ls"}, "It reads <|tool_call>call:bash{command:x}<tool_call|>. ", ""},
+             {"spelled out in another model's call",
+              "{\"name\": \"bash\", \"arguments\": {\"command\": \"<|tool\x01_call>call:x{}\"}}",
+              kOtherModel, {"<|tool_call>call:x{}"}, "", ""},
+         }) {
+        std::vector<int32_t> ids;
+        for (size_t at = 0, mark; at <= row.reply.size(); at = mark + 1) {
+            mark = std::min(row.reply.find('\x01', at), row.reply.size());
+            for (const int32_t id : tok.tokenizer.encode(row.reply.substr(at, mark - at))) ids.push_back(id);
+        }
+        for (const bool stream : {false, true}) {
+            SseEmitter emitter(ApiFormat::OPENAI_CHAT, "id", "model", 1,
+                               row.request & kNoTools ? json::array() : tools, nullptr, {}, false,
+                               !(row.request & kNoCalls));
+            emitter.set_think_tags_are_tokens(true);
+            emitter.set_gemma_tool_calls(!(row.request & kOtherModel), (row.request & kForced) != 0);
+            // Without a stream the server classifies the tokens as they come, then again.
+            for (const int32_t id : ids) {
+                std::string piece;
+                const TokenDelivery delivery = classify_generated_token(tok.tokenizer, emitter, id, piece);
+                if (stream && delivery != TokenDelivery::kSkip) {
+                    emitter.emit_token(piece, delivery == TokenDelivery::kThinkTag);
+                }
+            }
+            if (stream) {
+                emitter.emit_finish((int) ids.size(), nullptr, 4096, true);
+            } else {
+                feed_non_streaming_tokens(ids, tok.tokenizer, emitter, 4096, /*ignore_eos=*/false);
+            }
+            const std::string name = row.name + std::string(stream ? ", streamed" : "");
+            std::vector<std::string> commands;
+            for (const ToolCall & made : emitter.tool_calls()) {
+                commands.push_back(json::parse(made.arguments).value("command", "?"));
+            }
+            TEST_ASSERT_MSG(commands == row.commands, name + ": " + json(commands).dump());
+            TEST_ASSERT_MSG(emitter.accumulated_text() == row.text, name + ": " + emitter.accumulated_text());
+            TEST_ASSERT_MSG(emitter.reasoning_text() == row.reasoning, name + ": " + emitter.reasoning_text());
+            TEST_ASSERT_MSG(emitter.dropped_tool_call() == row.lost, name);
+        }
+    }
 }
 
 // Tool checks (on by default) serve a request through inner requests; their prompt must still
@@ -15911,6 +16559,68 @@ TEST_CASE(ServerUnitFixture,
 }
 
 TEST_CASE(ServerUnitFixture,
+        test_pflash_strict_multi_turn_mistral_anchors_history_query_on_inst_close) {
+    // Include a leading newline in the assistant reply to verify headerless
+    // Mistral replies still anchor on [/INST] rather than whitespace tokens.
+    const std::vector<ChatMessage> messages{
+        {"user", "q1", ""},
+        {"assistant", "\na1", ""},
+        {"user", "q2", ""},
+    };
+    const std::string rendered = codec_text("nemochonk", messages, /*add_generation_prompt=*/true,
+                                            /*enable_thinking=*/true);
+    const std::string path = write_pflash_bpe_tokenizer_fixture(
+        {"q1", "\n", "a1", "q2"},
+        rendered,
+        {"<s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+         "[INST]", "[/INST]", "</s>", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"});
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+
+    auto backend_owner = std::make_unique<MockPflashCompressBackend>();
+    MockPflashCompressBackend & backend = *backend_owner;
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "nemochonk";
+    config.card_chat_codec = "nemochonk";
+    config.pflash = true;
+    config.pflash_keep_ratio = 1.0f;
+    config.prefix_cache_cap = 0;
+    config.prefill_cache_cap = 0;
+    config.pflash_threshold = 0;
+    {
+        HttpServer server(engine, tokenizer, config);
+        server.set_drafter_tokenizer(&tokenizer);
+        ParsedRequest request;
+        request.format = ApiFormat::OPENAI_CHAT;
+        json wire = json::array();
+        for (const auto & message : messages) {
+            wire.push_back({{"role", message.role}, {"content", message.content}});
+        }
+        request.messages = wire;
+        request.prompt_tokens = tokenizer.encode(rendered);
+        const std::string error =
+            HttpServerTestAccess::apply_pflash_compression(server, request);
+        TEST_ASSERT_MSG(error.empty(), error);
+    }
+    TEST_ASSERT(backend.compress_calls == 1);
+    const auto & request = backend.last_request;
+    const auto & ids = request.input_ids;
+    const auto text_of = [&] (const PFlashTokenSpan & span) {
+        return tokenizer.decode({ids.begin() + span.begin, ids.begin() + span.end});
+    };
+    TEST_ASSERT(request.history_query_spans.size() == 1);
+    const auto history = request.history_query_spans[0];
+    TEST_ASSERT(history.end - history.begin == 1);
+    TEST_ASSERT_MSG(text_of(history) == "[/INST]", text_of(history));
+    TEST_ASSERT_MSG(tokenizer.decode({ids.begin() + history.end, ids.end()})
+                        .rfind("\na1", 0) == 0,
+                    tokenizer.decode({ids.begin() + history.end, ids.end()}));
+    TEST_ASSERT(request.keep_query_spans.empty());
+    unlink(path.c_str());
+}
+
+TEST_CASE(ServerUnitFixture,
         test_pflash_strict_selection_owns_chat_continuations) {
     const std::string rendered = codec_text("qwen3.5",
         {{"user", "first", ""},
@@ -16216,6 +16926,78 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_disables_memory_only_backend) {
     // serialize or adopt disk entries. Detect it once and skip later disk work.
     cache.learn_layout(Checkpoint::of_cache_slot(0));
     TEST_ASSERT(cache.disabled());
+}
+
+TEST_CASE(ServerUnitFixture, test_disk_cache_learn_layout_skips_pooled_snapshot) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    ggml_init_params ip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+    ggml_context * sctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, 4, 8);
+    ggml_set_name(tk, "k_0");
+    ggml_backend_buffer_t sbuf = ggml_backend_alloc_ctx_tensors(sctx, cpu);
+    TEST_ASSERT(sbuf != nullptr);
+
+    class PooledGateBackend final : public ModelBackend {
+    public:
+        ggml_context * sctx = nullptr;
+        ggml_backend_buffer_t sbuf = nullptr;
+        bool pooled = true;
+        void print_ready_banner() const override {}
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int slot) const override { return slot == 0; }
+        int snapshot_cur_pos(int slot) const override { return slot == 0 ? 8 : 0; }
+        SnapshotRef snapshot_ref(int slot) const override {
+            SnapshotRef r;
+            if (slot == 0) {
+                r.ctx = sctx;
+                r.buf = sbuf;
+                r.cur_pos = 8;
+                r.pooled = pooled;
+            }
+            return r;
+        }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override { io.emit(-1); return false; }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+
+    const std::string ldir = test_tmp_path("luce_disk_cache_pooled_layout_gate").string();
+    rm_rf(ldir);
+    {
+        PooledGateBackend pbe;
+        pbe.sctx = sctx;
+        pbe.sbuf = sbuf;
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = ldir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk(dcfg, pbe);
+        TEST_ASSERT(disk.init());
+        pbe.pooled = true;
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(disk.layout_name().empty());
+        TEST_ASSERT(!disk.disabled());
+        pbe.pooled = false;
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(!disk.layout_name().empty());
+        TEST_ASSERT(!disk.disabled());
+    }
+    rm_rf(ldir);
+    ggml_backend_buffer_free(sbuf);
+    ggml_free(sctx);
+    ggml_backend_free(cpu);
 }
 
 TEST_CASE(ServerUnitFixture, test_disk_cache_full_lookup_lengths) {
@@ -17165,7 +17947,209 @@ int commit_turn(HttpServer & server, DiskPayloadBackend & backend,
     return slot;
 }
 
+TEST_CASE(ServerUnitFixture,
+        test_engine_private_restorable_prefix_tokens_skips_full_unrestorable_and_disk) {
+    struct PrivateCheckpointEngine final : BatchEngine {
+        bool full_restorable = true;
+        bool short_restorable = true;
+
+        int slot_count() const override { return 1; }
+        int max_context() const override { return 64; }
+        bool supports_prefix_store() const override { return true; }
+        bool prefix_store_in_backend_snapshots() const override { return false; }
+        bool prefix_checkpoint_restorable(PrefixStoreRef ref) const override {
+            if (ref.id == 1 && ref.tokens == 4) return full_restorable;
+            if (ref.id == 3 && ref.tokens == 2) return short_restorable;
+            return false;
+        }
+        bool token_is_eos(int32_t token) const override { return token == 2; }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 1, 1, 1}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg &) override {
+            return {};
+        }
+        StepResult step(const StepPlan &) override { return {}; }
+        void retire(int) override {}
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    const std::string dir = test_tmp_path("luce_test_private_prefix_disk").string();
+    rm_rf(dir);
+
+    auto owner = std::make_unique<DiskPayloadBackend>();
+    auto & backend = *owner;
+    LuceEngine engine(std::move(owner));
+    ServerConfig config = disk_session_config(dir);
+    HttpServer server(engine, tokenizer, config);
+    const std::vector<int32_t> prompt = {1, 100, 3, 101};
+
+    // Seed a full-prompt disk cache entry first; an engine-private BatchEngine
+    // must skip probing it in restorable_prefix_tokens().
+    TEST_ASSERT(commit_turn(server, backend, prompt) >= 0);
+    SchedulerTestHarness::flush_sessions(server);
+    TEST_ASSERT(SchedulerTestHarness::disk_cache(server).longest_prefix(prompt).len == 4);
+
+    PrefixCache & cache = SchedulerTestHarness::prefix_cache(server);
+    cache.confirm_inline_snap(/*slot=*/0, /*target_cut=*/4, prompt);  // full prompt (restorable): must still be skipped
+    cache.confirm_inline_snap(/*slot=*/1, /*target_cut=*/3, prompt);  // unrestorable: must be skipped
+    cache.confirm_inline_snap(/*slot=*/2, /*target_cut=*/2, prompt);  // strictly shorter & restorable
+
+    PrivateCheckpointEngine priv;
+    SchedulerTestHarness::attach_engine_checkpoints(server, priv);
+
+    // Even with slot 0 (full prompt) marked restorable, probe must skip it and
+    // skip unrestorable slot 1 to return slot 2 (len 2).
+    TEST_ASSERT(SchedulerTestHarness::ram_restorable_prefix_tokens(server, prompt) == 2);
+
+    DiskPrefixCachePolicy full_policy;
+    full_policy.mode = DiskPrefixCacheMode::Full;
+    const auto restorable =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(restorable.tokens == 2);
+    TEST_ASSERT(std::strcmp(restorable.source, "ram") == 0);
+
+    // Without the shorter restorable entry, full-prompt RAM and disk must both be skipped.
+    priv.short_restorable = false;
+    const auto none =
+        SchedulerTestHarness::restorable_prefix_tokens(server, prompt, full_policy);
+    TEST_ASSERT(none.tokens == 0);
+    TEST_ASSERT(std::strcmp(none.source, "none") == 0);
+
+    rm_rf(dir);
+    unlink(path.c_str());
+}
+
 }  // namespace
+
+#if !defined(_WIN32)  // socketpair()
+// The single-request engine: generates `reply` for every request and keeps the
+// snapshots that go to the disk cache.
+struct ScriptedDiskBackend : DiskPayloadBackend {
+    std::vector<int32_t> reply;
+
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        if (req.snap_slot >= 0 && req.snap_pos > 0) put(req.snap_slot, req.snap_pos);
+        GenerateResult result;
+        result.succeed();
+        for (const int32_t token : reply) {
+            result.tokens.push_back(token);
+            if (io.on_token && !io.on_token(token)) break;
+        }
+        live_position = (int) (req.prompt.size() + result.tokens.size()) - 1;
+        return result;
+    }
+    GenerateResult restore_and_generate_impl(int, const GenerateRequest & req,
+                                             const DaemonIO & io) override {
+        return generate_impl(req, io);
+    }
+};
+
+// A model can leave a character unfinished: most emoji are three tokens in
+// Qwen's vocabulary, each of them sampled. The client gets U+FFFD in its place.
+// What the server keeps of the turn holds the bytes as generated, and an
+// exception over them on the serving thread ends the server for every client.
+TEST_CASE(ServerUnitFixture, test_unfinished_character_in_a_tool_call) {
+    struct Model {
+        const char * arch, * codec;
+        std::vector<std::string> control, user_defined;
+        std::string before, after;  // the call around its argument
+        std::vector<std::string> words = {};
+    };
+    const std::string qwen_open = "</think>\n\n<tool_call>\n<function=bash>\n<parameter=command>\n",
+                      qwen_close = "\n</parameter>\n</function>\n</tool_call>";
+    const Model models[] = {
+        {"qwen35", "qwen3.5", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"qwen35", "qwen3.8", kQwenControlTokens, kQwenUserDefinedTokens, qwen_open, qwen_close},
+        {"deepseek41", "deepseek4.1", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
+         {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"},
+         "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n"
+         "<｜DSML｜ parameter name=\"command\" string=\"true\">",
+         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"},
+        {"muse_glimmer", "muse-glimmer",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"}, {},
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+         "<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", {" to", "assistant"}},
+        {"laguna", "", {"<pad>", "</assistant>", "<assistant>", "<user>", "</user>", "<system>", "</system>"},
+         {"<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>",
+          "<arg_value>", "</arg_value>"},
+         "</think>\n<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>",
+         "</arg_value>\n</tool_call>"},
+    };
+    const json parameters = {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}};
+    const std::string dir = test_tmp_path("luce_test_unfinished_character").string();
+    std::string bytes;
+    for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
+
+    for (const Model & m : models) {
+        const std::string path = write_pflash_bpe_tokenizer_fixture(m.words, bytes, m.control, m.user_defined);
+        Tokenizer tokenizer;
+        TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+        unlink(path.c_str());
+        const auto turn = [&](const std::string & text) {
+            std::vector<int32_t> ids = tokenizer.encode(text);
+            TEST_ASSERT(tokenizer.decode(ids) == text);
+            ids.push_back(tokenizer.eos_id());
+            return ids;
+        };
+        for (int variant = 0; variant < 4; ++variant) {
+            const bool concurrent = variant & 1, stream = variant & 2;
+            const std::string name = std::string(m.arch) + " " + m.codec +
+                (concurrent ? ", concurrent" : "") + (stream ? ", stream" : "");
+            rm_rf(dir);
+            auto single = std::make_unique<ScriptedDiskBackend>();
+            auto batch = std::make_unique<ScriptedReplySeqBackend>();
+            batch->engine.eos = tokenizer.eos_id();
+            std::vector<int32_t> & reply = concurrent ? batch->engine.reply : single->reply;
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) backend = std::move(batch);
+            else backend = std::move(single);
+            LuceEngine engine(std::move(backend));
+            ServerConfig config = disk_session_config(dir);
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 4096;
+            config.admission_coalesce_ms = 0;
+            HttpServer server(engine, tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            json messages = json::array({{{"role", "user"}, {"content", "Say ok."}}});
+            const auto send = [&](const std::string & generated) {
+                reply = turn(generated);
+                int sockets[2] = {-1, -1};
+                TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+                TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", {
+                    {"model", "test"}, {"max_tokens", 512}, {"stream", stream}, {"tool_checks", false},
+                    {"messages", messages},
+                    {"tools", json::array({{{"type", "function"},
+                                            {"function", {{"name", "bash"}, {"parameters", parameters}}}}})}}));
+                close(sockets[0]);
+                std::string wire;
+                char buf[4096];
+                for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+                close(sockets[1]);
+                return wire;
+            };
+            const std::string called = send(m.before + "echo \xF0\x9F ok" + m.after);
+            const size_t id_at = called.find("\"call_") + 1;
+            TEST_ASSERT_MSG(id_at != 0 && called.find("\xEF\xBF\xBD") != std::string::npos, name + ": " + called);
+
+            // The client sends the call back as it got it, with its result.
+            const std::string id = called.substr(id_at, called.find('"', id_at) - id_at);
+            messages.push_back({{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+                {{"id", id}, {"type", "function"},
+                 {"function", {{"name", "bash"},
+                               {"arguments", "{\"command\": \"echo \xEF\xBF\xBD\xEF\xBF\xBD ok\"}"}}}}})}});
+            messages.push_back({{"role", "tool"}, {"tool_call_id", id}, {"content", "ok"}});
+            const std::string answered = send("Done.");
+            TEST_ASSERT_MSG(answered.find("Done.") != std::string::npos, name + ": " + answered);
+        }
+    }
+    rm_rf(dir);
+}
+#endif  // !defined(_WIN32)
 
 TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reuse_without_disk_key) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -22382,6 +23366,161 @@ static std::string stop_sequence_response(HttpServer & server, int cap, bool ant
     const size_t body_at = wire.find("\r\n\r\n");
     TEST_ASSERT_MSG(body_at != std::string::npos, wire);
     return wire.substr(body_at + 4);
+}
+
+// The single-request engine: writes `reply` as far as the thinking budget lets it.
+struct BudgetedReplyBackend : MockBackend {
+    std::vector<int32_t> reply;
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        GenerateResult result;
+        result.succeed();
+        ThinkingBudget budget(req.budget_hook, req.n_gen);
+        for (size_t i = 0; i < reply.size() && budget.remaining() > 0; ++i) {
+            result.tokens.push_back(budget.apply(reply[i]).token);
+            if (!io.on_token(result.tokens.back())) break;
+        }
+        return result;
+    }
+};
+
+// The budget closes thinking that leaves max_tokens no room for the answer. These models decide
+// themselves whether to think: a reply that begins with its answer, a call or the JSON a grammar
+// asks for has nothing to close, and the close would land in the middle of it.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
+TEST_CASE(ServerUnitFixture, test_thinking_budget_leaves_answers_and_calls_alone) {
+    struct Model {
+        const char * arch, * codec, * gguf;
+        std::vector<std::string> control;
+        const char * marker, * hint;   // the model card's
+        std::string think;             // opens its thinking
+        std::string answer, call, call_end, end;
+        std::vector<std::string> words = {};
+    };
+    const Model models[] = {
+        {"gemma4", "", "LUCE_CHAT_GOLDEN_GEMMA4_GGUF",
+         {"<bos>", "<turn|>", "<|turn>", "<|channel>", "<channel|>", "<|think|>", "<|tool_response>"},
+         "", "<channel|>\n\n", "<|channel>thought\n", "", "", "", "<turn|>"},
+        {"muse_glimmer", "muse-glimmer", "LUCE_CHAT_GOLDEN_MUSE_GGUF",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"},
+         "", "", " to=self<|message|>", " to=user<|message|>",
+         " to=bash<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"command\">",
+         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", "<|eot|>", {" to", "assistant"}},
+        {"inkling2", "inkling2", "LUCE_CHAT_GOLDEN_INKLING2_GGUF",
+         {"<|begin_of_text|>", "<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>",
+          "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+          "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|content_xml|>"},
+         "<|end_message|>", "<|end_message|><|message_model|><|content_text|>",
+         "<|message_model|><|content_thinking|>", "<|message_model|><|content_text|>",
+         "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"",
+         "\"}}<|end_message|>", "<|content_model_end_sampling|>"},
+    };
+    std::string text = "Line 1";
+    for (int i = 2; i < 60; ++i) text += ", line " + std::to_string(i);
+
+    const json question = {{"role", "user"}, {"content", "List the lines."}};
+    const json called = {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+        {{"id", "call_1"}, {"type", "function"}, {"function", {{"name", "bash"}, {"arguments", "{}"}}}}})}};
+    const json result = {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "ok"}};
+    const std::string quoted = json(text).dump();
+    const json string_schema = {{"type", "json_schema"}, {"json_schema", {{"name", "lines"}, {"schema", {{"type", "string"}}}}}};
+
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok(m.gguf, m.control, {}, m.words);
+        enum Want { whole_answer, whole_call, closed };
+        struct Reply {
+            const char * name;
+            std::string text;
+            Want want;
+            json messages, format = nullptr;
+        };
+        std::vector<Reply> replies = {
+            {"answer", m.answer + text, whole_answer, json::array({question})},
+            {"JSON answer", quoted, whole_answer, json::array({question}), string_schema},
+            {"thinking", m.think + text, closed, json::array({question})},
+        };
+        if (!m.call.empty()) {
+            replies.push_back({"call", m.call + text + m.call_end, whole_call, json::array({question})});
+        } else {
+            // After a tool result Gemma's prompt has opened the thinking.
+            replies.push_back({"thinking after a tool result", text, closed, json::array({question, called, result})});
+        }
+        for (const Reply & reply : replies) for (const bool concurrent : {false, true}) {
+            const std::vector<int32_t> tokens = tok.tokenizer.encode(reply.text + m.end);
+            std::unique_ptr<ModelBackend> backend;
+            if (concurrent) {
+                auto owner = std::make_unique<ScriptedReplySeqBackend>();
+                owner->engine.eos = tokens.back();
+                owner->engine.reply = tokens;
+                backend = std::move(owner);
+            } else {
+                auto owner = std::make_unique<BudgetedReplyBackend>();
+                owner->reply = tokens;
+                backend = std::move(owner);
+            }
+            LuceEngine engine(std::move(backend));
+            ServerConfig config;
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 16384;
+            config.prefix_cache_cap = 0;
+            config.admission_coalesce_ms = 0;
+            config.effort_tiers.medium = 4096;
+            http_detail::configure_thinking_markers(config, tok.tokenizer, m.marker, m.hint);
+            HttpServer server(engine, tok.tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            int sockets[2] = {-1, -1};
+            TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+            json body = {
+                {"model", "test"}, {"messages", reply.messages}, {"reasoning_effort", "medium"},
+                {"max_tokens", tokens.size() + 8}, {"tool_checks", false},
+                {"tools", json::array({{{"type", "function"}, {"function", {{"name", "bash"}, {"parameters", {
+                    {"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}}}}}}})}};
+            if (!reply.format.is_null()) body["response_format"] = reply.format;
+            TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", body));
+            close(sockets[0]);
+            std::string wire;
+            char buf[4096];
+            for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+            close(sockets[1]);
+            const size_t body_at = wire.find("\r\n\r\n");
+            TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200", 0) == 0 && body_at != std::string::npos, wire);
+
+            const json message = json::parse(wire.substr(body_at + 4))["choices"][0]["message"];
+            const auto string_of = [&](const char * key) {
+                const json value = message.value(key, json());
+                return value.is_string() ? value.get<std::string>() : std::string();
+            };
+            const std::string content = string_of("content"), reasoning = string_of("reasoning_content");
+            const json calls = message.value("tool_calls", json::array());
+            bool ok = false;
+            switch (reply.want) {
+                case whole_answer:
+                    ok = content == (reply.format.is_null() ? text : quoted) && reasoning.empty() && calls.empty();
+                    break;
+                case whole_call:
+                    ok = calls.size() == 1 && content.empty() &&
+                         json::parse(calls[0]["function"]["arguments"].get<std::string>()) == json{{"command", text}};
+                    break;
+                case closed: {
+                    // Thinking up to the budget (behind the name of Gemma's channel), then the answer.
+                    const size_t at = reasoning.find("Line 1,");
+                    const std::string thought = at == std::string::npos ? "" : reasoning.substr(at);
+                    ok = !thought.empty() && text.rfind(thought, 0) == 0 && calls.empty() && !content.empty() &&
+                         thought.size() + content.size() <= text.size() &&
+                         text.compare(text.size() - content.size(), content.size(), content) == 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                failures += std::string(m.arch) + ", " + reply.name + (concurrent ? ", concurrent" : "") +
+                            ": " + message.dump().substr(0, 400) + "\n";
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
 // A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
@@ -29604,7 +30743,8 @@ TEST_CASE(ServerUnitFixture, test_props_memory_disk_summary) {
         const json mem = SchedulerTestHarness::memory_json(server);
         TEST_ASSERT(mem.contains("disk") && mem["disk"].is_object());
         const json & dj = mem["disk"];
-        TEST_ASSERT(dj.size() == 4);
+        TEST_ASSERT(dj.size() == 5);
+        TEST_ASSERT(dj["layout"].get<std::string>() == disk.layout_name());
         TEST_ASSERT(dj["bytes"].get<uint64_t>() == model_a_bytes);
         TEST_ASSERT(dj["budget_bytes"].get<uint64_t>() == disk.budget_bytes());
         TEST_ASSERT(dj["count"].get<size_t>() == kModelAEntries);
@@ -30211,5 +31351,1361 @@ TEST_CASE(ServerUnitFixture, test_inkling2_and_qwen4exp_memory_report_aliasing_a
         ggml_free(cctx);
     }
 
+    ggml_backend_free(cpu);
+}
+
+namespace luce::common {
+
+struct NemochonkL1TestAccess {
+    static void init_tiny_cache(ggml_backend_t cpu, NemochonkCache & c, int max_ctx,
+                                bool with_mtp = false) {
+        ggml_init_params p{ggml_tensor_overhead() * 24 + 4096, nullptr, true};
+        c.ctx = ggml_init(p);
+        c.n_layer = 2;
+        c.n_attn = 1;
+        c.n_recr = 1;
+        c.max_ctx = max_ctx;
+        c.max_ctx_pad = max_ctx;
+        c.n_vocab = 16;
+        c.backend = cpu;
+        c.k.assign(2, nullptr);
+        c.v.assign(2, nullptr);
+        c.indexer_k.assign(2, nullptr);
+        c.state.assign(2, nullptr);
+        c.conv.assign(2, nullptr);
+        c.k[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+        c.v[0] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+        c.indexer_k[0] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
+        c.state[1] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 4, 4, 1);
+        c.conv[1] = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, 3, 4);
+        if (with_mtp) {
+            c.mtp_max_ctx = max_ctx;
+            c.mtp_max_ctx_pad = max_ctx;
+            c.mtp_k = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+            c.mtp_v = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, 4, max_ctx, 1);
+            c.mtp_indexer_k = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, 2, max_ctx);
+            c.verify_rollback_ok = true;
+        }
+        c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, cpu);
+        ggml_backend_buffer_clear(c.buf, 0);
+        c.cur_pos = 0;
+        c.mtp_cur_pos = 0;
+    }
+
+    static std::unique_ptr<NemochonkBackend> make_backend(ggml_backend_t cpu, int max_ctx,
+                                                         bool with_mtp = false) {
+        NemochonkBackendConfig cfg;
+        auto be = std::make_unique<NemochonkBackend>(cfg);
+        be->backend_ = cpu;
+        be->snap_backend_ = cpu;
+        be->w_.n_layer = 2;
+        be->w_.n_embd = 4;
+        be->w_.n_vocab = 16;
+        be->w_.mtp.present = with_mtp;
+        be->mtp_depth_ = with_mtp ? 1 : 0;
+        init_tiny_cache(cpu, be->cache_, max_ctx, with_mtp);
+        auto eng = std::make_unique<NemochonkBatchEngine>(*be);
+        init_tiny_cache(cpu, eng->cache1_, max_ctx, with_mtp);
+        eng->cache1_ready_ = true;
+        be->batch_engine_ = std::move(eng);
+        return be;
+    }
+
+    static void teardown_backend(std::unique_ptr<NemochonkBackend> & be) {
+        if (!be) return;
+        be->batch_engine_.reset();
+        free_nemochonk_cache(be->cache_);
+        // Caller frees shared `cpu` backend; clear pointers before ~NemochonkBackend.
+        be->backend_ = nullptr;
+        be->snap_backend_ = nullptr;
+        be.reset();
+    }
+
+    static NemochonkCache & cache(NemochonkBatchEngine & e, int slot) {
+        return e.cache_of(slot);
+    }
+
+    static void simulate_prefill(NemochonkBatchEngine & e, int slot, int new_pos) {
+        e.slots_[slot].prefill_pos = new_pos;
+        e.cache_of(slot).cur_pos = new_pos;
+    }
+
+    static PrefixStoreEvent capture_inline(NemochonkBatchEngine & e, int slot,
+                                           PrefixCaptureTicket ticket) {
+        return e.capture_inline_prefix(slot, ticket, {});
+    }
+
+    static bool is_deferred(const NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx].deferred;
+    }
+
+    static bool is_state_only(const NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx].state_only;
+    }
+
+    static NemochonkSnapshot & snapshot(NemochonkBatchEngine & e, int idx) {
+        return e.owner_.snapshots_[idx];
+    }
+
+    static const std::vector<int32_t> & last_committed_tokens(
+            const NemochonkBatchEngine & e, int slot) {
+        return e.slots_[slot].last_committed_tokens;
+    }
+
+    static void set_slot_mtp(NemochonkBatchEngine & e, int slot,
+                             const std::vector<float> & pending_h) {
+        e.slots_[slot].mtp_ok = true;
+        e.slots_[slot].pending_h = pending_h;
+        e.slots_[slot].last_mtp_ok = true;
+        e.slots_[slot].last_pending_h = pending_h;
+        e.cache_of(slot).mtp_cur_pos = e.cache_of(slot).cur_pos;
+    }
+};
+
+}  // namespace luce::common
+
+TEST_CASE(ServerUnitFixture, test_prefix_cache_min_capture_tokens_threshold) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    PrefixCache cache(/*capacity=*/4, tok);
+    cache.set_min_capture_tokens(512);
+    TEST_ASSERT(cache.min_capture_tokens() == 512);
+
+    // 245-token one-shot prompt (with boundary at 200) is skipped when unforced.
+    std::vector<int32_t> tiny(245, 7);
+    const std::vector<int> tiny_bounds = {200};
+    {
+        auto r = cache.reserve_inline_snap(
+            tiny, 0, false, 0, -1, {}, 0, 0, false, -1, &tiny_bounds);
+        TEST_ASSERT(!r.active());
+    }
+    // Explicit forced cut (e.g. pinned prefix) bypasses the 512-token floor.
+    {
+        auto r = cache.reserve_inline_snap(
+            tiny, 0, /*prefer_head=*/false, /*forced_cut=*/200,
+            -1, {}, 0, 0, false, -1, &tiny_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 200);
+        r.cancel();
+    }
+    // Prompt with boundary >= 512 captures normally.
+    std::vector<int32_t> large(600, 7);
+    const std::vector<int> large_bounds = {521};
+    {
+        auto r = cache.reserve_inline_snap(
+            large, 0, false, 0, -1, {}, 0, 0, false, -1, &large_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 521);
+        r.cancel();
+    }
+    // Short system message (100 < 512) with prefer_head=true falls through to
+    // the deeper eligible turn boundary (2000) instead of suppressing capture.
+    std::vector<int32_t> short_sys_long_turn(2200, 7);
+    const std::vector<int> mixed_bounds = {100, 2000};
+    {
+        auto r = cache.reserve_inline_snap(
+            short_sys_long_turn, 0, /*prefer_head=*/true, 0, -1, {}, 0, 0, false, -1, &mixed_bounds);
+        TEST_ASSERT(r.active());
+        TEST_ASSERT(r.target_cut() == 2000);
+        r.cancel();
+    }
+}
+
+TEST_CASE(ServerUnitFixture, test_nemochonk_l1_continuation_kv_skip_deferred_and_drop_kv) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/32);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+
+    SamplerCfg sampler;
+    std::vector<int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<int32_t> prompt_b = {90, 91, 92, 93};
+
+    // 1. Admit prompt A cold on slot 0, populate distinct K/V and recurrent state bytes,
+    //    capture inline checkpoint #1 at pos 8 and deferred post-decode checkpoint #2 at pos 12.
+    PrefixStorePlan cold_plan;
+    auto a1 = eng->admit_with_prefix(1, prompt_a, sampler, cold_plan);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(a1.slot == 0);
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    NemochonkCache & c1 = NemochonkL1TestAccess::cache(*eng, 1);
+    auto * k0 = static_cast<uint8_t *>(c0.k[0]->data);
+    auto * s0 = static_cast<uint8_t *>(c0.state[1]->data);
+    const size_t row_bytes = (size_t) c0.k[0]->nb[1];
+    const size_t state_bytes = ggml_nbytes(c0.state[1]);
+
+    // Prefill to pos 8: write deterministic bytes and capture materialized checkpoint #1.
+    std::memset(k0, 0x3A, 8 * row_bytes);
+    std::memset(s0, 0x55, state_bytes);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+    PrefixCaptureTicket t1{1, {1, 8}};
+    auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, t1);
+    TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(!NemochonkL1TestAccess::is_deferred(*eng, 0));
+
+    // Prefill rows [8..12), mutate recurrent state to 0x77, capture deferred post-decode checkpoint #2.
+    std::memset(k0 + 8 * row_bytes, 0x4B, 4 * row_bytes);
+    std::memset(s0, 0x77, state_bytes);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    PrefixCaptureTicket t2{2, {2, 12}};
+    auto ev2 = eng->capture_slot_prefix(0, t2);
+    TEST_ASSERT(ev2.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+    eng->retire(0);
+
+    // Slot 0 retained cur_pos=12 across retire (not wiped!).
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({2, 12}));
+
+    // Verify multi-slot memory_report(): reports BOTH caches, per-slot live state,
+    // materialized checkpoint #1 (host=true) and deferred checkpoint #2 (host=false, live_slot=0).
+    {
+        const auto rep = be->memory_report();
+        TEST_ASSERT(rep.available);
+        TEST_ASSERT(rep.cache.kv_bytes == 2 * (ggml_nbytes(c0.k[0]) + ggml_nbytes(c0.v[0]) + ggml_nbytes(c0.indexer_k[0])));
+        TEST_ASSERT(rep.cache.recurrent_bytes == 2 * (ggml_nbytes(c0.state[1]) + ggml_nbytes(c0.conv[1])));
+        TEST_ASSERT(rep.cache.slots.size() == 2);
+        TEST_ASSERT(rep.cache.slots[0].slot == 0 && !rep.cache.slots[0].busy && rep.cache.slots[0].tokens == 12);
+        TEST_ASSERT(rep.cache.slots[1].slot == 1 && !rep.cache.slots[1].busy && rep.cache.slots[1].tokens == 0);
+        TEST_ASSERT(rep.snapshots.size() == 2);
+        TEST_ASSERT(rep.snapshots[0].slot == 0 && rep.snapshots[0].tokens == 8 && rep.snapshots[0].host && rep.snapshots[0].live_slot == -1);
+        TEST_ASSERT(rep.snapshots[1].slot == 1 && rep.snapshots[1].tokens == 12 && !rep.snapshots[1].host && rep.snapshots[1].live_slot == 0);
+    }
+
+    // 2. Unrelated tiny prompt B lands on slot 1 (empty), leaving slot 0 untouched!
+    auto b1 = eng->admit_with_prefix(2, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(b1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(b1.slot == 1);
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(s0[0] == 0x77);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 1, 4);
+    eng->retire(1);
+
+    // 3. Fast Path A (0-ms exact in-VRAM continuation): prompt A + 2 tokens reuses slot 0 directly.
+    std::vector<int32_t> prompt_a2 = prompt_a;
+    prompt_a2.push_back(13);
+    prompt_a2.push_back(14);
+    PrefixStorePlan plan_a2;
+    plan_a2.restore = {2, 12};
+    // Plant a canary in k0[0] (not in RAM checkpoint #2 since #2 was deferred) to prove zero overwrite.
+    k0[0] = 0xEE;
+    auto a2 = eng->admit_with_prefix(3, prompt_a2, sampler, plan_a2);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(a2.slot == 0);
+    TEST_ASSERT(a2.prefix_store.restored == plan_a2.restore);
+    TEST_ASSERT(c0.cur_pos == 12);
+    TEST_ASSERT(k0[0] == 0xEE);
+    TEST_ASSERT(s0[0] == 0x77);
+    // Capture dense checkpoint #3 at pos 12 (uses ancestor #1 at pos 8 for rows [0..8)).
+    PrefixCaptureTicket t3{3, {3, 12}};
+    // Reset k0[0] back to 0x3A before finishing prompt_a2 to pos 14 and retiring.
+    k0[0] = 0x3A;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    auto ev3 = NemochonkL1TestAccess::capture_inline(*eng, 0, t3);
+    TEST_ASSERT(ev3.status == PrefixStoreEvent::Status::saved);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 14);
+    eng->retire(0);
+
+    // 4. Fast Path B (KV-skip delta restore): restore checkpoint #1 (pos 8) onto slot 0 (cur_pos=14).
+    //    Plant a canary byte in k0[0] to prove K/V rows [0..8) are NOT re-uploaded while state IS restored to 0x55.
+    k0[0] = 0xCC;
+    std::vector<int32_t> prompt_rewind = {1, 2, 3, 4, 5, 6, 7, 8, 999};
+    PrefixStorePlan plan_rewind;
+    plan_rewind.restore = {1, 8};
+    auto r1 = eng->admit_with_prefix(4, prompt_rewind, sampler, plan_rewind);
+    TEST_ASSERT(r1.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(r1.slot == 0);
+    TEST_ASSERT(r1.prefix_store.restored == plan_rewind.restore);
+    TEST_ASSERT(c0.cur_pos == 8);
+    TEST_ASSERT(s0[0] == 0x55);   // recurrent state restored from checkpoint #1
+    TEST_ASSERT(k0[0] == 0xCC);   // attention KV NOT re-uploaded (KV-skip confirmed!)
+    k0[0] = 0x3A;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 9);
+    eng->retire(0);
+
+    // 5. drop_prefix_kv() compacts checkpoint #1 to state-only; restore into cold slot 1 via plan.restore_kv (#3).
+    TEST_ASSERT(eng->estimate_prefix_state_bytes(8) > 0);
+    TEST_ASSERT(eng->estimate_prefix_state_bytes(8) < eng->estimate_prefix_store_bytes(8));
+    TEST_ASSERT(eng->drop_prefix_kv({1, 8}));
+    TEST_ASSERT(NemochonkL1TestAccess::is_state_only(*eng, 0));
+    TEST_ASSERT(eng->prefix_checkpoint_restorable({1, 8}));
+
+    // Cold admit with no restore plan picks LRU slot 1 (preserving fresher slot 0 even though prompt_a2 shares tokens).
+    auto hold1 = eng->admit_with_prefix(5, prompt_a2, sampler, cold_plan);
+    TEST_ASSERT(hold1.status == BatchEngine::AdmitResult::Status::admitted && hold1.slot == 1);
+    // Second cold admit occupies slot 0 via reset_recurrent_only: state zeroed, attention K buffer NOT wiped!
+    auto hold0 = eng->admit_with_prefix(6, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(hold0.status == BatchEngine::AdmitResult::Status::admitted && hold0.slot == 0);
+    TEST_ASSERT(s0[0] == 0x00);
+    TEST_ASSERT(k0[0] == 0x3A);
+    // Free slot 1 so the state-only restore targets cold slot 1 (RAM restore with restore_kv=#3).
+    eng->retire(1);
+
+    PrefixStorePlan plan_state_only;
+    plan_state_only.restore = {1, 8};
+    plan_state_only.restore_kv = {3, 12};
+    auto r2 = eng->admit_with_prefix(7, prompt_rewind, sampler, plan_state_only);
+    TEST_ASSERT(r2.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(r2.slot == 1);
+    TEST_ASSERT(r2.prefix_store.restored == plan_state_only.restore);
+    TEST_ASSERT(c1.cur_pos == 8);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x55);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x3A);
+
+    eng->retire(0);
+    eng->retire(1);
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, NemochonkCompactSnapshotAndDiskCacheL3) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/64, /*with_mtp=*/true);
+    NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+    TEST_ASSERT(eng != nullptr);
+    TEST_ASSERT(eng->prefix_store_in_backend_snapshots());
+
+    NemochonkCache & c0 = NemochonkL1TestAccess::cache(*eng, 0);
+    NemochonkCache & c1 = NemochonkL1TestAccess::cache(*eng, 1);
+    const size_t k_row = (size_t) c0.k[0]->nb[1];
+    const size_t v_row = (size_t) c0.v[0]->nb[1];
+    const size_t idx_row = (size_t) c0.indexer_k[0]->nb[1];
+    const size_t mtp_k_row = (size_t) c0.mtp_k->nb[1];
+    const size_t mtp_v_row = (size_t) c0.mtp_v->nb[1];
+    const size_t mtp_idx_row = (size_t) c0.mtp_indexer_k->nb[1];
+    const size_t state_sz = ggml_nbytes(c0.state[1]);
+    const size_t conv_sz = ggml_nbytes(c0.conv[1]);
+
+    // 1. Compact row-sized save_nemochonk_snapshot + ancestor base_snap delta copy.
+    std::memset(c0.k[0]->data, 0x11, 6 * k_row);
+    std::memset(c0.v[0]->data, 0x22, 6 * v_row);
+    std::memset(c0.indexer_k[0]->data, 0x33, 6 * idx_row);
+    std::memset(c0.mtp_k->data, 0x44, 6 * mtp_k_row);
+    std::memset(c0.mtp_v->data, 0x55, 6 * mtp_v_row);
+    std::memset(c0.mtp_indexer_k->data, 0x66, 6 * mtp_idx_row);
+    std::memset(c0.state[1]->data, 0x71, state_sz);
+    std::memset(c0.conv[1]->data, 0x72, conv_sz);
+    c0.cur_pos = 6;
+    c0.mtp_cur_pos = 6;
+    const std::vector<float> pending_6 = {1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<float> logits_6(16, 0.25f);
+    logits_6[5] = 9.5f;
+
+    NemochonkSnapshot snap_a;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_a,
+                                        logits_6.data(), (int) logits_6.size(), /*last_tok=*/42,
+                                        /*base_snap=*/nullptr, /*transfer=*/nullptr,
+                                        &pending_6, /*capture_mtp=*/true, /*state_only=*/false));
+    const size_t est_6 = nemochonk_snapshot_bytes_estimate(c0, 6, false);
+    const size_t est_64 = nemochonk_snapshot_bytes_estimate(c0, 64, false);
+    TEST_ASSERT(snap_a.stored_bytes > 0);
+    TEST_ASSERT(snap_a.stored_bytes < est_64);
+    TEST_ASSERT(est_6 < est_64);
+    TEST_ASSERT(snap_a.has_mtp && snap_a.mtp_tokens == 6);
+    TEST_ASSERT(snap_a.last_tok == 42);
+
+    // Plant canary in rows [0..6) of c0 so snap_b must copy them from snap_a (delta copy).
+    std::memset(c0.k[0]->data, 0xFE, 6 * k_row);
+    std::memset(c0.mtp_k->data, 0xFE, 6 * mtp_k_row);
+    std::memset(static_cast<uint8_t *>(c0.k[0]->data) + 6 * k_row, 0xA1, 6 * k_row);
+    std::memset(static_cast<uint8_t *>(c0.v[0]->data) + 6 * v_row, 0xA2, 6 * v_row);
+    std::memset(static_cast<uint8_t *>(c0.indexer_k[0]->data) + 6 * idx_row, 0xA3, 6 * idx_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_k->data) + 6 * mtp_k_row, 0xA4, 6 * mtp_k_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_v->data) + 6 * mtp_v_row, 0xA5, 6 * mtp_v_row);
+    std::memset(static_cast<uint8_t *>(c0.mtp_indexer_k->data) + 6 * mtp_idx_row, 0xA6, 6 * mtp_idx_row);
+    std::memset(c0.state[1]->data, 0x81, state_sz);
+    std::memset(c0.conv[1]->data, 0x82, conv_sz);
+    c0.cur_pos = 12;
+    c0.mtp_cur_pos = 12;
+    const std::vector<float> pending_12 = {10.0f, 20.0f, 30.0f, 40.0f};
+    NemochonkSnapshot snap_b;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_b,
+                                        /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                        /*base_snap=*/&snap_a, /*transfer=*/nullptr,
+                                        &pending_12, /*capture_mtp=*/true, /*state_only=*/false));
+    TEST_ASSERT(snap_b.stored_bytes > snap_a.stored_bytes);
+    TEST_ASSERT(snap_b.stored_bytes < est_64);
+
+    // Byte-exact restore of snap_b into cold cache c1.
+    ggml_backend_buffer_clear(c1.buf, 0);
+    std::vector<float> out_pending;
+    bool out_has_mtp = false;
+    TEST_ASSERT(restore_nemochonk_snapshot(snap_b, c1, nullptr, false, false, nullptr,
+                                           &out_pending, &out_has_mtp));
+    TEST_ASSERT(c1.cur_pos == 12 && c1.mtp_cur_pos == 12 && c1.last_tok == 99);
+    TEST_ASSERT(out_has_mtp && out_pending == pending_12);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x11);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[6 * k_row] == 0xA1);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[0] == 0x44);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[6 * mtp_k_row] == 0xA4);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x81);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.conv[1]->data)[0] == 0x82);
+
+    // Also save a variant without MTP for layout hash invariance check.
+    NemochonkSnapshot snap_nomtp;
+    TEST_ASSERT(save_nemochonk_snapshot(c0, cpu, snap_nomtp,
+                                        /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                        /*base_snap=*/nullptr, /*transfer=*/nullptr,
+                                        /*pending_h=*/nullptr, /*capture_mtp=*/false,
+                                        /*state_only=*/false));
+    TEST_ASSERT(!snap_nomtp.has_mtp && snap_nomtp.mtp_tokens == 0);
+
+    // 2. DiskPrefixCache::layout_of invariance across cur_pos (6 vs 12),
+    //    with/without logits, and with/without active MTP.
+    auto layout_for = [&](const NemochonkSnapshot & s, const char * tag) -> std::string {
+        const std::string ldir = test_tmp_path(tag).string();
+        rm_rf(ldir);
+        std::string layout;
+        {
+            DiskCacheConfig dcfg;
+            dcfg.cache_dir = ldir;
+            dcfg.min_tokens = 1;
+            DiskPrefixCache disk(dcfg, *be);
+            TEST_ASSERT(disk.init());
+            // Temporarily mount s into slot 62 to call public learn_layout().
+            NemochonkSnapshot & slot62 = NemochonkL1TestAccess::snapshot(*eng, 62);
+            TEST_ASSERT(!be->snapshot_used(62));
+            std::swap(slot62, const_cast<NemochonkSnapshot &>(s));
+            disk.learn_layout(Checkpoint::of_cache_slot(62));
+            layout = disk.layout_name();
+            std::swap(slot62, const_cast<NemochonkSnapshot &>(s));
+        }
+        rm_rf(ldir);
+        return layout;
+    };
+    const std::string layout_6_logits_mtp = layout_for(snap_a, "luce_nemo_layout_a");
+    const std::string layout_12_nologits_mtp = layout_for(snap_b, "luce_nemo_layout_b");
+    const std::string layout_12_nologits_nomtp = layout_for(snap_nomtp, "luce_nemo_layout_c");
+    TEST_ASSERT(!layout_6_logits_mtp.empty());
+    TEST_ASSERT(layout_6_logits_mtp == layout_12_nologits_mtp);
+    TEST_ASSERT(layout_6_logits_mtp == layout_12_nologits_nomtp);
+
+    // 3. drop_nemochonk_snapshot_rows shrinks buffer to state-only, drops logits, and restores via kv_source.
+    const size_t snap_a_full_bytes = snap_a.stored_bytes;
+    TEST_ASSERT(snap_a_full_bytes == nemochonk_snapshot_actual_bytes(snap_a));
+    TEST_ASSERT(drop_nemochonk_snapshot_rows(snap_a));
+    TEST_ASSERT(snap_a.state_only);
+    TEST_ASSERT(snap_a.logits.empty());
+    TEST_ASSERT(snap_a.logits_snap && snap_a.logits_snap->ne[0] == 1);
+    TEST_ASSERT(snap_a.stored_bytes == nemochonk_snapshot_actual_bytes(snap_a));
+    TEST_ASSERT(snap_a.stored_bytes < snap_a_full_bytes);
+    ggml_backend_buffer_clear(c1.buf, 0);
+    // Without kv_source, state-only restore fails.
+    TEST_ASSERT(!restore_nemochonk_snapshot(snap_a, c1));
+    // With kv_source = &snap_b, restores state_a + KV[0..6) from snap_b + MTP[0..6) + pending_6.
+    out_pending.clear();
+    out_has_mtp = false;
+    TEST_ASSERT(restore_nemochonk_snapshot(snap_a, c1, &snap_b, false, false, nullptr,
+                                           &out_pending, &out_has_mtp));
+    TEST_ASSERT(c1.cur_pos == 6 && c1.mtp_cur_pos == 6);
+    TEST_ASSERT(out_has_mtp && out_pending == pending_6);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.state[1]->data)[0] == 0x71);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.conv[1]->data)[0] == 0x72);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.k[0]->data)[0] == 0x11);
+    TEST_ASSERT(static_cast<uint8_t *>(c1.mtp_k->data)[0] == 0x44);
+
+    free_nemochonk_snapshot(snap_a);
+    free_nemochonk_snapshot(snap_b);
+    free_nemochonk_snapshot(snap_nomtp);
+
+    // 4. Deferred live-slot flush on snapshot_detach() + displaced_snapshots_ preservation.
+    eng->invalidate_live_slots();
+    SamplerCfg sampler;
+    PrefixStorePlan cold_plan;
+    const std::vector<int32_t> prompt_12 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::vector<int32_t> prompt_b = {50, 51, 52, 53, 54, 55};
+    auto adm0 = eng->admit_with_prefix(1, prompt_12, sampler, cold_plan);
+    TEST_ASSERT(adm0.status == BatchEngine::AdmitResult::Status::admitted && adm0.slot == 0);
+    std::memset(c0.k[0]->data, 0x3C, 12 * k_row);
+    std::memset(c0.state[1]->data, 0x5C, state_sz);
+    std::memset(c0.mtp_k->data, 0x6C, 12 * mtp_k_row);
+    c0.mtp_cur_pos = 8;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+    NemochonkL1TestAccess::set_slot_mtp(*eng, 0, pending_6);
+    auto ev_cp1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 8}});
+    TEST_ASSERT(ev_cp1.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(be->snapshot_used(0) && be->snapshot_cur_pos(0) == 8);
+
+    // Overwrite cp #1 (slot 0) at pos 10: displaced pos-8 snapshot is preserved!
+    c0.mtp_cur_pos = 10;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 10);
+    auto ev_cp1_new = NemochonkL1TestAccess::capture_inline(*eng, 0, {2, {1, 10}});
+    TEST_ASSERT(ev_cp1_new.status == PrefixStoreEvent::Status::saved);
+    {
+        OwnedSnapshot disp = be->snapshot_take_displaced(0);
+        TEST_ASSERT(disp.ctx() != nullptr && disp.buf() != nullptr);
+        TEST_ASSERT(disp.cur_pos() == 8);
+        TEST_ASSERT(be->snapshot_take_displaced(0).ctx() == nullptr);
+    }
+
+    // Capture deferred cp #2 (slot 1) on live slot 0 at pos 12.
+    c0.mtp_cur_pos = 12;
+    NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+    auto ev_def = eng->capture_slot_prefix(0, {3, {2, 12}});
+    TEST_ASSERT(ev_def.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(be->snapshot_used(1));
+    TEST_ASSERT(be->snapshot_cur_pos(1) == 12);
+    TEST_ASSERT(be->snapshot_ref(1).ctx == nullptr);  // deferred until flushed
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+
+    // snapshot_detach(1) flushes live slot 0 to host RAM automatically!
+    OwnedSnapshot detached = be->snapshot_detach(1);
+    TEST_ASSERT(detached.ctx() != nullptr && detached.buf() != nullptr);
+    TEST_ASSERT(detached.cur_pos() == 12);
+    TEST_ASSERT(!be->snapshot_used(1));
+    TEST_ASSERT(!NemochonkL1TestAccess::is_deferred(*eng, 1));
+
+    // Overwriting a deferred checkpoint owned by slot 0 from slot 1 flushes and displaces it.
+    auto ev_def2 = eng->capture_slot_prefix(0, {4, {2, 12}});
+    TEST_ASSERT(ev_def2.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(NemochonkL1TestAccess::is_deferred(*eng, 1));
+    auto adm1 = eng->admit_with_prefix(2, prompt_b, sampler, cold_plan);
+    TEST_ASSERT(adm1.status == BatchEngine::AdmitResult::Status::admitted && adm1.slot == 1);
+    NemochonkL1TestAccess::simulate_prefill(*eng, 1, 6);
+    auto ev_ov = NemochonkL1TestAccess::capture_inline(*eng, 1, {5, {2, 6}});
+    TEST_ASSERT(ev_ov.status == PrefixStoreEvent::Status::saved);
+    {
+        OwnedSnapshot disp2 = be->snapshot_take_displaced(1);
+        TEST_ASSERT(disp2.ctx() != nullptr && disp2.cur_pos() == 12);
+    }
+    eng->retire(0);
+    eng->retire(1);
+
+    // 5. Full DiskPrefixCache save -> reload -> snapshot_adopt(63) -> admit_with_prefix round-trip.
+    const std::string disk_dir = test_tmp_path("luce_test_nemochonk_l3").string();
+    rm_rf(disk_dir);
+    {
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = disk_dir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk_w(dcfg, *be);
+        TEST_ASSERT(disk_w.init());
+        TEST_ASSERT(disk_w.save_async(std::move(detached), prompt_12));
+        disk_w.drain();
+    }
+    {
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = disk_dir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk_r(dcfg, *be);
+        TEST_ASSERT(disk_r.init());
+        TEST_ASSERT(disk_r.lookup(prompt_12, Checkpoint::of_cache_slot(63)));
+        const NemochonkSnapshot & s63 = NemochonkL1TestAccess::snapshot(*eng, 63);
+        TEST_ASSERT(!s63.has_tokens);
+        TEST_ASSERT(be->snapshot_used(63) && be->snapshot_cur_pos(63) == 12);
+        TEST_ASSERT(eng->prefix_checkpoint_restorable({64, 12}));
+
+        // Failed snapshot_adopt must not clobber existing slot 63 and must not free caller ctx/buf.
+        ggml_init_params bad_ip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+        ggml_context * bad_ctx = ggml_init(bad_ip);
+        ggml_tensor * bad_t = ggml_new_tensor_1d(bad_ctx, GGML_TYPE_F32, 4);
+        ggml_set_name(bad_t, "wrong_tensor");
+        ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx, cpu);
+        TEST_ASSERT(!be->snapshot_adopt(63, bad_ctx, bad_buf, 12, 12));
+        TEST_ASSERT(be->snapshot_used(63) && be->snapshot_cur_pos(63) == 12);
+        ggml_backend_buffer_free(bad_buf);
+        ggml_free(bad_ctx);
+
+        // Clear live caches so admit_with_prefix MUST restore from disk-adopted slot 63.
+        eng->invalidate_live_slots();
+        ggml_backend_buffer_clear(c0.buf, 0);
+        ggml_backend_buffer_clear(c1.buf, 0);
+        std::vector<int32_t> prompt_14 = prompt_12;
+        prompt_14.push_back(13);
+        prompt_14.push_back(14);
+        PrefixStorePlan l3_plan;
+        l3_plan.restore = {64, 12};
+        auto res = eng->admit_with_prefix(99, prompt_14, sampler, l3_plan);
+        TEST_ASSERT(res.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(res.prefix_store.restored == l3_plan.restore);
+        NemochonkCache & rc = NemochonkL1TestAccess::cache(*eng, res.slot);
+        TEST_ASSERT(rc.cur_pos == 12);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.k[0]->data)[0] == 0x3C);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.state[1]->data)[0] == 0x5C);
+        TEST_ASSERT(NemochonkL1TestAccess::last_committed_tokens(*eng, res.slot) == prompt_12);
+        // Simulate finishing prompt_14 before retiring so L1 retains prompt_14.
+        NemochonkL1TestAccess::simulate_prefill(*eng, res.slot, 14);
+        eng->retire(res.slot);
+
+        // Next turn extends prompt_12 -> hits L1 (Fast Path B KV-skip) on the same slot!
+        std::vector<int32_t> prompt_15 = prompt_14;
+        prompt_15.push_back(15);
+        static_cast<uint8_t *>(rc.k[0]->data)[0] = 0xDD;  // canary: must not be re-uploaded on KV-skip
+        auto res2 = eng->admit_with_prefix(100, prompt_15, sampler, l3_plan);
+        TEST_ASSERT(res2.status == BatchEngine::AdmitResult::Status::admitted);
+        TEST_ASSERT(res2.slot == res.slot);
+        TEST_ASSERT(res2.prefix_store.restored == l3_plan.restore);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.k[0]->data)[0] == 0xDD);
+        TEST_ASSERT(static_cast<uint8_t *>(rc.state[1]->data)[0] == 0x5C);
+        eng->retire(res2.slot);
+
+        // Stale discard_prefix_store must not clear slot 63; matching detach + discard succeeds.
+        eng->discard_prefix_store({64, 7});
+        TEST_ASSERT(be->snapshot_used(63));
+        OwnedSnapshot taken63 = be->snapshot_detach(63);
+        TEST_ASSERT(taken63.ctx() != nullptr && !be->snapshot_used(63));
+        eng->discard_prefix_store({64, 12});  // already detached: safe no-op cleanup
+        TEST_ASSERT(!be->snapshot_used(63));
+    }
+    rm_rf(disk_dir);
+
+    NemochonkL1TestAccess::teardown_backend(be);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_props_memory_report_emits_live_slots_and_deferred_live_slot) {
+    class FakeSlotsBackend final : public ModelBackend {
+    public:
+        MemoryReport report;
+        void print_ready_banner() const override {}
+        int context_limit() const override { return 4096; }
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        MemoryReport memory_report() const override { return report; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1);
+            GenerateResult r;
+            r.succeed();
+            return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int) const override { return false; }
+        int snapshot_cur_pos(int) const override { return 0; }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1);
+            GenerateResult r;
+            r.succeed();
+            return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override {
+            io.emit(-1);
+            return false;
+        }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+
+    auto backend = std::make_unique<FakeSlotsBackend>();
+    backend->report.available = true;
+    backend->report.cache.host = false;
+    backend->report.cache.capacity_tokens = 262144;
+    backend->report.cache.live_tokens = -1;
+    backend->report.cache.kv_bytes = 5368709120ULL;
+    backend->report.cache.recurrent_bytes = 113643520ULL;
+    backend->report.cache.slots = {
+        {0, false, 11100, 262144},
+        {1, true, 245, 262144},
+    };
+    backend->report.snapshots = {
+        {0, 11100, 0, false, 44400, 0},
+        {1, 8000, 140000000ULL, true, 32000, -1},
+    };
+
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tok;
+    TEST_ASSERT(tok.load_from_gguf(path.c_str()));
+    LuceEngine engine(std::move(backend));
+    ServerConfig cfg;
+    cfg.prefix_cache_cap = 8;
+    HttpServer server(engine, tok, cfg);
+
+    SchedulerTestHarness::publish_memory_report(server);
+    const json memory = SchedulerTestHarness::memory_json(server);
+    const json & cache = memory.at("cache");
+    TEST_ASSERT(cache.contains("slots"));
+    TEST_ASSERT(cache.at("slots").size() == 2);
+    TEST_ASSERT(cache.at("slots")[0].at("slot") == 0);
+    TEST_ASSERT(cache.at("slots")[0].at("busy") == false);
+    TEST_ASSERT(cache.at("slots")[0].at("tokens") == 11100);
+    TEST_ASSERT(cache.at("slots")[0].at("capacity_tokens") == 262144);
+    TEST_ASSERT(cache.at("slots")[1].at("slot") == 1);
+    TEST_ASSERT(cache.at("slots")[1].at("busy") == true);
+    TEST_ASSERT(cache.at("slots")[1].at("tokens") == 245);
+
+    const json & snaps = memory.at("snapshots").at("slots");
+    TEST_ASSERT(snaps.size() == 2);
+    TEST_ASSERT(snaps[0].at("live_slot") == 0);
+    TEST_ASSERT(snaps[0].at("location") == "device");
+    TEST_ASSERT(!snaps[1].contains("live_slot"));
+    TEST_ASSERT(snaps[1].at("location") == "host");
+}
+
+TEST_CASE(ServerUnitFixture, test_inkling2_2dsd_snapshot_roundtrip_drop_kv_and_rebase) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // 1. Tiny CPU-backed 2DSD Inkling2Weights + Inkling2Cache.
+    Inkling2Weights w;
+    w.is_loop          = true;
+    w.n_layer_phys     = 24;
+    w.core_start       = 6;
+    w.core_end         = 18;
+    w.n_passes         = 3;
+    w.n_layer_eff      = 48;
+    w.n_embd           = 4;
+    w.n_head_kv        = 1;
+    w.head_dim         = 4;
+    w.sconv_kernel     = 4;
+    w.sconv_channels   = 4;
+    w.swa_window       = 4;
+    w.n_vocab_unpadded = 8;
+    w.draft_mode       = Inkling2DraftMode::TwoDSD;
+    w.twodsd.loaded    = true;
+    w.twodsd.n_layer   = 5;
+    w.twodsd.head_dim  = 4;
+    w.twodsd.n_head_kv = 1;
+    w.layers.resize((size_t) w.n_layer_phys);
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        w.layers[(size_t) ip].is_swa = (ip % 4 != 3);  // 18 SWA + 6 Global
+    }
+
+    constexpr int kSwaCap = 6;
+    constexpr int kMaxCtx = 16;
+    auto make_2dsd_cache = [&]() -> Inkling2Cache {
+        Inkling2Cache c;
+        c.target_backend   = cpu;
+        c.kv_type          = GGML_TYPE_F16;
+        c.max_ctx          = kMaxCtx;
+        c.swa_cap          = kSwaCap;
+        c.global_local_cap = kMaxCtx;
+        c.tree.active      = true;
+        c.tree.n_seq_slots = 1;
+        c.tree.n_depths    = w.n_passes;
+        c.tree.draft_cap   = kMaxCtx;
+        c.tree.planes.resize((size_t) w.n_layer_phys, 1);
+        c.tree.prefix_k.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.prefix_v.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.prefix_conv.resize((size_t) w.n_layer_phys, nullptr);
+        c.tree.draft_k.resize((size_t) w.twodsd.n_layer, nullptr);
+        c.tree.draft_v.resize((size_t) w.twodsd.n_layer, nullptr);
+
+        const size_t n_t = (size_t) w.n_layer_phys * 3 + (size_t) w.twodsd.n_layer * 2 + 4;
+        ggml_init_params gp{n_t * ggml_tensor_overhead() + 4096, nullptr, true};
+        c.ctx = ggml_init(gp);
+        for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+            const int P = (ip < w.core_start) ? 1 : (ip < w.core_end ? w.n_passes : c.tree.n_depths);
+            const int cap = w.layers[(size_t) ip].is_swa ? kSwaCap : kMaxCtx;
+            c.tree.planes[(size_t) ip]      = P;
+            c.tree.prefix_k[(size_t) ip]    = ggml_new_tensor_4d(c.ctx, c.kv_type, w.head_dim, cap, w.n_head_kv, P);
+            c.tree.prefix_v[(size_t) ip]    = ggml_new_tensor_4d(c.ctx, c.kv_type, w.head_dim, cap, w.n_head_kv, P);
+            c.tree.prefix_conv[(size_t) ip] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, w.sconv_kernel - 1, w.sconv_channels, P);
+        }
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            c.tree.draft_k[(size_t) d] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.twodsd.head_dim, kMaxCtx, w.twodsd.n_head_kv);
+            c.tree.draft_v[(size_t) d] = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, w.twodsd.head_dim, kMaxCtx, w.twodsd.n_head_kv);
+        }
+        c.buf = ggml_backend_alloc_ctx_tensors(c.ctx, cpu);
+        TEST_ASSERT(c.buf != nullptr);
+        ggml_backend_buffer_clear(c.buf, 0);
+        return c;
+    };
+
+    Inkling2Cache c0 = make_2dsd_cache();
+    Inkling2Cache c1 = make_2dsd_cache();
+
+    auto fill_row = [](ggml_tensor * t, int64_t p, int64_t h, int64_t row, uint8_t val) {
+        uint8_t * dst = static_cast<uint8_t *>(t->data) +
+                        (size_t) p * t->nb[3] + (size_t) h * t->nb[2] + (size_t) row * t->nb[1];
+        std::memset(dst, val, (size_t) t->nb[1]);
+    };
+    auto check_row = [](const ggml_tensor * t, int64_t p, int64_t h, int64_t row, uint8_t val) -> bool {
+        const uint8_t * src = static_cast<const uint8_t *>(t->data) +
+                              (size_t) p * t->nb[3] + (size_t) h * t->nb[2] + (size_t) row * t->nb[1];
+        for (size_t i = 0; i < (size_t) t->nb[1]; ++i) {
+            if (src[i] != val) return false;
+        }
+        return true;
+    };
+    auto swa_byte = [](int ip, int p, int logical_pos, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x80 : 0x00) + ((ip * 7 + p * 13 + logical_pos * 3) & 0x7F));
+    };
+    auto global_byte = [](int ip, int p, int pos, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x90 : 0x10) + ((ip * 5 + p * 11 + pos * 2) & 0x6F));
+    };
+    auto draft_byte = [](int d, int row, bool is_v) -> uint8_t {
+        return (uint8_t) ((is_v ? 0x60 : 0x40) + ((d * 9 + row) & 0x1F));
+    };
+
+    // Populate base state at cur_pos = 6, draft_pref_start = 0.
+    c0.cur_pos = 6;
+    c0.tree.prefix_len = 6;
+    c0.tree.draft_pref_start = 0;
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        const int P = c0.tree.planes[(size_t) ip];
+        for (int p = 0; p < P; ++p) {
+            if (w.layers[(size_t) ip].is_swa) {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true));
+                }
+            } else {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true));
+                }
+            }
+            float * pc = reinterpret_cast<float *>(
+                static_cast<uint8_t *>(c0.tree.prefix_conv[(size_t) ip]->data) +
+                (size_t) p * c0.tree.prefix_conv[(size_t) ip]->nb[2]);
+            for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                pc[i] = (float) (ip * 10 + p) + (float) i * 0.25f;
+            }
+        }
+    }
+    for (int d = 0; d < w.twodsd.n_layer; ++d) {
+        for (int r = 0; r < 6; ++r) {
+            fill_row(c0.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r, false));
+            fill_row(c0.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r, true));
+        }
+    }
+    std::vector<float> logits_6(8, 0.5f);
+    logits_6[3] = 7.25f;
+
+    Inkling2Snapshot snap_base;
+    TEST_ASSERT(save_inkling2_snapshot(w, c0, cpu, snap_base,
+                                       logits_6.data(), (int) logits_6.size(), /*last_tok=*/42));
+    TEST_ASSERT(snap_base.used && snap_base.layout_kind == 1);
+    TEST_ASSERT(snap_base.cur_pos == 6 && snap_base.swa_rows == 4);
+    TEST_ASSERT(snap_base.draft_pref_start == 0 && snap_base.draft_rows == 6);
+    TEST_ASSERT(snap_base.prefix_k[0]->ne[1] == 4);  // SWA compacted to swa_window
+    TEST_ASSERT(snap_base.prefix_k[3]->ne[1] == 6);  // Global full prefix
+
+    // Advance to cur_pos = 14 (> swa_cap = 6) with ring WRAP:
+    //   first_pos = 14 - 4 = 10 -> start_slot = 10 % 6 = 4 -> seg1 = slots {4,5}, seg2 = slots {0,1}.
+    // Plant 0xEE canary in Global [0..6) to prove base_snap host memcpy is used!
+    c0.cur_pos = 14;
+    c0.tree.prefix_len = 14;
+    c0.tree.draft_pref_start = 8;  // live_draft_rows = 6
+    for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+        const int P = c0.tree.planes[(size_t) ip];
+        if (w.layers[(size_t) ip].is_swa) {
+            std::memset(c0.tree.prefix_k[(size_t) ip]->data, 0xFA, ggml_nbytes(c0.tree.prefix_k[(size_t) ip]));
+            std::memset(c0.tree.prefix_v[(size_t) ip]->data, 0xFA, ggml_nbytes(c0.tree.prefix_v[(size_t) ip]));
+        }
+        for (int p = 0; p < P; ++p) {
+            if (w.layers[(size_t) ip].is_swa) {
+                for (int pos = 10; pos < 14; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true));
+                }
+            } else {
+                for (int pos = 0; pos < 6; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, 0xEE);
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, 0xEE);
+                }
+                for (int pos = 6; pos < 14; ++pos) {
+                    fill_row(c0.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false));
+                    fill_row(c0.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true));
+                }
+            }
+            float * pc = reinterpret_cast<float *>(
+                static_cast<uint8_t *>(c0.tree.prefix_conv[(size_t) ip]->data) +
+                (size_t) p * c0.tree.prefix_conv[(size_t) ip]->nb[2]);
+            for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                pc[i] = (float) (200 + ip * 10 + p) + (float) i * 0.5f;
+            }
+        }
+    }
+    for (int d = 0; d < w.twodsd.n_layer; ++d) {
+        for (int r = 0; r < 6; ++r) {
+            fill_row(c0.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 8, false));
+            fill_row(c0.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 8, true));
+        }
+    }
+
+    Inkling2Snapshot snap_child;
+    TEST_ASSERT(save_inkling2_snapshot(w, c0, cpu, snap_child,
+                                       /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99,
+                                       /*base_snap=*/&snap_base));
+    TEST_ASSERT(snap_child.cur_pos == 14 && snap_child.swa_rows == 4);
+    TEST_ASSERT(snap_child.draft_pref_start == 8 && snap_child.draft_rows == 6);
+    TEST_ASSERT(snap_child.prefix_k[0]->ne[1] == 4);
+    TEST_ASSERT(snap_child.prefix_k[3]->ne[1] == 14);
+
+    // 3. DiskPrefixCache::layout_of invariance across cur_pos (6 vs 14) and with/without logits.
+    class SnapRefBackend final : public ModelBackend {
+    public:
+        const Inkling2Snapshot * snap = nullptr;
+        void print_ready_banner() const override {}
+        bool park(ParkTarget) override { return false; }
+        bool unpark(ParkTarget) override { return false; }
+        bool is_target_parked() const override { return false; }
+        GenerateResult generate_impl(const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool snapshot_save(int) override { return false; }
+        void snapshot_free(int) override {}
+        bool snapshot_used(int slot) const override { return slot == 0 && snap && snap->ctx; }
+        int snapshot_cur_pos(int slot) const override { return (slot == 0 && snap) ? snap->cur_pos : 0; }
+        SnapshotRef snapshot_ref(int slot) const override {
+            SnapshotRef r;
+            if (slot == 0 && snap && snap->ctx) {
+                r.ctx = snap->ctx;
+                r.buf = snap->buf;
+                r.cur_pos = snap->cur_pos;
+                r.last_tok = snap->last_tok;
+            }
+            return r;
+        }
+        GenerateResult restore_and_generate_impl(int, const GenerateRequest &, const DaemonIO & io) override {
+            io.emit(-1); GenerateResult r; r.succeed(); return r;
+        }
+        bool handle_compress(const std::string &, const DaemonIO & io) override { io.emit(-1); return false; }
+        void free_drafter() override {}
+        void shutdown() override {}
+    };
+    auto learn_layout_name = [&](const Inkling2Snapshot & s, const char * tag) -> std::string {
+        const std::string ldir = test_tmp_path(tag).string();
+        rm_rf(ldir);
+        std::string name;
+        {
+            SnapRefBackend sbe;
+            sbe.snap = &s;
+            DiskCacheConfig dcfg;
+            dcfg.cache_dir = ldir;
+            dcfg.min_tokens = 1;
+            DiskPrefixCache disk(dcfg, sbe);
+            TEST_ASSERT(disk.init());
+            disk.learn_layout(Checkpoint::of_cache_slot(0));
+            name = disk.layout_name();
+        }
+        rm_rf(ldir);
+        return name;
+    };
+    const std::string layout_6_logits   = learn_layout_name(snap_base,  "luce_ink2_layout_a");
+    const std::string layout_14_nologit = learn_layout_name(snap_child, "luce_ink2_layout_b");
+    TEST_ASSERT(!layout_6_logits.empty());
+    TEST_ASSERT(layout_6_logits == layout_14_nologit);
+
+    // 4. Restore snap_child into cold cache c1: verify ring scatter, base_snap memcpy (no 0xEE), conv, draft KV.
+    auto verify_restored_child = [&](const Inkling2Cache & c) {
+        TEST_ASSERT(c.cur_pos == 14 && c.tree.prefix_len == 14 && c.tree.draft_pref_start == 8);
+        for (int ip = 0; ip < w.n_layer_phys; ++ip) {
+            const int P = c.tree.planes[(size_t) ip];
+            for (int p = 0; p < P; ++p) {
+                if (w.layers[(size_t) ip].is_swa) {
+                    for (int pos = 10; pos < 14; ++pos) {
+                        TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, false)));
+                        TEST_ASSERT(check_row(c.tree.prefix_v[(size_t) ip], p, 0, pos % kSwaCap, swa_byte(ip, p, pos, true)));
+                    }
+                    // Unused ring slots 2 and 3 remain untouched (0x00).
+                    TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, 2, 0x00));
+                    TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, 3, 0x00));
+                } else {
+                    for (int pos = 0; pos < 14; ++pos) {
+                        TEST_ASSERT(check_row(c.tree.prefix_k[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, false)));
+                        TEST_ASSERT(check_row(c.tree.prefix_v[(size_t) ip], p, 0, pos, global_byte(ip, p, pos, true)));
+                    }
+                }
+                const float * pc = reinterpret_cast<const float *>(
+                    static_cast<const uint8_t *>(c.tree.prefix_conv[(size_t) ip]->data) +
+                    (size_t) p * c.tree.prefix_conv[(size_t) ip]->nb[2]);
+                for (int i = 0; i < (w.sconv_kernel - 1) * w.sconv_channels; ++i) {
+                    TEST_ASSERT(pc[i] == (float) (200 + ip * 10 + p) + (float) i * 0.5f);
+                }
+            }
+        }
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            for (int r = 0; r < 6; ++r) {
+                TEST_ASSERT(check_row(c.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 8, false)));
+                TEST_ASSERT(check_row(c.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 8, true)));
+            }
+        }
+    };
+
+    ggml_backend_buffer_clear(c1.buf, 0);
+    TEST_ASSERT(restore_inkling2_snapshot(w, snap_child, c1));
+    verify_restored_child(c1);
+
+    // Save a clean full snapshot (no 0xEE canary) to act as kv_source + adopt clone source.
+    Inkling2Snapshot snap_kv_full;
+    TEST_ASSERT(save_inkling2_snapshot(w, c1, cpu, snap_kv_full,
+                                       /*logits=*/nullptr, /*n_vocab=*/0, /*last_tok=*/99));
+
+    // 5. drop_inkling2_snapshot_kv shrinks Global KV to 1-row placeholders; rejects restore without kv_source.
+    const size_t full_bytes = snap_child.stored_bytes;
+    TEST_ASSERT(drop_inkling2_snapshot_kv(snap_child, w));
+    TEST_ASSERT(snap_child.state_only);
+    TEST_ASSERT(snap_child.stored_bytes < full_bytes);
+    TEST_ASSERT(snap_child.prefix_k[0]->ne[1] == 4);  // SWA preserved
+    TEST_ASSERT(snap_child.prefix_k[3]->ne[1] == 1);  // Global shrunk to placeholder
+    TEST_ASSERT(snap_child.prefix_v[3]->ne[1] == 1);
+    TEST_ASSERT(check_row(snap_child.prefix_k[3], 0, 0, 0, 0x00));
+
+    ggml_backend_buffer_clear(c1.buf, 0);
+    TEST_ASSERT(!restore_inkling2_snapshot(w, snap_child, c1));  // rejected without kv_source
+    TEST_ASSERT(restore_inkling2_snapshot(w, snap_child, c1, &snap_kv_full));
+    verify_restored_child(c1);
+
+    // 6. adopt_inkling2_snapshot: valid cloned ctx/buf succeeds; malformed ctx rejected without freeing caller or clobbering out.
+    ggml_init_params cip{ggml_tensor_overhead() * ((size_t) w.n_layer_phys * 3 + (size_t) w.twodsd.n_layer * 2 + 8) + 4096, nullptr, true};
+    ggml_context * clone_ctx = ggml_init(cip);
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> clone_pairs;
+    for (ggml_tensor * t = ggml_get_first_tensor(snap_kv_full.ctx); t; t = ggml_get_next_tensor(snap_kv_full.ctx, t)) {
+        ggml_tensor * dup = ggml_dup_tensor(clone_ctx, t);
+        ggml_set_name(dup, t->name);
+        clone_pairs.emplace_back(t, dup);
+    }
+    ggml_backend_buffer_t clone_buf = ggml_backend_alloc_ctx_tensors(clone_ctx, cpu);
+    TEST_ASSERT(clone_buf != nullptr);
+    for (const auto & pr : clone_pairs) {
+        ggml_backend_tensor_copy(pr.first, pr.second);
+    }
+    Inkling2Snapshot adopted;
+    TEST_ASSERT(adopt_inkling2_snapshot(w, c0, clone_ctx, clone_buf, 14, 77, adopted));
+    TEST_ASSERT(adopted.used && !adopted.has_tokens && adopted.cur_pos == 14 && adopted.last_tok == 77);
+
+    // Malformed ctx must fail, leave `adopted` intact, and NOT free caller's bad_ctx/bad_buf.
+    ggml_init_params bip{ggml_tensor_overhead() * 4 + 1024, nullptr, true};
+    ggml_context * bad_ctx = ggml_init(bip);
+    ggml_tensor * bad_t = ggml_new_tensor_1d(bad_ctx, GGML_TYPE_I32, 10);
+    ggml_set_name(bad_t, "unexpected_tensor");
+    ggml_backend_buffer_t bad_buf = ggml_backend_alloc_ctx_tensors(bad_ctx, cpu);
+    TEST_ASSERT(bad_buf != nullptr);
+    TEST_ASSERT(!adopt_inkling2_snapshot(w, c0, bad_ctx, bad_buf, 14, 55, adopted));
+    TEST_ASSERT(adopted.used && adopted.cur_pos == 14 && adopted.last_tok == 77);
+    ggml_backend_buffer_free(bad_buf);
+    ggml_free(bad_ctx);
+
+    // 7. save_inkling2_snapshot rejects unsynced AR-mutated 2DSD cache.
+    {
+        Inkling2Snapshot bad_snap;
+        c1.tree.tree_synced = false;
+        TEST_ASSERT(!save_inkling2_snapshot(w, c1, cpu, bad_snap, nullptr, 0, 99));
+        c1.tree.tree_synced = true;
+        c1.cur_pos = 15;  // diverges from tree.prefix_len == 14
+        TEST_ASSERT(!save_inkling2_snapshot(w, c1, cpu, bad_snap, nullptr, 0, 99));
+        c1.cur_pos = 14;
+    }
+
+    // 8. rebase_inkling2_draft_window shifts overlapping draft rows and skips disjoint restores.
+    {
+        // c1 currently has restored_pos=14, draft_pref_start=8 (rows 0..5 correspond to pos 8..13).
+        // New prompt_len=16, window=6 => target_start=10 (shift=2, keep_rows=4 -> old rows 2..5 move to 0..3).
+        TEST_ASSERT(rebase_inkling2_draft_window(c1, /*restored_pos=*/14, /*prompt_len=*/16, /*window=*/6));
+        TEST_ASSERT(c1.tree.draft_pref_start == 10);
+        for (int d = 0; d < w.twodsd.n_layer; ++d) {
+            for (int r = 0; r < 4; ++r) {
+                TEST_ASSERT(check_row(c1.tree.draft_k[(size_t) d], 0, 0, r, draft_byte(d, r + 10, false)));
+                TEST_ASSERT(check_row(c1.tree.draft_v[(size_t) d], 0, 0, r, draft_byte(d, r + 10, true)));
+            }
+        }
+        // Disjoint restore: prompt_len=30, window=6 => target_start=24 >= restored_pos=14.
+        TEST_ASSERT(rebase_inkling2_draft_window(c1, /*restored_pos=*/14, /*prompt_len=*/30, /*window=*/6));
+        TEST_ASSERT(c1.tree.draft_pref_start == 24);
+    }
+
+    // 9. Inkling2Backend::memory_report_for reports deferred live_slot vs materialized -1.
+    Inkling2Snapshot report_snaps[2];
+    report_snaps[0].used = true;
+    report_snaps[0].deferred = true;
+    report_snaps[0].cur_pos = 14;
+    report_snaps[0].live_slot = 2;
+    report_snaps[1] = std::move(adopted);
+    report_snaps[1].live_slot = 5;  // materialized snapshots always report live_slot == -1
+    const auto rep = Inkling2Backend::memory_report_for(c0, report_snaps, 2);
+    TEST_ASSERT(rep.available);
+    TEST_ASSERT(rep.snapshots.size() == 2);
+    TEST_ASSERT(rep.snapshots[0].slot == 0 && rep.snapshots[0].live_slot == 2 &&
+                rep.snapshots[0].bytes == 0 && !rep.snapshots[0].host);
+    TEST_ASSERT(rep.snapshots[1].slot == 1 && rep.snapshots[1].live_slot == -1 &&
+                rep.snapshots[1].bytes == ggml_backend_buffer_get_size(report_snaps[1].buf) &&
+                rep.snapshots[1].host);
+
+    free_inkling2_snapshot(report_snaps[1]);
+    free_inkling2_snapshot(snap_kv_full);
+    free_inkling2_snapshot(snap_child);
+    free_inkling2_snapshot(snap_base);
+    free_inkling2_cache(c1);
+    free_inkling2_cache(c0);
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_muse_glimmer_snapshot_drop_kv) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // Tiny Muse Glimmer config: 4 layers (3 SWA + 1 full at il == 3).
+    MuseGlimmerWeights w;
+    w.n_layer    = 4;
+    w.head_dim   = 4;
+    w.n_head_kv  = 2;
+    w.swa_window = 4;
+    w.layers.resize(4);
+    for (int il = 0; il < 4; ++il) {
+        w.layers[(size_t) il].is_swa = (il % 4 != 3);
+    }
+
+    auto verify_drop_layout = [&](bool paged_layout) {
+        const int cur_pos = 12;
+        const int swa_rows = 4;
+        const int feat_rows = paged_layout ? 0 : 4;
+        const int n_tensors = w.n_layer * 2 + (paged_layout ? 1 : 2);
+        ggml_init_params ip{ggml_tensor_overhead() * (size_t) (n_tensors + 4) + 4096, nullptr, true};
+        ggml_context * ctx = ggml_init(ip);
+
+        MuseGlimmerSnapshot snap;
+        snap.cur_pos      = cur_pos;
+        snap.swa_rows     = swa_rows;
+        snap.feat_rows    = feat_rows;
+        snap.paged_layout = paged_layout;
+        snap.k_snap.assign(4, nullptr);
+        snap.v_snap.assign(4, nullptr);
+        char name[64];
+        for (int il = 0; il < 4; ++il) {
+            const int64_t rows = w.layers[(size_t) il].is_swa ? swa_rows : cur_pos;
+            if (paged_layout) {
+                snap.k_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+                snap.v_snap[(size_t) il] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, w.head_dim, rows, w.n_head_kv);
+            } else {
+                snap.k_snap[(size_t) il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, (int64_t) w.head_dim * w.n_head_kv, rows);
+                snap.v_snap[(size_t) il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, (int64_t) w.head_dim * w.n_head_kv, rows);
+            }
+            std::snprintf(name, sizeof(name), "snap_muse_k_%d", il);
+            ggml_set_name(snap.k_snap[(size_t) il], name);
+            std::snprintf(name, sizeof(name), "snap_muse_v_%d", il);
+            ggml_set_name(snap.v_snap[(size_t) il], name);
+        }
+        if (!paged_layout) {
+            snap.feat_snap = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, feat_rows);
+            ggml_set_name(snap.feat_snap, "snap_muse_feat");
+        }
+        snap.meta_snap = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kMuseSnapMetaElems);
+        ggml_set_name(snap.meta_snap, "snap_muse_meta");
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        TEST_ASSERT(buf != nullptr);
+        snap.ctx = ctx;
+        snap.buf = buf;
+
+        std::vector<std::vector<uint8_t>> orig_k(3), orig_v(3);
+        for (int il = 0; il < 4; ++il) {
+            const size_t nk = ggml_nbytes(snap.k_snap[(size_t) il]);
+            const size_t nv = ggml_nbytes(snap.v_snap[(size_t) il]);
+            std::memset(snap.k_snap[(size_t) il]->data, 0x20 + il, nk);
+            std::memset(snap.v_snap[(size_t) il]->data, 0x50 + il, nv);
+            if (il < 3) {
+                orig_k[(size_t) il].assign(static_cast<uint8_t *>(snap.k_snap[(size_t) il]->data),
+                                           static_cast<uint8_t *>(snap.k_snap[(size_t) il]->data) + nk);
+                orig_v[(size_t) il].assign(static_cast<uint8_t *>(snap.v_snap[(size_t) il]->data),
+                                           static_cast<uint8_t *>(snap.v_snap[(size_t) il]->data) + nv);
+            }
+        }
+        std::vector<uint8_t> orig_feat;
+        if (snap.feat_snap) {
+            const size_t nf = ggml_nbytes(snap.feat_snap);
+            std::memset(snap.feat_snap->data, 0x7E, nf);
+            orig_feat.assign(static_cast<uint8_t *>(snap.feat_snap->data),
+                             static_cast<uint8_t *>(snap.feat_snap->data) + nf);
+        }
+        write_muse_snap_meta(snap.meta_snap, cur_pos, swa_rows, feat_rows, paged_layout, false);
+
+        const size_t full_bytes = ggml_backend_buffer_get_size(snap.buf);
+        TEST_ASSERT(drop_muse_glimmer_snapshot_kv(snap, w));
+        TEST_ASSERT(snap.state_only);
+        TEST_ASSERT(ggml_backend_buffer_get_size(snap.buf) < full_bytes);
+
+        // SWA layers preserved byte-exact.
+        for (int il = 0; il < 3; ++il) {
+            TEST_ASSERT(snap.k_snap[(size_t) il]->ne[1] == swa_rows);
+            TEST_ASSERT(snap.v_snap[(size_t) il]->ne[1] == swa_rows);
+            TEST_ASSERT(std::memcmp(snap.k_snap[(size_t) il]->data, orig_k[(size_t) il].data(), orig_k[(size_t) il].size()) == 0);
+            TEST_ASSERT(std::memcmp(snap.v_snap[(size_t) il]->data, orig_v[(size_t) il].data(), orig_v[(size_t) il].size()) == 0);
+        }
+        // Full layer (il == 3) shrunk to 1-row zeroed placeholder.
+        TEST_ASSERT(snap.k_snap[3]->ne[1] == 1 && snap.v_snap[3]->ne[1] == 1);
+        const uint8_t * fk = static_cast<const uint8_t *>(snap.k_snap[3]->data);
+        const uint8_t * fv = static_cast<const uint8_t *>(snap.v_snap[3]->data);
+        for (size_t i = 0; i < ggml_nbytes(snap.k_snap[3]); ++i) TEST_ASSERT(fk[i] == 0);
+        for (size_t i = 0; i < ggml_nbytes(snap.v_snap[3]); ++i) TEST_ASSERT(fv[i] == 0);
+        if (!paged_layout) {
+            TEST_ASSERT(snap.feat_snap != nullptr);
+            TEST_ASSERT(std::memcmp(snap.feat_snap->data, orig_feat.data(), orig_feat.size()) == 0);
+        }
+        // Meta tensor updated with state_only == 1.
+        int32_t meta[kMuseSnapMetaElems] = {};
+        ggml_backend_tensor_get(snap.meta_snap, meta, 0, sizeof(meta));
+        TEST_ASSERT(meta[0] == kMuseSnapMetaVersion);
+        TEST_ASSERT(meta[1] == cur_pos && meta[2] == swa_rows && meta[3] == feat_rows);
+        TEST_ASSERT(meta[4] == (paged_layout ? 1 : 0) && meta[5] == 1);
+        // Double-drop rejected.
+        TEST_ASSERT(!drop_muse_glimmer_snapshot_kv(snap, w));
+
+        free_muse_glimmer_snapshot(snap);
+    };
+
+    verify_drop_layout(/*paged_layout=*/false);
+    verify_drop_layout(/*paged_layout=*/true);
+
+    ggml_backend_free(cpu);
+}
+
+TEST_CASE(ServerUnitFixture, test_kv_cache_granular_control_api) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    TEST_ASSERT(cpu != nullptr);
+    if (!cpu) return;
+
+    // 1. DiskPrefixCache layout meta.json + list_entries + granular delete_entries.
+    const std::string ddir = test_tmp_path("luce_kv_ctrl_disk").string();
+    rm_rf(ddir);
+    {
+        auto be = NemochonkL1TestAccess::make_backend(cpu, /*max_ctx=*/32);
+        NemochonkBatchEngine * eng = dynamic_cast<NemochonkBatchEngine *>(be->batch_engine());
+        TEST_ASSERT(eng != nullptr);
+
+        // Populate slot 0 and capture two checkpoints (slots 0 and 1).
+        SamplerCfg sampler;
+        PrefixStorePlan cold;
+        const std::vector<int32_t> p1 = {1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<int32_t> p2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        auto adm = eng->admit_with_prefix(1, p2, sampler, cold);
+        TEST_ASSERT(adm.status == BatchEngine::AdmitResult::Status::admitted && adm.slot == 0);
+        // Busy GPU slot refuses clear_idle_slot.
+        TEST_ASSERT(!eng->clear_idle_slot(0));
+
+        NemochonkL1TestAccess::simulate_prefill(*eng, 0, 8);
+        auto ev0 = NemochonkL1TestAccess::capture_inline(*eng, 0, {1, {1, 8}});
+        TEST_ASSERT(ev0.status == PrefixStoreEvent::Status::saved);
+        NemochonkL1TestAccess::simulate_prefill(*eng, 0, 12);
+        auto ev1 = NemochonkL1TestAccess::capture_inline(*eng, 0, {2, {2, 12}});
+        TEST_ASSERT(ev1.status == PrefixStoreEvent::Status::saved);
+        eng->retire(0);
+
+        // Idle GPU slot clears cleanly.
+        TEST_ASSERT(NemochonkL1TestAccess::cache(*eng, 0).cur_pos == 12);
+        TEST_ASSERT(eng->clear_idle_slot(0));
+        TEST_ASSERT(NemochonkL1TestAccess::cache(*eng, 0).cur_pos == 0);
+
+        // Save both checkpoints to DiskPrefixCache with layout meta.json.
+        DiskCacheConfig dcfg;
+        dcfg.cache_dir = ddir;
+        dcfg.min_tokens = 1;
+        DiskPrefixCache disk(dcfg, *be);
+        disk.set_layout_meta("mistral5-nano", "nemochonk", "q8_0", "q8_0");
+        TEST_ASSERT(disk.init());
+        disk.learn_layout(Checkpoint::of_cache_slot(0));
+        TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(0), p1));
+        TEST_ASSERT(disk.save(Checkpoint::of_cache_slot(1), p2));
+        disk.drain(5.0);
+
+        // Verify meta.json written inside layout directory.
+        const std::string layout = disk.layout_name();
+        TEST_ASSERT(!layout.empty());
+        const std::string meta_path = ddir + "/" + layout + "/meta.json";
+        std::ifstream mf(meta_path);
+        TEST_ASSERT(mf.good());
+        const json meta_json = json::parse(mf);
+        TEST_ASSERT(meta_json.value("model", "") == "mistral5-nano");
+        TEST_ASSERT(meta_json.value("arch", "") == "nemochonk");
+
+        // list_entries returns both entries; pin p1 so we can test include_pinned.
+        auto entries = disk.list_entries();
+        TEST_ASSERT(entries.size() == 2);
+        const std::string pinned_rel = disk.pin(p1, true);
+        TEST_ASSERT(!pinned_rel.empty());
+        const std::string unpinned_rel = disk.file_path(p2);
+        TEST_ASSERT(!unpinned_rel.empty());
+
+        // Path traversal is ignored safely.
+        auto trav = disk.delete_entries({"../escape.dkv", "/etc/passwd"}, true);
+        TEST_ASSERT(trav.deleted == 0 && trav.freed_bytes == 0);
+
+        // Granular delete of unpinned p2 keeps pinned p1 intact.
+        auto del_one = disk.delete_entries({unpinned_rel}, false);
+        TEST_ASSERT(del_one.deleted == 1 && del_one.freed_bytes > 0);
+        TEST_ASSERT(disk.list_entries().size() == 1);
+
+        // Deleting pinned p1 with include_pinned=false skips it; include_pinned=true deletes it.
+        auto del_skip = disk.delete_entries({pinned_rel}, false);
+        TEST_ASSERT(del_skip.ok && del_skip.deleted == 0 && del_skip.skipped == 1);
+        auto del_pin = disk.delete_entries({pinned_rel}, true);
+        TEST_ASSERT(del_pin.ok && del_pin.deleted == 1 && del_pin.freed_bytes > 0);
+        TEST_ASSERT(del_pin.deleted_paths.size() == 1 && del_pin.deleted_paths[0] == pinned_rel);
+        TEST_ASSERT(disk.list_entries().empty());
+        // Removing the final .dkv file cleans up meta.json and the empty layout directory.
+        TEST_ASSERT(!std::filesystem::exists(ddir + "/" + layout));
+
+        // 2. KvCache::free_ram_slot frees only the selected RAM slot without disk write-back.
+        const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
+        Tokenizer tok;
+        TEST_ASSERT(tok.load_from_gguf(tok_path.c_str()));
+        PrefixCache pcache(/*capacity=*/4, tok);
+        BackendCheckpoints ckpts(*be);
+        auto pins = PrefixPins::open(ddir + "/pins.json", PrefixPins::Limits{});
+        SharedPrefixPin pin_entry;
+        pin_entry.id = "pin-reconcile";
+        pin_entry.tokens = p1;
+        pin_entry.source = "learned";
+        SharedPrefixPin::File f1;
+        f1.layout = layout;
+        f1.disk_tokens = static_cast<int>(p1.size());
+        f1.path = pinned_rel;
+        SharedPrefixPin::File f2;
+        f2.layout = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        f2.disk_tokens = static_cast<int>(p1.size());
+        f2.path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.dkv";
+        pin_entry.files = {f1, f2};
+        pins->add(pin_entry);
+        SharedPrefixes shared_cfg(SharedPrefixMode::learn, {});
+        KvCache kv(pcache, disk, ckpts, /*disk_keep_max=*/10240, /*disk_min=*/1);
+        kv.attach_shared_prefixes(shared_cfg, *pins);
+        kv.reconcile_deleted_disk_paths(del_pin.deleted_paths);
+        // Unrelated layout path preserved while deleted path is stripped.
+        auto remaining_pins = pins->list();
+        TEST_ASSERT(remaining_pins.size() == 1 && remaining_pins[0].files.size() == 1);
+        TEST_ASSERT(remaining_pins[0].files[0].path == f2.path);
+        kv.reconcile_deleted_disk_paths({f2.path});
+        TEST_ASSERT(pins->list().empty());
+
+        pcache.confirm_inline_snap(0, 8, p1, /*protect=*/false, /*resident_bytes=*/1024);
+        pcache.set_disk_key(0, 8);
+        pcache.confirm_inline_snap(1, 12, p2, /*protect=*/false, /*resident_bytes=*/2048);
+        pcache.set_pinned(1, true);
+
+        // Staging slot refused.
+        TEST_ASSERT(!kv.free_ram_slot(ModelBackend::kMaxSlots - 1, true));
+        // Freeing unpinned slot 0 succeeds without writing to disk, leaving slot 1 intact.
+        uint64_t freed = 0;
+        TEST_ASSERT(kv.free_ram_slot(0, false, &freed));
+        TEST_ASSERT(freed > 0);
+        TEST_ASSERT(pcache.tokens(0) == 0 && !be->snapshot_used(0));
+        TEST_ASSERT(pcache.tokens(1) == 12 && be->snapshot_used(1));
+        TEST_ASSERT(disk.list_entries().empty());  // user-freed RAM slot was NOT written to disk
+        // Pinned slot 1 refused when include_pinned=false, freed when include_pinned=true.
+        TEST_ASSERT(!kv.free_ram_slot(1, false));
+        freed = 0;
+        TEST_ASSERT(kv.free_ram_slot(1, true, &freed));
+        TEST_ASSERT(freed > 0);
+        TEST_ASSERT(pcache.tokens(1) == 0 && !be->snapshot_used(1));
+
+        // Exact-cache hole reuse: clearing exact slot B lets the next capture fill B without evicting A.
+        PrefixCache exact_pc(/*capacity=*/4, tok);
+        exact_pc.init_full_cache(2);
+        const int sA = exact_pc.prepare_full_snap(p1);
+        exact_pc.confirm_full_snap(sA, p1, 64);
+        const int sB = exact_pc.prepare_full_snap(p2);
+        exact_pc.confirm_full_snap(sB, p2, 64);
+        TEST_ASSERT(sA != sB && exact_pc.invalidate_exact_slot(sB));
+        const std::vector<int32_t> p3 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const int sC = exact_pc.prepare_full_snap(p3);
+        TEST_ASSERT(sC == sB);
+        exact_pc.confirm_full_snap(sC, p3, 64);
+        TEST_ASSERT(exact_pc.lookup_full(p1).first == sA);
+
+        NemochonkL1TestAccess::teardown_backend(be);
+    }
+    rm_rf(ddir);
     ggml_backend_free(cpu);
 }

@@ -1179,7 +1179,9 @@ if(LUCE_TESTS)
         else()
             find_package(CUDAToolkit REQUIRED)
             set_target_properties(test_paged_attn_lanes PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")
-            target_link_libraries(test_paged_attn_lanes PRIVATE CUDA::cudart)
+            target_link_libraries(test_paged_attn_lanes PRIVATE
+                ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         endif()
         target_include_directories(test_paged_attn_lanes PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
@@ -1769,7 +1771,9 @@ if(LUCE_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/include
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src/ggml-cuda)
-        target_link_libraries(test_turbo_wht_warp PRIVATE CUDA::cudart)
+        target_link_libraries(test_turbo_wht_warp PRIVATE
+            ggml ggml-base ${LUCE_GGML_BACKEND_TARGET}
+            CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         list(APPEND _raw_unit_test_targets test_turbo_wht_warp)
     endif()
     if((LUCE_GPU_BACKEND STREQUAL "cuda" AND GGML_CUDA_GRAPHS) OR
@@ -1972,7 +1976,8 @@ if(LUCE_TESTS)
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
             find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_rocmfp3_mix_registry PRIVATE CUDA::cudart)
+            target_link_libraries(test_rocmfp3_mix_registry PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_rocmfp3_mix_registry PRIVATE hip::host)
         endif()
@@ -2056,7 +2061,8 @@ if(LUCE_TESTS)
             ggml ggml-base ${LUCE_GGML_BACKEND_TARGET})
         if(LUCE_GPU_BACKEND STREQUAL "cuda")
             find_package(CUDAToolkit REQUIRED)
-            target_link_libraries(test_luce_lutvq_gpu PRIVATE CUDA::cudart)
+            target_link_libraries(test_luce_lutvq_gpu PRIVATE
+                CUDA::cudart CUDA::cublas CUDA::cuda_driver)
         else()
             target_link_libraries(test_luce_lutvq_gpu PRIVATE hip::host)
         endif()
@@ -2238,13 +2244,17 @@ if(LUCE_TESTS)
     # Guards the batched verify's QSA rows: one synthetic full-attention layer (no model file), each slot's rows
     # against consecutive T=1 decode steps, bit for bit. Compiles qwen4exp_graph.cpp into the test for its builders.
     add_executable(test_qwen4exp_batched_verify_qsa test/unit/test_qwen4exp_batched_verify_qsa.cpp)
-    target_include_directories(test_qwen4exp_batched_verify_qsa PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_include_directories(test_qwen4exp_batched_verify_qsa PRIVATE
+        ${LUCE_SRC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
     target_link_libraries(test_qwen4exp_batched_verify_qsa PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     add_test(NAME qwen4exp_batched_verify_qsa COMMAND test_qwen4exp_batched_verify_qsa)
     set_tests_properties(qwen4exp_batched_verify_qsa PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
     # LUCE_Q4_INDEXER_RECALL on one synthetic layer: position-indexed raw keys under a pool, query capture, pooling and picks.
     add_executable(test_qwen4exp_indexer_recall test/unit/test_qwen4exp_indexer_recall.cpp)
-    target_include_directories(test_qwen4exp_indexer_recall PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+    target_include_directories(test_qwen4exp_indexer_recall PRIVATE
+        ${LUCE_SRC_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src)
     target_link_libraries(test_qwen4exp_indexer_recall PRIVATE luce_common ggml ggml-cpu ${LUCE_GGML_BACKEND_TARGET})
     add_test(NAME qwen4exp_indexer_recall COMMAND test_qwen4exp_indexer_recall)
     set_tests_properties(qwen4exp_indexer_recall PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
@@ -2742,6 +2752,7 @@ if(LUCE_TESTS)
             test/unit/test_qwen35_swap_snapshot_cache.cpp
             test/unit/test_qwen35_single_replay_graph.cpp
             test/unit/test_sampled_verify.cpp
+            test/unit/test_nemochonk_shortlist.cpp
             test/unit/test_ddtree_tau.cpp
             test/pflash/test_pflash_drafter_ipc.cpp
             test/pflash/test_pflash_selection.cpp
@@ -2774,7 +2785,9 @@ if(LUCE_TESTS)
             test/unit/test_meta_buffer_oom.cpp
             test/unit/test_tensor_file_reader.cpp
             test/unit/test_lora.cpp
-            test/unit/test_context_prune.cpp)
+            test/unit/test_context_prune.cpp
+            test/unit/test_nemochonk_residency.cpp
+            test/unit/test_muse_glimmer_residency.cpp)
         # Swap groups are POSIX only (flock, kill, sockets).
         if(NOT WIN32)
             list(APPEND _server_unit_sources test/unit/test_swap_group.cpp)

@@ -5,7 +5,8 @@
 // (mul_mat_vec_q_moe takes ncols_dst at runtime). Staying on this path also
 // keeps CUDA-graph capture enabled ([TAG_MUL_MAT_ID_CUDA_GRAPHS]); measured
 // on sm_86 the fallback costs ~9ms/step for 9-16 token spec-verify batches.
-#define MMVQ_MAX_MOE_BATCH_SIZE 16
+#define MMVQ_MAX_MOE_BATCH_SIZE 32
+#define MMVQ_MAX_GROUPED_MOE_BATCH_SIZE 64
 // Max. columns of a batch-invariant dense product (ggml_backend_cuda_set_mmvq_invariant_max_ncols).
 #define MMVQ_INVARIANT_MAX_BATCH_SIZE 16
 

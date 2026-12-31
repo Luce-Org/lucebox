@@ -30,4 +30,8 @@ bool muse_promote_paged_kv_and_feat_cuda(
     int n_moves,
     void * stream = nullptr);
 
+// Free thread-local CUDA/HIP scratch buffers cached for Muse KV compaction
+// and paged promotion so GPU residency release leaves no stray allocations.
+void muse_compact_release_device_state();
+
 }  // namespace luce::common

@@ -19,6 +19,9 @@
 #include "attn_masks.h"
 #include "prefill_helpers.h"
 #include "common/sampler.h"
+#ifdef LUCE_HAVE_DRAFT_TOPK
+#include "common/geometric_draft_topk_cuda.h"
+#endif
 #ifdef LUCE_HAVE_GPU_SAMPLER
 #include "common/geometric_sampler_cuda.h"
 #include <random>
@@ -879,6 +882,17 @@ ModelBackend::Residency Qwen35Backend::residency() const {
     return r;
 }
 
+static void release_qwen35_gpu_thread_scratch(int gpu) {
+    if (gpu < 0) return;
+    luce_copy_stream_release_device(gpu);
+#ifdef LUCE_HAVE_DRAFT_TOPK
+    geometric_draft_topk_release_device(gpu);
+#endif
+#ifdef LUCE_HAVE_GPU_SAMPLER
+    geometric_sampler_release_device(gpu);
+#endif
+}
+
 bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & error) {
     const Residency r = residency();
     if (!r.supported) {
@@ -908,6 +922,14 @@ bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & er
     // Free the 0.8B PFlash/Mode 5 drafter even when hosted on an off-target GPU
     // (e.g. hip:1) so Mix peers have maximum unified-RAM headroom while released;
     // reinstate() reloads it from OS page cache in <0.5 s.
+    int prev_drafter_gpu = -1;
+    {
+        std::lock_guard<std::mutex> lk(drafter_mu_);
+        prev_drafter_gpu = drafter_gpu_;
+    }
+    if (prev_drafter_gpu >= 0 && prev_drafter_gpu != cfg_.device.gpu && prev_drafter_gpu != cfg_.draft_gpu) {
+        release_qwen35_gpu_thread_scratch(prev_drafter_gpu);
+    }
     free_drafter();
     state_ladder_clear();   // its checkpoints complete the KV about to go
     draft_kv_free(draft_kv_);
@@ -915,6 +937,7 @@ bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & er
     free_target_cache(cache_);
     cache_ = TargetCache{};
     release_scratch();   // also trims the device pools
+    release_device_backends();
     released_ = true;
     std::printf("[residency] released GPU %d in %.2f s\n", cfg_.device.gpu,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -922,12 +945,42 @@ bool Qwen35Backend::release_gpus(const std::vector<int> & gpus, std::string & er
     return true;
 }
 
+void Qwen35Backend::release_device_backends() {
+    dspark_release_thread_caches();
+    release_qwen35_gpu_thread_scratch(cfg_.device.gpu);
+    if (cfg_.draft_gpu >= 0 && cfg_.draft_gpu != cfg_.device.gpu) {
+        release_qwen35_gpu_thread_scratch(cfg_.draft_gpu);
+    }
+    if (target_backend_) ggml_backend_cuda_release_device(target_backend_);
+    if (draft_backend_ && draft_backend_ != target_backend_) {
+        ggml_backend_cuda_release_device(draft_backend_);
+    }
+}
+
 bool Qwen35Backend::reinstate(std::string & error) {
     if (!released_) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    auto rollback_release = [&]() {
+        int prev_drafter_gpu = -1;
+        {
+            std::lock_guard<std::mutex> lk(drafter_mu_);
+            prev_drafter_gpu = drafter_gpu_;
+        }
+        if (prev_drafter_gpu >= 0 && prev_drafter_gpu != cfg_.device.gpu && prev_drafter_gpu != cfg_.draft_gpu) {
+            release_qwen35_gpu_thread_scratch(prev_drafter_gpu);
+        }
+        free_drafter();
+        draft_kv_free(draft_kv_);
+        draft_feature_mirror_free(feature_mirror_);
+        free_target_cache(cache_);
+        cache_ = TargetCache{};
+        park(ParkTarget::All);
+        release_scratch();
+        release_device_backends();
+    };
     if (!unpark(ParkTarget::All)) {
         error = std::string("qwen35: reload failed: ") + luce_last_error();
-        park(ParkTarget::All);
+        rollback_release();
         return false;
     }
     const auto t_weights = std::chrono::steady_clock::now();
@@ -936,9 +989,7 @@ bool Qwen35Backend::reinstate(std::string & error) {
                              /*paged=*/cfg_.paged_attention, /*n_slots=*/layout_n_slots_,
                              layout_fixed_chain_, cfg_.cache_type_k, cfg_.cache_type_v, layout_feat_cap_)) {
         error = std::string("qwen35: cache: ") + luce_last_error();
-        free_target_cache(cache_);
-        cache_ = TargetCache{};
-        park(ParkTarget::All);
+        rollback_release();
         return false;
     }
     const auto t_cache = std::chrono::steady_clock::now();
@@ -946,10 +997,7 @@ bool Qwen35Backend::reinstate(std::string & error) {
         if (!batch_engine_->reinstate_device_state(error)) {
             std::string ignore;
             (void)batch_engine_->release_device_state(ignore);
-            free_drafter();
-            free_target_cache(cache_);
-            cache_ = TargetCache{};
-            park(ParkTarget::All);
+            rollback_release();
             return false;
         }
     } else {
@@ -1295,10 +1343,12 @@ bool Qwen35Backend::unpark(ParkTarget target) {
                       *cfg_.draft_path, draft_backend_, dw_, &w_);
             if (!draft_ok) {
                 std::fprintf(stderr, "[unpark] draft: %s\n", luce_last_error());
+                free_draft_weights(dw_);
                 return false;
             }
             if (!apply_drafter_capture_layer_ids(dw_, w_)) {
                 std::fprintf(stderr, "[unpark] draft: %s\n", luce_last_error());
+                free_draft_weights(dw_);
                 return false;
             }
             // Re-apply rope overrides after reload.
@@ -1610,6 +1660,9 @@ void Qwen35Backend::materialize_live_snapshot() {
 
 void Qwen35Backend::snapshot_free(int slot) {
     if (slot < 0 || slot >= PREFIX_SLOTS) return;
+    if (batch_engine_) {
+        batch_engine_->on_snapshot_changed(slot);
+    }
     if (slot == live_snapshot_slot_) {
         live_snapshot_slot_ = -1;
         live_snapshot_deferred_ = false;
@@ -1754,6 +1807,7 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
                 batch_engine_->offload_host_bytes() +
                 batch_engine_->kvflash_live_host_bytes() +
                 tr_host + dk_host;
+            batch_engine_->append_live_slots(report.cache.slots);
         } else if (kvflash_active()) {
             report.cache.host_state_bytes +=
                 static_cast<uint64_t>(std::max<int64_t>(0, kvflash_pager_.stats().host_bytes));
@@ -1766,6 +1820,14 @@ ModelBackend::MemoryReport Qwen35Backend::memory_report() const {
             s.host_copy_bytes += batch_engine_->kvflash_prefix_snapshot_bytes(
                 s.slot, prefix_snapshots_[s.slot].generation, seen_chunks);
         }
+    }
+    if (live_snapshot_deferred_ && live_snapshot_slot_ >= 0 &&
+        live_snapshot_slot_ < PREFIX_SLOTS &&
+        (!prefix_snapshots_[live_snapshot_slot_].ctx ||
+         !prefix_snapshots_[live_snapshot_slot_].buf)) {
+        report.snapshots.push_back(
+            {live_snapshot_slot_, live_snapshot_pos_, /*bytes=*/0,
+             /*host=*/false, /*host_copy_bytes=*/0, /*live_slot=*/0});
     }
     return report;
 }
@@ -1821,7 +1883,7 @@ ModelBackend::SnapshotRef Qwen35Backend::snapshot_ref(int slot) const {
     ref.buf      = snap.buf;
     ref.cur_pos  = snap.cur_pos;
     ref.last_tok = snap.last_tok;
-    ref.pooled   = snap.is_pooled || snap.state_only;   // neither holds dense K/V: never written
+    ref.pooled   = !snap.disk_persistable();   // only full dense/paged snapshots may go to disk
     return ref;
 }
 
@@ -1857,6 +1919,7 @@ OwnedSnapshot Qwen35Backend::snapshot_detach(int slot) {
         live_snapshot_slot_ = -1;
         live_snapshot_deferred_ = false;
     }
+    if (batch_engine_) batch_engine_->on_snapshot_changed(slot);
     return take_prefix_snapshot(prefix_snapshots_[slot]);
 }
 

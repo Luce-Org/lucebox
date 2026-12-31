@@ -13,6 +13,12 @@ typedef struct ggml_backend_sched * ggml_backend_sched_t;
 
 namespace luce::common {
 
+class PinnedTransfer;
+
+constexpr int kNemochonkDraftShortVocab = 32768;
+constexpr int kNemochonkDraftShortBase  = 28672;
+constexpr int kNemochonkDraftShortRing  = kNemochonkDraftShortVocab - kNemochonkDraftShortBase;
+
 struct NemochonkCache {
     int max_ctx = 0;
     int max_ctx_pad = 0;
@@ -21,6 +27,7 @@ struct NemochonkCache {
     int n_attn = 0;
     int n_recr = 0;
     int n_vocab = 0;
+    int n_embd = 0;
 
     ggml_backend_t        backend = nullptr;  // device backend owning buf
     ggml_context *        ctx = nullptr;
@@ -39,6 +46,8 @@ struct NemochonkCache {
     ggml_tensor * mtp_indexer_k = nullptr;  // F16 [128, mtp_max_ctx_pad]
     int mtp_max_ctx = 0;
     int mtp_max_ctx_pad = 0;
+    int mtp_cur_pos = 0;
+    int32_t last_tok = -1;
 
     // Speculative verify rollback workspace (allocated with the MTP cache):
     // GDN replay logs, per-token conv windows, and the mapped-verify slot id.
@@ -92,6 +101,25 @@ struct NemochonkCache {
     PinnedStage io_stage_expert;         // pinned host staging for expert-side LM head logits
     // Which graph a scheduler is currently allocated for (to reuse allocations).
     std::unordered_map<const void *, const void *> sched_current;
+
+    // Optional request-local 32K Q4_0 draft shortlist (54 MiB: fits in R9700 64 MiB
+    // Infinity Cache and cuts Strix Halo draft head traffic 8x, 100% lossless since
+    // target verify always runs the full exact vocabulary).
+    ggml_context *        draft_short_ctx = nullptr;
+    ggml_backend_buffer_t draft_short_buf = nullptr;
+    ggml_tensor *         draft_short_w   = nullptr;  // Q4_0 [n_embd, kNemochonkDraftShortVocab]
+    ggml_tensor *         draft_short_map = nullptr;  // I32  [1, kNemochonkDraftShortVocab]
+    std::vector<int32_t>  draft_short_orig;           // canonical Anti-Cone global ID per local slot
+    std::vector<int32_t>  draft_short_l2g;            // local -> global token ID
+    std::vector<int32_t>  draft_short_g2l;            // global -> local slot (-1 if absent)
+    std::vector<int32_t>  draft_short_dirty;          // dynamic ring slots mutated in current request
+    std::vector<uint8_t>  draft_short_dirty_mark;     // dedup bit per dynamic ring slot
+    int                   draft_short_ring_head = 0;
+    bool                  draft_short_init_attempted = false;
+    bool                  draft_short_base_ready = false;
+    bool                  draft_short_active = false;
+    int                   draft_short_obs = 0;
+    double                draft_short_miss_ema = 0.0;
 };
 
 struct NemochonkSnapshot {
@@ -104,8 +132,22 @@ struct NemochonkSnapshot {
     std::vector<ggml_tensor *> indexer_k;
     std::vector<ggml_tensor *> state;
     std::vector<ggml_tensor *> conv;
-    ggml_tensor * logits_tensor = nullptr;  // optional F32 [n_vocab] "snap_logits" in ctx
-    std::vector<float> logits;  // logits after cur_pos tokens, when captured at a boundary
+    ggml_tensor * mtp_k_snap = nullptr;     // [head_dim, max(1, mtp_tokens), ne2] when cache has MTP
+    ggml_tensor * mtp_v_snap = nullptr;     // [head_dim, max(1, mtp_tokens), ne2] when cache has MTP
+    ggml_tensor * mtp_idx_snap = nullptr;   // [idx_dim, max(1, mtp_tokens)] when cache has MTP
+    ggml_tensor * pending_h_snap = nullptr; // F32 [1, max(1, n_embd)] when cache has MTP
+    ggml_tensor * logits_snap = nullptr;    // F32 [1, max(1, n_vocab)] "snap_logits"
+    ggml_tensor * meta_snap = nullptr;      // I32 [7] "snap_meta"
+    int mtp_tokens = 0;
+    bool has_mtp = false;
+    std::vector<float> logits;              // logits after cur_pos tokens, when captured at a boundary
+    std::vector<float> pending_h;
+    std::vector<int32_t> tokens;
+    bool has_tokens = false;
+    bool state_only = false;
+    bool deferred = false;
+    int live_slot = -1;
+    size_t stored_bytes = 0;
 };
 
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
@@ -116,24 +158,68 @@ void clear_nemochonk_stable_graphs(NemochonkCache & c,
 void free_nemochonk_cache(NemochonkCache & c,
                           ggml_backend_t expert_backend = nullptr);
 
-// Snapshots are allocated on `snap_backend` (the host/CPU snapshot backend) and
-// hold the full padded cache tensors plus optional next-token logits. A failed
-// save leaves `snap` untouched.
-bool save_nemochonk_snapshot(ggml_backend_t snap_backend, const NemochonkCache & cache,
-                             NemochonkSnapshot & snap, int cur_pos, int32_t last_tok,
-                             const std::vector<float> & logits);
-bool restore_nemochonk_snapshot(NemochonkCache & cache, const NemochonkSnapshot & snap);
-void free_nemochonk_snapshot(NemochonkSnapshot & s);
-// Takes ownership of ctx/buf on success; on failure leaves `snap` empty and the
-// caller still owns ctx/buf.
-bool adopt_nemochonk_snapshot(ggml_context * ctx, ggml_backend_buffer_t buf,
-                              int cur_pos, int32_t last_tok,
-                              const NemochonkCache & cache, NemochonkSnapshot & snap);
+// Request-local dynamic hot-vocab Q4_0 MTP draft shortlist lifecycle.
+// Reset on prefill/restore (restoring any dirty dynamic slots for strict
+// request isolation and warming prompt tokens >= base); observe verified
+// target winners after each step to admit missed tokens asynchronously and
+// fall back to full draft_output if an OOD stream sustains >10% miss rate.
+void nemochonk_draft_shortlist_reset(NemochonkCache & cache,
+                                     const NemoChonkWeights & w,
+                                     const int32_t * prompt_tokens,
+                                     int n_prompt);
+void nemochonk_draft_shortlist_observe(NemochonkCache & cache,
+                                       const NemoChonkWeights & w,
+                                       const int32_t * emitted_tokens,
+                                       int n_emitted);
 
-// Full padded snapshot allocation size for an estimate at `tokens` (>0), or 0
-// when nothing would be stored. Snapshots hold the full padded cache tensors so
-// the cost is independent of cur_pos; the estimate exists so the prefix cache
-// can budget resident snapshots.
-size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int tokens);
+// Snapshots are compact, row-sized, and disk-layout-invariant: variable lengths
+// live solely in ne[1] (min 1 zeroed placeholder row), and the exact same tensor
+// names are always declared for a given cache geometry. A failed save leaves
+// `out` untouched.
+bool save_nemochonk_snapshot(const NemochonkCache & cache,
+                             ggml_backend_t snap_backend,
+                             NemochonkSnapshot & out,
+                             const float * logits = nullptr,
+                             int n_vocab = 0,
+                             int last_tok = -1,
+                             const NemochonkSnapshot * base_snap = nullptr,
+                             PinnedTransfer * transfer = nullptr,
+                             const std::vector<float> * pending_h = nullptr,
+                             bool capture_mtp = false,
+                             bool state_only = false);
+
+bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
+                                NemochonkCache & cache,
+                                const NemochonkSnapshot * kv_source = nullptr,
+                                bool skip_kv = false,
+                                bool skip_mtp_kv = false,
+                                PinnedTransfer * transfer = nullptr,
+                                std::vector<float> * out_pending_h = nullptr,
+                                bool * out_has_mtp = nullptr);
+
+// Shrinks attention, MTP row, and logits tensors to 1-row/1-element zeroed
+// placeholders while preserving recurrent/conv states, pending_h, and meta
+// (clearing has_logits/n_vocab in meta and host logits).
+bool drop_nemochonk_snapshot_rows(NemochonkSnapshot & snap);
+
+void free_nemochonk_snapshot(NemochonkSnapshot & s);
+
+// Takes ownership of ctx/buf on success; on failure leaves `out` untouched and
+// does NOT free ctx/buf (caller owns on false return).
+bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
+                              ggml_context * ctx,
+                              ggml_backend_buffer_t buf,
+                              int cur_pos,
+                              int last_tok,
+                              NemochonkSnapshot & out);
+
+// Exact resident byte count for a materialized snapshot: backend buffer plus
+// host vector capacities (`logits`, `pending_h`, `tokens`).
+size_t nemochonk_snapshot_actual_bytes(const NemochonkSnapshot & s);
+
+// Row-sized snapshot byte estimate at `tokens` (>= 0) for budget planning;
+// matches save_nemochonk_snapshot's CPU buffer plus host vector sizes.
+size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int tokens,
+                                         bool state_only = false);
 
 }  // namespace luce::common

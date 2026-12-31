@@ -4865,6 +4865,27 @@ static void test_primary_kv_plan_counts_paged_and_staging_caches() {
     TEST_ASSERT(sparse_c4.required_bytes == paged_plan.total_persistent_bytes);
     TEST_ASSERT(sparse_c4.optional_staging_bytes == 4 * one_cache);
 
+    // Sequential chunked text staging (hybrid or V4.1 staggered pre-mix, no vision)
+    // shares a single staging cache across all slots.
+    DeepSeek4PrimaryKvPlan sparse_hybrid_c8;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w, ctx, true, 8, (uint64_t)ctx, false, PrefillAttentionMode::Sparse,
+        sparse_hybrid_c8, /*assume_moe_hybrid=*/true));
+    TEST_ASSERT(sparse_hybrid_c8.optional_staging_bytes == one_cache);
+    DeepSeek4Weights w_v41 = w;
+    w_v41.hc_staggered_pre = true;
+    DeepSeek4PrimaryKvPlan sparse_v41_c8;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w_v41, ctx, true, 8, (uint64_t)ctx, false, PrefillAttentionMode::Sparse,
+        sparse_v41_c8));
+    TEST_ASSERT(sparse_v41_c8.optional_staging_bytes == one_cache);
+    // Vision still reserves per-slot staging caches even on V4.1 / hybrid.
+    DeepSeek4PrimaryKvPlan vision_v41_c4;
+    TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
+        w_v41, ctx, true, 4, (uint64_t)ctx, true, PrefillAttentionMode::Sparse,
+        vision_v41_c4, /*assume_moe_hybrid=*/true));
+    TEST_ASSERT(vision_v41_c4.required_bytes == paged_plan.total_persistent_bytes + 4 * one_cache);
+
     // Paged Exact Text C=4 (no vision): no staging caches.
     DeepSeek4PrimaryKvPlan exact_c4;
     TEST_ASSERT(deepseek4_plan_primary_kv_bytes(
@@ -4994,11 +5015,12 @@ static void test_memory_report_counts_concurrent_checkpoints() {
         engine.save_capture(*pending);
 
         const int cp_slot = static_cast<int>(plan.capture.checkpoint.id - 1);
-        const auto & cp = engine.checkpoints_[static_cast<size_t>(cp_slot)];
+        const auto & snap = backend.snapshots_[static_cast<size_t>(cp_slot)];
+        const auto & aux = backend.snapshot_aux_[static_cast<size_t>(cp_slot)];
         const uint64_t want_bytes =
-            static_cast<uint64_t>(ggml_backend_buffer_get_size(cp.snap.buf));
+            static_cast<uint64_t>(ggml_backend_buffer_get_size(snap.buf));
         const uint64_t want_host_copy =
-            static_cast<uint64_t>(cp.tokens.capacity() * sizeof(int32_t));
+            static_cast<uint64_t>(aux.tokens.capacity() * sizeof(int32_t));
 
         const auto report = backend.memory_report();
         TEST_ASSERT(report.available);
@@ -5199,8 +5221,8 @@ static void test_monolithic_snapshot_disk_roundtrip() {
     write_tensor_pattern(layer.indexer_compressor.state_kv, 73);
     write_tensor_pattern(layer.indexer_compressor.state_score, 89);
     write_tensor_pattern(backend.cache_.hc_state, 101);
-    layer.n_comp = 5;
-    layer.n_index_comp = 3;
+    layer.n_comp = 1;
+    layer.n_index_comp = 1;
     backend.cache_.cur_pos = 7;
     backend.last_logits_ = {1.0f, 4.0f, 2.0f};
     backend.last_logits_pos_ = 7;
@@ -5257,8 +5279,8 @@ static void test_monolithic_snapshot_disk_roundtrip() {
     TEST_ASSERT(backend.snapshot_used(1));
     TEST_ASSERT(backend.snapshot_cur_pos(1) == 7);
     TEST_ASSERT(backend.snapshots_[1].layers.size() == 1);
-    TEST_ASSERT(backend.snapshots_[1].layers[0].n_comp == 5);
-    TEST_ASSERT(backend.snapshots_[1].layers[0].n_index_comp == 3);
+    TEST_ASSERT(backend.snapshots_[1].layers[0].n_comp == 1);
+    TEST_ASSERT(backend.snapshots_[1].layers[0].n_index_comp == 1);
     TEST_ASSERT(backend.snapshot_aux_[1].last_logits ==
                 std::vector<float>({1.0f, 4.0f, 2.0f}));
     TEST_ASSERT(backend.snapshot_aux_[1].spec_feat_window ==
@@ -5268,11 +5290,11 @@ static void test_monolithic_snapshot_disk_roundtrip() {
 
     TEST_ASSERT(backend.snapshot_restore(1));
     TEST_ASSERT(backend.cache_.cur_pos == 7);
-    TEST_ASSERT(layer.n_comp == 5);
-    TEST_ASSERT(layer.n_index_comp == 3);
+    TEST_ASSERT(layer.n_comp == 1);
+    TEST_ASSERT(layer.n_index_comp == 1);
     TEST_ASSERT(read_tensor_bytes(layer.raw_kv) == raw_before);
-    TEST_ASSERT(read_tensor_rows(layer.comp_kv, 5) == comp_before);
-    TEST_ASSERT(read_tensor_rows(layer.index_comp_kv, 3) == index_before);
+    TEST_ASSERT(read_tensor_rows(layer.comp_kv, 1) == comp_before);
+    TEST_ASSERT(read_tensor_rows(layer.index_comp_kv, 1) == index_before);
     TEST_ASSERT(read_tensor_bytes(layer.attn_compressor.state_kv) == attn_kv_before);
     TEST_ASSERT(read_tensor_bytes(layer.attn_compressor.state_score) == attn_score_before);
     TEST_ASSERT(read_tensor_bytes(layer.indexer_compressor.state_kv) == idx_kv_before);
@@ -5410,12 +5432,12 @@ static void test_layer_split_snapshot_disk_roundtrip() {
     write_tensor_pattern(layer.indexer_compressor.state_score, 83);
     write_tensor_pattern(cache.hc_state, 97);
     const auto raw_before = read_tensor_bytes(layer.raw_kv);
-    const auto comp_before = read_tensor_rows(layer.comp_kv, 5);
-    const auto index_before = read_tensor_rows(layer.index_comp_kv, 3);
+    const auto comp_before = read_tensor_rows(layer.comp_kv, 1);
+    const auto index_before = read_tensor_rows(layer.index_comp_kv, 1);
     const auto hc_before = read_tensor_bytes(cache.hc_state);
 
-    layer.n_comp = 5;
-    layer.n_index_comp = 3;
+    layer.n_comp = 1;
+    layer.n_index_comp = 1;
     cache.cur_pos = 7;
     adapter.cur_pos_ = 7;
     adapter.last_tok_ = 4242;
@@ -5442,7 +5464,7 @@ static void test_layer_split_snapshot_disk_roundtrip() {
     layer.n_comp = 0;
     TEST_ASSERT(adapter.snapshot_restore(0));
     TEST_ASSERT(cache.cur_pos == 7);
-    TEST_ASSERT(layer.n_comp == 5);
+    TEST_ASSERT(layer.n_comp == 1);
 
     // Simulate the ondisk roundtrip (serialize -> deserialize) by rebuilding
     // the merged context exactly like DiskPrefixCache::read_file() does.
@@ -5495,11 +5517,11 @@ static void test_layer_split_snapshot_disk_roundtrip() {
     TEST_ASSERT(adapter.hc_state_ == std::vector<float>({1.0f, 2.0f, 3.0f, 4.0f}));
     TEST_ASSERT(adapter.prefill_last_logits_ == std::vector<float>({9.0f, 8.0f, 7.0f}));
     TEST_ASSERT(cache.cur_pos == 7);
-    TEST_ASSERT(layer.n_comp == 5);
-    TEST_ASSERT(layer.n_index_comp == 3);
+    TEST_ASSERT(layer.n_comp == 1);
+    TEST_ASSERT(layer.n_index_comp == 1);
     TEST_ASSERT(read_tensor_bytes(layer.raw_kv) == raw_before);
-    TEST_ASSERT(read_tensor_rows(layer.comp_kv, 5) == comp_before);
-    TEST_ASSERT(read_tensor_rows(layer.index_comp_kv, 3) == index_before);
+    TEST_ASSERT(read_tensor_rows(layer.comp_kv, 1) == comp_before);
+    TEST_ASSERT(read_tensor_rows(layer.index_comp_kv, 1) == index_before);
     TEST_ASSERT(read_tensor_bytes(cache.hc_state) == hc_before);
 
     // Freeing an adopted slot must not double-free the shared context.
@@ -9417,14 +9439,32 @@ static void test_paged_lone_prompt_limits() {
     single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
     TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 1);
 
+    // Resident V4.1 hybrid placements (hc_staggered_pre=true) support multi-row
+    // gathered prefill (up to 16 rows lone, 8 rows concurrent) using the
+    // batched paged MLA and grouped compressor kernels.
+    backend.w_.hc_staggered_pre = true;
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(1));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 16);
+    const auto third = engine.admit(3, std::vector<int32_t>(64, 1), SamplerCfg{});
+    TEST_ASSERT(third.status == BatchEngine::AdmitResult::Status::admitted);
+    shared = plan_prefill_slices(
+        {{second.slot, 1}, {third.slot, 2}}, engine.step_plan_limits(0));
+    TEST_ASSERT(shared.size() == 2 && shared[0].max_tokens == 8 &&
+                shared[1].max_tokens == 8);
+    engine.retire(third.slot);
+
     // Streamed-expert hybrid placements (such as ds41-halo) cap steps at the
-    // mailbox row limit (8 rows).
+    // mailbox row limit (8 rows) and keep one prompt token per lane.
     backend.moe_hybrid_->layers.resize(1);
     backend.moe_hybrid_->layers[0].n_streamed = 1;
     TEST_ASSERT(backend.moe_hybrid_->streams_cold_experts());
     TEST_ASSERT(engine.step_plan_limits(0).max_prefill_sequences == 8);
     TEST_ASSERT(engine.step_plan_limits(8).max_prefill_sequences == 0);
     TEST_ASSERT(engine.step_plan_limits(9).max_prefill_sequences == 0);
+    single = plan_prefill_slices({{second.slot, 1}}, engine.step_plan_limits(0));
+    TEST_ASSERT(single.size() == 1 && single[0].max_tokens == 1);
 }
 
 // Paged prefix checkpoints: a staged prompt stops at its capture cut, the
@@ -9566,7 +9606,7 @@ static void test_paged_prefix_checkpoints() {
     admitted = engine.admit_with_prefix(5, prompt, SamplerCfg{}, next);
     TEST_ASSERT(admitted.status == Status::admitted && admitted.prefix_store.restore_attempted &&
                 admitted.prefix_store.invalidated == next.restore && !admitted.prefix_store.restored.valid());
-    TEST_ASSERT(engine.find_checkpoint(next.restore) != nullptr);
+    TEST_ASSERT(engine.prefix_checkpoint_restorable(next.restore));
     engine.retire(admitted.slot);
 
     // A capture its request never reported goes with the slot.
@@ -9577,12 +9617,470 @@ static void test_paged_prefix_checkpoints() {
     if (!pending) return;
     reach(pending->staged, 64);
     engine.save_capture(*pending);
-    TEST_ASSERT(engine.find_checkpoint(plan.capture.checkpoint) != nullptr);
+    TEST_ASSERT(engine.prefix_checkpoint_restorable(plan.capture.checkpoint));
     engine.retire(admitted.slot);
-    TEST_ASSERT(engine.find_checkpoint(plan.capture.checkpoint) == nullptr);
+    TEST_ASSERT(!engine.prefix_checkpoint_restorable(plan.capture.checkpoint));
 
     engine.discard_prefix_store(next.restore);
-    TEST_ASSERT(engine.find_checkpoint(next.restore) == nullptr);
+    TEST_ASSERT(!engine.prefix_checkpoint_restorable(next.restore));
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+// Helper: 6-layer DS4.1 shared compressed cache geometry:
+//   layers 0,1: raw-only (ratio 0)
+//   layer 2: KV+index source (ratio 2, 64 groups/block)
+//   layer 3: reader of layer 2 (ratio 2, no comp_kv)
+//   layer 4: KV+index source (ratio 1, 128 groups/block, stateless)
+//   layer 5: reader of layer 4 (ratio 1, no comp_kv)
+static bool init_ds41_paged_test_backend(DeepSeek4Backend & backend,
+                                         uint32_t slots, uint32_t ctx,
+                                         uint32_t physical_blocks) {
+    backend.backend_ = ggml_backend_cpu_init();
+    backend.snap_backend_ = ggml_backend_cpu_init();
+    backend.cfg_.paged_attention = true;
+    backend.text_staging_ = false;
+    backend.w_.n_layer = 6;
+    backend.w_.n_embd = 4;
+    backend.w_.n_hc = 1;
+    backend.w_.n_vocab = 2048;
+    backend.w_.head_dim = 4;
+    backend.w_.n_swa = 128;
+    backend.w_.n_indexer_head_dim = 2;
+    backend.w_.compress_ratios = {0, 0, 2, 2, 1, 1};
+    backend.w_.kv_src = {-1, -1, 2, 2, 4, 4};
+    backend.w_.kv_source_flags = {0, 0, 1, 0, 1, 0};
+    backend.w_.index_source_flags = {0, 0, 1, 0, 1, 0};
+    return backend.backend_ && backend.snap_backend_ &&
+           create_deepseek4_paged_cache(backend.backend_, backend.w_, slots,
+                                        ctx, physical_blocks, backend.paged_cache_);
+}
+
+static void seed_ds41_paged_slot(DeepSeek4BatchEngine & engine,
+                                 DeepSeek4Backend & backend,
+                                 int slot, int tokens,
+                                 const std::vector<int32_t> & prompt,
+                                 uint8_t tag) {
+    // Advance BatchSlotManager to `tokens` and sync host block table.
+    auto chunk = engine.slots_.append_prefill(slot, tokens);
+    TEST_ASSERT(chunk.ok && (int)chunk.rows.size() == tokens);
+    TEST_ASSERT(engine.sync_slot_table(slot));
+    const int32_t * bt = engine.host_tables_.data() + (size_t)slot * engine.stride_;
+    DeepSeek4PagedCache & pc = backend.paged_cache_;
+
+    // Fill slot-local raw_kv and compressor states for all layers.
+    for (size_t il = 0; il < pc.layers.size(); ++il) {
+        auto & L = pc.layers[il];
+        if (L.raw_kv) {
+            const size_t plane = L.raw_kv->nb[2];
+            auto * dst = static_cast<uint8_t *>(L.raw_kv->data) + (size_t)slot * plane;
+            for (size_t i = 0; i < plane; ++i) dst[i] = static_cast<uint8_t>((tag + il * 7 + i) & 0xFF);
+        }
+        if (L.attn_compressor.state_kv) {
+            const size_t plane = L.attn_compressor.state_kv->nb[2];
+            auto * dst = static_cast<uint8_t *>(L.attn_compressor.state_kv->data) + (size_t)slot * plane;
+            for (size_t i = 0; i < plane; ++i) dst[i] = static_cast<uint8_t>((tag + 33 + il + i) & 0xFF);
+        }
+        if (L.attn_compressor.state_score) {
+            const size_t plane = L.attn_compressor.state_score->nb[2];
+            auto * dst = static_cast<uint8_t *>(L.attn_compressor.state_score->data) + (size_t)slot * plane;
+            for (size_t i = 0; i < plane; ++i) dst[i] = static_cast<uint8_t>((tag + 65 + il + i) & 0xFF);
+        }
+        if (L.comp_kv && L.ratio > 0) {
+            const int per_block = 128 / (int)L.ratio;
+            const int n_comp = tokens / (int)L.ratio;
+            for (int g = 0; g < n_comp; ++g) {
+                const int phys = bt[g / per_block];
+                const int row = phys * per_block + (g % per_block);
+                auto * dst = static_cast<uint8_t *>(L.comp_kv->data) + (size_t)row * L.comp_kv->nb[1];
+                for (size_t i = 0; i < L.comp_kv->nb[1]; ++i) {
+                    dst[i] = static_cast<uint8_t>((tag + il * 17 + g * 3 + i) & 0xFF);
+                }
+                if (L.index_comp_kv) {
+                    auto * idst = static_cast<uint8_t *>(L.index_comp_kv->data) +
+                                  (size_t)row * L.index_comp_kv->nb[1];
+                    for (size_t i = 0; i < L.index_comp_kv->nb[1]; ++i) {
+                        idst[i] = static_cast<uint8_t>((tag + 101 + il * 13 + g * 5 + i) & 0xFF);
+                    }
+                }
+            }
+        }
+    }
+    if ((size_t)slot < pc.engram_tokens.size()) {
+        pc.engram_tokens[(size_t)slot].reset();
+        for (int p = 0; p < tokens && p < (int)prompt.size(); ++p) {
+            pc.engram_tokens[(size_t)slot].put(p, prompt[(size_t)p]);
+        }
+    }
+}
+
+static void test_ds41_paged_l1_gpu_pins_and_tail_cow() {
+    std::fprintf(stderr, "  test_ds41_paged_l1_gpu_pins_and_tail_cow ...");
+    constexpr uint32_t ctx = 512;
+    DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
+    if (!init_ds41_paged_test_backend(backend, /*slots=*/3, ctx, /*physical_blocks=*/10)) {
+        TEST_ASSERT_MSG(false, "DS4.1 paged test backend init failed");
+        backend.shutdown();
+        return;
+    }
+    PagedKvPool pool(/*physical_blocks=*/10, /*max_sequences=*/3, /*block_size=*/128);
+    DeepSeek4BatchEngine engine(backend, pool, (int)ctx, 16);
+    TEST_ASSERT(engine.supports_prefix_store());
+    TEST_ASSERT(engine.prefix_store_in_backend_snapshots());
+
+    // Capture a non-128-aligned checkpoint at tokens=150 (1 full block + 22 partial tail).
+    std::vector<int32_t> prompt(150);
+    std::iota(prompt.begin(), prompt.end(), 10);
+    PrefixStorePlan cold;
+    auto a0 = engine.admit_with_prefix(1, prompt, SamplerCfg{}, cold);
+    TEST_ASSERT(a0.status == BatchEngine::AdmitResult::Status::admitted && a0.slot == 0);
+    seed_ds41_paged_slot(engine, backend, a0.slot, 150, prompt, /*tag=*/0x21);
+    const int32_t orig_block0 = engine.host_tables_[0];
+
+    std::vector<int32_t> hist;
+    TEST_ASSERT(engine.slot_committed_history(a0.slot, hist) && hist == prompt);
+
+    const PrefixCaptureTicket t1{1, {1, 150}};
+    const PrefixStoreEvent ev = engine.capture_slot_prefix(a0.slot, t1);
+    TEST_ASSERT(ev.status == PrefixStoreEvent::Status::saved);
+    TEST_ASSERT(ev.bytes == engine.estimate_prefix_store_bytes(150));
+    engine.retire(a0.slot);
+
+    // Block 0 stays pinned in GPU VRAM after slot 0 retires.
+    TEST_ASSERT(pool.pinned_only_block_count() == 1);
+
+    // Admit two concurrent continuations restoring checkpoint #1 via Direct Paged Restore:
+    // both share physical block 0 (zero-copy L1) while each owns a distinct private CoW tail block.
+    std::vector<int32_t> p2 = prompt;
+    p2.resize(165, 500);
+    std::vector<int32_t> p3 = prompt;
+    p3.resize(165, 600);
+    PrefixStorePlan restore_plan;
+    restore_plan.restore = t1.checkpoint;
+
+    auto a2 = engine.admit_with_prefix(2, p2, SamplerCfg{}, restore_plan);
+    auto a3 = engine.admit_with_prefix(3, p3, SamplerCfg{}, restore_plan);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted &&
+                a2.prefix_store.restored == restore_plan.restore);
+    TEST_ASSERT(a3.status == BatchEngine::AdmitResult::Status::admitted &&
+                a3.prefix_store.restored == restore_plan.restore);
+    TEST_ASSERT(engine.pending_image(a2.slot) == nullptr);
+    TEST_ASSERT(engine.pending_image(a3.slot) == nullptr);
+
+    const int32_t * bt2 = engine.host_tables_.data() + (size_t)a2.slot * engine.stride_;
+    const int32_t * bt3 = engine.host_tables_.data() + (size_t)a3.slot * engine.stride_;
+    TEST_ASSERT(bt2[0] == orig_block0 && bt3[0] == orig_block0);
+    TEST_ASSERT(bt2[1] >= 0 && bt3[1] >= 0 && bt2[1] != bt3[1] && bt2[1] != orig_block0);
+
+    // Verify DS4.1 source layer 2 (ratio=2) tail row g=74 (inside private block 1)
+    // and layer 4 (ratio=1) tail row g=149 + engram tail were restored byte-exact.
+    const auto & L2 = backend.paged_cache_.layers[2];
+    const auto & L4 = backend.paged_cache_.layers[4];
+    const int row2_s2 = bt2[1] * 64 + (74 - 64);
+    const int row2_s3 = bt3[1] * 64 + (74 - 64);
+    TEST_ASSERT(std::memcmp(
+        static_cast<const uint8_t *>(L2.comp_kv->data) + (size_t)row2_s2 * L2.comp_kv->nb[1],
+        static_cast<const uint8_t *>(L2.comp_kv->data) + (size_t)row2_s3 * L2.comp_kv->nb[1],
+        L2.comp_kv->nb[1]) == 0);
+    const int row4_s2 = bt2[1] * 128 + (149 - 128);
+    const int row4_s3 = bt3[1] * 128 + (149 - 128);
+    TEST_ASSERT(std::memcmp(
+        static_cast<const uint8_t *>(L4.comp_kv->data) + (size_t)row4_s2 * L4.comp_kv->nb[1],
+        static_cast<const uint8_t *>(L4.comp_kv->data) + (size_t)row4_s3 * L4.comp_kv->nb[1],
+        L4.comp_kv->nb[1]) == 0);
+    TEST_ASSERT(backend.paged_cache_.engram_tokens[(size_t)a2.slot].at(149) == prompt[149]);
+    TEST_ASSERT(backend.paged_cache_.engram_tokens[(size_t)a3.slot].at(149) == prompt[149]);
+
+    // Private CoW tail isolation: mutating slot a2's tail never affects slot a3.
+    auto * mut2 = static_cast<uint8_t *>(L2.comp_kv->data) + (size_t)row2_s2 * L2.comp_kv->nb[1];
+    const uint8_t before3 = *(static_cast<const uint8_t *>(L2.comp_kv->data) + (size_t)row2_s3 * L2.comp_kv->nb[1]);
+    mut2[0] ^= 0xFF;
+    const uint8_t after3 = *(static_cast<const uint8_t *>(L2.comp_kv->data) + (size_t)row2_s3 * L2.comp_kv->nb[1]);
+    TEST_ASSERT(before3 == after3);
+
+    engine.retire(a2.slot);
+    engine.retire(a3.slot);
+    engine.discard_prefix_store(t1.checkpoint);
+    TEST_ASSERT(pool.pinned_only_block_count() == 0);
+    backend.shutdown();
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ds41_gpu_pin_lru_eviction_under_pool_pressure() {
+    std::fprintf(stderr, "  test_ds41_gpu_pin_lru_eviction_under_pool_pressure ...");
+    constexpr uint32_t ctx = 512;
+    DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
+    if (!init_ds41_paged_test_backend(backend, /*slots=*/2, ctx, /*physical_blocks=*/4)) {
+        TEST_ASSERT_MSG(false, "DS4.1 LRU test backend init failed");
+        backend.shutdown();
+        return;
+    }
+    PagedKvPool pool(/*physical_blocks=*/4, /*max_sequences=*/2, /*block_size=*/128);
+    DeepSeek4BatchEngine engine(backend, pool, (int)ctx, 16);
+
+    // Pin cp #1 (older, 1 full block) and cp #2 (newer, 1 full block).
+    std::vector<int32_t> p1(140, 11), p2(140, 22);
+    PrefixStorePlan cold;
+    auto s1 = engine.admit_with_prefix(1, p1, SamplerCfg{}, cold);
+    TEST_ASSERT(s1.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, s1.slot, 140, p1, 0x11);
+    TEST_ASSERT(engine.capture_slot_prefix(s1.slot, {1, {1, 140}}).status == PrefixStoreEvent::Status::saved);
+    engine.retire(s1.slot);
+
+    auto s2 = engine.admit_with_prefix(2, p2, SamplerCfg{}, cold);
+    TEST_ASSERT(s2.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, s2.slot, 140, p2, 0x22);
+    TEST_ASSERT(engine.capture_slot_prefix(s2.slot, {2, {2, 140}}).status == PrefixStoreEvent::Status::saved);
+    engine.retire(s2.slot);
+    TEST_ASSERT(pool.pinned_only_block_count() == 2);
+
+    // Cold admission needing 3 blocks (200 tokens -> 2 prompt blocks + 1 decode headroom
+    // = 3 blocks out of 4): must evict LRU cp #1 (1 block) and keep MRU cp #2 pinned!
+    std::vector<int32_t> big(200, 33);
+    auto s3 = engine.admit_with_prefix(3, big, SamplerCfg{}, cold);
+    TEST_ASSERT(s3.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(engine.live_gpu_prefix(0) == nullptr);  // cp #1 evicted (LRU)
+    TEST_ASSERT(engine.live_gpu_prefix(1) != nullptr);  // cp #2 kept (MRU)
+    // Both snapshots remain restorable in host RAM even after cp #1's GPU pin was evicted!
+    TEST_ASSERT(engine.prefix_checkpoint_restorable({1, 140}));
+    TEST_ASSERT(engine.prefix_checkpoint_restorable({2, 140}));
+
+    engine.retire(s3.slot);
+    engine.unpin_all_gpu_prefixes();
+    backend.shutdown();
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ds41_delta_capture_and_state_only_restore_with_l1_pin() {
+    std::fprintf(stderr, "  test_ds41_delta_capture_and_state_only_restore_with_l1_pin ...");
+    constexpr uint32_t ctx = 512;
+    DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
+    if (!init_ds41_paged_test_backend(backend, /*slots=*/2, ctx, /*physical_blocks=*/10)) {
+        TEST_ASSERT_MSG(false, "DS4.1 delta test backend init failed");
+        backend.shutdown();
+        return;
+    }
+    PagedKvPool pool(10, 2, 128);
+    DeepSeek4BatchEngine engine(backend, pool, (int)ctx, 16);
+
+    // Capture cp #1 at 150 tokens, then extend same prompt to 280 tokens and capture cp #2
+    // via delta base_snap=#1.
+    std::vector<int32_t> p1(150);
+    std::iota(p1.begin(), p1.end(), 100);
+    PrefixStorePlan cold;
+    auto a1 = engine.admit_with_prefix(1, p1, SamplerCfg{}, cold);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, a1.slot, 150, p1, 0x41);
+    TEST_ASSERT(engine.capture_slot_prefix(a1.slot, {1, {1, 150}}).status == PrefixStoreEvent::Status::saved);
+    engine.retire(a1.slot);
+
+    std::vector<int32_t> p2 = p1;
+    p2.resize(280);
+    std::iota(p2.begin() + 150, p2.end(), 500);
+    PrefixStorePlan restore1;
+    restore1.restore = {1, 150};
+    auto a2 = engine.admit_with_prefix(2, p2, SamplerCfg{}, restore1);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted &&
+                a2.prefix_store.restored == restore1.restore);
+    // Advance remaining 130 tokens and populate tail rows [150..280).
+    auto more = engine.slots_.append_prefill(a2.slot, 130);
+    TEST_ASSERT(more.ok && engine.sync_slot_table(a2.slot));
+    const int32_t * bt2 = engine.host_tables_.data() + (size_t)a2.slot * engine.stride_;
+    auto & L4 = backend.paged_cache_.layers[4];
+    for (int g = 150; g < 280; ++g) {
+        const int row = bt2[g / 128] * 128 + (g % 128);
+        std::memset(static_cast<uint8_t *>(L4.comp_kv->data) + (size_t)row * L4.comp_kv->nb[1],
+                    0x6E, L4.comp_kv->nb[1]);
+    }
+    for (int p = 150; p < 280; ++p) {
+        backend.paged_cache_.engram_tokens[(size_t)a2.slot].put(p, p2[(size_t)p]);
+    }
+    const int32_t shared_blk0 = bt2[0];
+    TEST_ASSERT(engine.capture_slot_prefix(a2.slot, {2, {2, 280}}).status == PrefixStoreEvent::Status::saved);
+    // Verify cp #2 preserved cp #1's leading rows via delta memcpy AND captured new rows [150..280).
+    const auto & s1_l4 = backend.snapshots_[0].layers[4].comp_kv;
+    const auto & s2_l4 = backend.snapshots_[1].layers[4].comp_kv;
+    TEST_ASSERT(std::memcmp(s1_l4->data, s2_l4->data, (size_t)150 * s1_l4->nb[1]) == 0);
+    TEST_ASSERT(static_cast<const uint8_t *>(s2_l4->data)[200 * s2_l4->nb[1]] == 0x6E);
+    TEST_ASSERT(backend.snapshots_[1].engram_tokens.at(279) == p2[279]);
+    engine.retire(a2.slot);
+
+    // Compact cp #1 to state-only via drop_prefix_kv: unpins cp #1, keeps cp #2 pinned!
+    TEST_ASSERT(engine.drop_prefix_kv({1, 150}));
+    TEST_ASSERT(backend.snapshots_[0].state_only);
+    TEST_ASSERT(engine.live_gpu_prefix(0) == nullptr);
+    TEST_ASSERT(engine.live_gpu_prefix(1) != nullptr);
+
+    // Restore state-only cp #1 using restore_kv = cp #2: STILL gets zero-copy L1 pin from cp #2!
+    std::vector<int32_t> p3 = p1;
+    p3.resize(160, 777);
+    PrefixStorePlan state_plan;
+    state_plan.restore = {1, 150};
+    state_plan.restore_kv = {2, 280};
+    auto a3 = engine.admit_with_prefix(3, p3, SamplerCfg{}, state_plan);
+    TEST_ASSERT(a3.status == BatchEngine::AdmitResult::Status::admitted &&
+                a3.prefix_store.restored == state_plan.restore);
+    TEST_ASSERT(engine.host_tables_[(size_t)a3.slot * engine.stride_] == shared_blk0);
+
+    engine.retire(a3.slot);
+    engine.unpin_all_gpu_prefixes();
+    backend.shutdown();
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ds41_snapshot_rejects_mismatched_n_comp() {
+    std::fprintf(stderr, "  test_ds41_snapshot_rejects_mismatched_n_comp ...");
+    constexpr uint32_t ctx = 512;
+    DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
+    if (!init_ds41_paged_test_backend(backend, /*slots=*/1, ctx, /*physical_blocks=*/4)) {
+        TEST_ASSERT_MSG(false, "DS4.1 snapshot validation test backend init failed");
+        backend.shutdown();
+        return;
+    }
+    PagedKvPool pool(4, 1, 128);
+    DeepSeek4BatchEngine engine(backend, pool, (int)ctx, 16);
+    std::vector<int32_t> p(256);
+    std::iota(p.begin(), p.end(), 100);
+    PrefixStorePlan cold;
+    auto a = engine.admit_with_prefix(1, p, SamplerCfg{}, cold);
+    TEST_ASSERT(a.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, a.slot, 256, p, 0x55);
+    TEST_ASSERT(engine.capture_slot_prefix(a.slot, {1, {1, 256}}).status == PrefixStoreEvent::Status::saved);
+
+    // Layer 2 is a kv_source with ratio=2 -> expected n_comp == 128 at cur_pos == 256.
+    DeepSeek4Snapshot & snap = backend.snapshots_[0];
+    TEST_ASSERT(snap.cur_pos == 256);
+    TEST_ASSERT(snap.layers[2].n_comp == 128);
+    TEST_ASSERT(snap.layers[2].n_index_comp == 128);
+
+    std::string why;
+    const int32_t * bt = engine.host_tables_.data() + (size_t)a.slot * engine.stride_;
+    TEST_ASSERT(deepseek4_snapshot_validate(backend.w_, (int)ctx, snap, &why));
+    TEST_ASSERT(restore_deepseek4_paged_slot(snap, nullptr, backend.paged_cache_,
+                                             (uint32_t)a.slot, bt, engine.stride_, 0, why));
+
+    // Truncated n_comp must be rejected by both validate() and restore_deepseek4_paged_slot().
+    const int saved_n_comp = snap.layers[2].n_comp;
+    snap.layers[2].n_comp = saved_n_comp - 1;
+    why.clear();
+    TEST_ASSERT(!deepseek4_snapshot_validate(backend.w_, (int)ctx, snap, &why));
+    why.clear();
+    TEST_ASSERT(!restore_deepseek4_paged_slot(snap, nullptr, backend.paged_cache_,
+                                              (uint32_t)a.slot, bt, engine.stride_, 0, why));
+    snap.layers[2].n_comp = saved_n_comp;
+
+    // Truncated n_index_comp must also be rejected by both paths.
+    const int saved_n_index_comp = snap.layers[2].n_index_comp;
+    snap.layers[2].n_index_comp = saved_n_index_comp - 1;
+    why.clear();
+    TEST_ASSERT(!deepseek4_snapshot_validate(backend.w_, (int)ctx, snap, &why));
+    why.clear();
+    TEST_ASSERT(!restore_deepseek4_paged_slot(snap, nullptr, backend.paged_cache_,
+                                              (uint32_t)a.slot, bt, engine.stride_, 0, why));
+    snap.layers[2].n_index_comp = saved_n_index_comp;
+
+    // Multi-shard range [0, 2) excludes compressing layers 2 and 4:
+    // validate() requires n_comp/n_index_comp == 0 (1-row placeholder tensors) outside the range.
+    const int saved_l4_comp = snap.layers[4].n_comp, saved_l4_idx = snap.layers[4].n_index_comp;
+    const int64_t saved_l2_comp_ne1 = snap.layers[2].comp_kv->ne[1], saved_l2_idx_ne1 = snap.layers[2].index_comp_kv->ne[1];
+    const int64_t saved_l4_comp_ne1 = snap.layers[4].comp_kv->ne[1], saved_l4_idx_ne1 = snap.layers[4].index_comp_kv->ne[1];
+    snap.layers[2].n_comp = snap.layers[2].n_index_comp = 0;
+    snap.layers[4].n_comp = snap.layers[4].n_index_comp = 0;
+    snap.layers[2].comp_kv->ne[1] = snap.layers[2].index_comp_kv->ne[1] = 1;
+    snap.layers[4].comp_kv->ne[1] = snap.layers[4].index_comp_kv->ne[1] = 1;
+    why.clear();
+    TEST_ASSERT(deepseek4_snapshot_validate(backend.w_, (int)ctx, snap, &why, 0, 2));
+    snap.layers[2].n_comp = saved_n_comp;
+    snap.layers[2].comp_kv->ne[1] = saved_l2_comp_ne1;
+    why.clear();
+    TEST_ASSERT(!deepseek4_snapshot_validate(backend.w_, (int)ctx, snap, &why, 0, 2));
+    snap.layers[2].n_index_comp = saved_n_index_comp;
+    snap.layers[2].index_comp_kv->ne[1] = saved_l2_idx_ne1;
+    snap.layers[4].n_comp = saved_l4_comp;
+    snap.layers[4].n_index_comp = saved_l4_idx;
+    snap.layers[4].comp_kv->ne[1] = saved_l4_comp_ne1;
+    snap.layers[4].index_comp_kv->ne[1] = saved_l4_idx_ne1;
+
+    engine.retire(a.slot);
+    engine.unpin_all_gpu_prefixes();
+    backend.shutdown();
+    std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
+}
+
+static void test_ds41_concurrent_disk_session_cache_roundtrip_and_memory_report() {
+    std::fprintf(stderr, "  test_ds41_concurrent_disk_session_cache_roundtrip_and_memory_report ...");
+    constexpr uint32_t ctx = 512;
+    DeepSeek4Backend backend{DeepSeek4BackendConfig{}};
+    if (!init_ds41_paged_test_backend(backend, /*slots=*/2, ctx, /*physical_blocks=*/10)) {
+        TEST_ASSERT_MSG(false, "DS4.1 disk test backend init failed");
+        backend.shutdown();
+        return;
+    }
+    auto pool = std::make_unique<PagedKvPool>(10, 2, 128);
+    backend.batch_engine_ = std::make_unique<DeepSeek4BatchEngine>(backend, *pool, (int)ctx, 16);
+    DeepSeek4BatchEngine & engine = *backend.batch_engine_;
+    TEST_ASSERT(engine.prefix_store_in_backend_snapshots());
+
+    // Capture cp #1 at slot 0 (tokens=150), then overwrite slot 0 with tokens=160 so cp #1 moves to displaced_snapshots_[0].
+    std::vector<int32_t> p1(150);
+    std::iota(p1.begin(), p1.end(), 20);
+    PrefixStorePlan cold;
+    auto a1 = engine.admit_with_prefix(1, p1, SamplerCfg{}, cold);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, a1.slot, 150, p1, 0x52);
+    TEST_ASSERT(engine.capture_slot_prefix(a1.slot, {1, {1, 150}}).status == PrefixStoreEvent::Status::saved);
+    engine.retire(a1.slot);
+
+    std::vector<int32_t> p2(160);
+    std::iota(p2.begin(), p2.end(), 20);
+    auto a2 = engine.admit_with_prefix(2, p2, SamplerCfg{}, cold);
+    TEST_ASSERT(a2.status == BatchEngine::AdmitResult::Status::admitted);
+    seed_ds41_paged_slot(engine, backend, a2.slot, 160, p2, 0x63);
+    TEST_ASSERT(engine.capture_slot_prefix(a2.slot, {2, {1, 160}}).status == PrefixStoreEvent::Status::saved);
+
+    // memory_report() counts snapshots_[0] once, counts displaced_snapshots_[0] in host_state_bytes,
+    // and exposes per-slot cache.slots cleanly.
+    const uint64_t disp_bytes = static_cast<uint64_t>(ggml_backend_buffer_get_size(backend.displaced_snapshots_[0].buf));
+    TEST_ASSERT(disp_bytes > 0);
+    const auto rep_before = backend.memory_report();
+    TEST_ASSERT(rep_before.available && rep_before.snapshots.size() == 1);
+    TEST_ASSERT(rep_before.snapshots[0].slot == 0 && rep_before.snapshots[0].tokens == 160);
+    TEST_ASSERT(rep_before.cache.slots.size() == 2);
+    TEST_ASSERT(rep_before.cache.slots[(size_t)a2.slot].busy &&
+                rep_before.cache.slots[(size_t)a2.slot].tokens == 160);
+
+    // Take displaced snapshot (simulating DiskPrefixCache eviction write) -> host_state_bytes drops cleanly.
+    OwnedSnapshot displaced = backend.snapshot_take_displaced(0);
+    TEST_ASSERT(displaced.ctx() != nullptr && displaced.buf() != nullptr && displaced.cur_pos() == 150);
+    const auto rep_after = backend.memory_report();
+    TEST_ASSERT(rep_after.cache.host_state_bytes + disp_bytes == rep_before.cache.host_state_bytes);
+    engine.retire(a2.slot);
+    engine.discard_prefix_store({1, 160});
+    TEST_ASSERT(pool->pinned_only_block_count() == 0);
+
+    // Adopt displaced snapshot into disk staging slot 63 (kMaxSlots - 1, aux.has_tokens == false).
+    constexpr int kStaging = ModelBackend::kMaxSlots - 1;
+    ggml_context * adopt_ctx = displaced.ctx();
+    ggml_backend_buffer_t adopt_buf = displaced.buf();
+    const int adopt_pos = displaced.cur_pos();
+    displaced.release();
+    TEST_ASSERT(backend.snapshot_adopt(kStaging, adopt_ctx, adopt_buf, adopt_pos, -1));
+    TEST_ASSERT(backend.snapshot_used(kStaging));
+    TEST_ASSERT(!backend.snapshot_aux_[kStaging].has_tokens);
+
+    // Restore from staging slot 63: succeeds without aux.tokens and NEVER pins slot 63!
+    std::vector<int32_t> p3 = p1;
+    p3.resize(170, 999);
+    PrefixStorePlan disk_plan;
+    disk_plan.restore = {(uint64_t)(kStaging + 1), 150};
+    auto a3 = engine.admit_with_prefix(3, p3, SamplerCfg{}, disk_plan);
+    TEST_ASSERT(a3.status == BatchEngine::AdmitResult::Status::admitted &&
+                a3.prefix_store.restored == disk_plan.restore);
+    engine.retire(a3.slot);
+    backend.snapshot_free(kStaging);
+    TEST_ASSERT(pool->pinned_only_block_count() == 0);
+
+    backend.batch_engine_.reset();
+    backend.shutdown();
     std::fprintf(stderr, g_failures ? " done\n" : " ok\n");
 }
 
@@ -10347,6 +10845,11 @@ int main(int argc, char ** argv) {
 
     test_paged_lone_prompt_limits();
     test_paged_prefix_checkpoints();
+    test_ds41_paged_l1_gpu_pins_and_tail_cow();
+    test_ds41_gpu_pin_lru_eviction_under_pool_pressure();
+    test_ds41_delta_capture_and_state_only_restore_with_l1_pin();
+    test_ds41_snapshot_rejects_mismatched_n_comp();
+    test_ds41_concurrent_disk_session_cache_roundtrip_and_memory_report();
     test_paged_cache_allocation(backend);
     test_moe_expert_major_default_threshold();
     test_pipeline_parts_follow_each_band();
