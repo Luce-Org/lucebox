@@ -19,6 +19,20 @@ if(NOT DEFINED TEST_LABELS)
     set(TEST_LABELS "")
 endif()
 
+# Optional round-robin batching: when TEST_BATCH_COUNT > 0 and TEST_BATCH_PREFIX
+# is non-empty, also register TEST_BATCH_COUNT aggregate tests invoking the binary
+# with `--exact <case1> <case2> ...` so `check-cpu` avoids thousands of process
+# startups while keeping per-case CTest entries intact for targeted filtering.
+if(NOT DEFINED TEST_BATCH_COUNT)
+    set(TEST_BATCH_COUNT 0)
+endif()
+if(NOT DEFINED TEST_BATCH_PREFIX)
+    set(TEST_BATCH_PREFIX "")
+endif()
+if(NOT DEFINED TEST_BATCH_LABELS)
+    set(TEST_BATCH_LABELS "")
+endif()
+
 execute_process(
     COMMAND "${TEST_EXECUTABLE}" --discover_tests --adapter_info
     WORKING_DIRECTORY "${TEST_WORKING_DIR}"
@@ -69,5 +83,34 @@ if(_discover_output)
             "add_test([==[${_ctest_name}]==] [==[${TEST_EXECUTABLE}]==] --exact [==[${_test_keyword}]==])\n"
             "set_tests_properties([==[${_ctest_name}]==] PROPERTIES WORKING_DIRECTORY [==[${TEST_WORKING_DIR}]==] SKIP_RETURN_CODE 77 LABELS [==[${TEST_LABELS}]==])\n")
         list(APPEND _discovered_ctest_names "${_ctest_name}")
+        list(APPEND _discovered_keywords "${_test_keyword}")
     endforeach()
+
+    if(TEST_BATCH_COUNT GREATER 0 AND NOT TEST_BATCH_PREFIX STREQUAL "" AND _discovered_keywords)
+        list(LENGTH _discovered_keywords _num_keywords)
+        set(_num_batches ${TEST_BATCH_COUNT})
+        if(_num_keywords LESS _num_batches)
+            set(_num_batches ${_num_keywords})
+        endif()
+        set(_idx 0)
+        foreach(_kw IN LISTS _discovered_keywords)
+            math(EXPR _bucket "${_idx} % ${_num_batches}")
+            list(APPEND _batch_args_${_bucket} "[==[${_kw}]==]")
+            math(EXPR _idx "${_idx} + 1")
+        endforeach()
+        math(EXPR _last_bucket "${_num_batches} - 1")
+        foreach(_bucket RANGE 0 ${_last_bucket})
+            if(_bucket LESS 10)
+                set(_bucket_pad "0${_bucket}")
+            else()
+                set(_bucket_pad "${_bucket}")
+            endif()
+            string(JOIN " " _kw_args ${_batch_args_${_bucket}})
+            set(_batch_name "${TEST_BATCH_PREFIX}${_bucket_pad}")
+            file(APPEND "${CTEST_FILE}"
+                "add_test([==[${_batch_name}]==] [==[${TEST_EXECUTABLE}]==] --exact ${_kw_args})\n"
+                "set_tests_properties([==[${_batch_name}]==] PROPERTIES WORKING_DIRECTORY [==[${TEST_WORKING_DIR}]==] SKIP_RETURN_CODE 77 LABELS [==[${TEST_BATCH_LABELS}]==])\n")
+            unset(_batch_args_${_bucket})
+        endforeach()
+    endif()
 endif()
