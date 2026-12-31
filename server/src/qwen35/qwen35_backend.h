@@ -87,6 +87,7 @@ struct Qwen35Config {
     int64_t      kv_pool_reserve_bytes = 0;
     // Device index for the Mode 5 KVFlash residency drafter (-1 = target GPU).
     int          kvflash_drafter_gpu = -1;
+    bool kvflash_halo = false;
 
     // Draft
     int          draft_block_size = 0;  // 0 = use drafter metadata

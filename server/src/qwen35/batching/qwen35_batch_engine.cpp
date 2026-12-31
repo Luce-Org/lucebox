@@ -13,6 +13,7 @@
 #include "prefill_helpers.h"
 #include "common/blocking_row_pool.h"
 #include "common/batching/chain_spec_shapes.h"
+#include "common/batching/halo_split_attn_scope.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/kvflash_query_capture.h"
 #include "common/sampled_verify.h"
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -98,6 +100,15 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         slots_.set_max_resident_tokens(kvflash_tokens);
         KvSlotResidency::Config kcfg;
         kcfg.per_slot_tokens = kvflash_tokens;
+        kcfg.force_halo_mapped = b_.cfg_.kvflash_halo;
+        if (b_.cfg_.kvflash_halo) {
+            kcfg.archive_format = KvSlotResidency::ArchiveFormat::DCBOX256;
+            const int halo_mixed_cap = std::max(64, (1024 - n_slots) & ~63);
+            limits_cfg_.idle_prefill_chunk        = std::min(limits_cfg_.idle_prefill_chunk, 1024);
+            limits_cfg_.idle_prefill_tokens       = std::min(limits_cfg_.idle_prefill_tokens, 1024);
+            limits_cfg_.mixed_prefill_tokens      = std::min(limits_cfg_.mixed_prefill_tokens, halo_mixed_cap);
+            limits_cfg_.long_mixed_prefill_tokens = std::min(limits_cfg_.long_mixed_prefill_tokens, halo_mixed_cap);
+        }
         kcfg.chunk_tokens = KvFlashConfig{}.chunk_tokens;
         const char * pre_env = std::getenv("LUCE_KVFLASH_PREAMBLE_ROWS");
         int pre_reserve = b_.kvflash_preamble_reserve_;
@@ -140,8 +151,13 @@ Qwen35BatchEngine::Qwen35BatchEngine(
                 kvflash_think_rewind_n_ = std::max(0, std::atoi(tr_env));
             }
         }
-        // Only configure the device K2 archive when TF-Rewind GPU scoring is active.
-        if (kvflash_think_rewind_n_ > 0) {
+        if (b_.cfg_.kvflash_halo && kvflash_think_rewind_n_ > 0) {
+            std::fprintf(stderr, "[kvflash] halo overrides TF-Rewind (tr=%d -> 0)\n",
+                         kvflash_think_rewind_n_);
+            kvflash_think_rewind_n_ = 0;
+        }
+        // Configure geometry for TF-Rewind GPU scoring or DC-Box Halo archiving.
+        if (kvflash_think_rewind_n_ > 0 || b_.cfg_.kvflash_halo) {
             kvflash_->configure_k2(
                 static_cast<int>(backend.cache_.attn_k.size()),
                 backend.w_.n_head_kv, backend.w_.n_embd_head_k);
@@ -345,6 +361,13 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
     }
     dummy_draft_kv_.clear();
     free_slot_feature_mirrors();
+    if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+        halo_worker_poisoned_ = true;
+        if (kvflash_) kvflash_->quarantine_external_failure();
+        error = "qwen35: failed to drain Halo worker before release";
+        return false;
+    }
+    ggml_backend_cuda_release_halo_split_attn();
     if (kvflash_ && !kvflash_->detach_tensors()) {
         error = "qwen35: failed to drain KVFlash K2 GPU workspace before release";
         return false;
@@ -354,6 +377,7 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
 }
 
 bool Qwen35BatchEngine::reinstate_device_state(std::string & error) {
+    halo_bump_generation();
     auto planes = qwen_paged_kv_planes(b_.cache_, pool_.block_size());
     offload_.rebind_tensors(b_.target_backend_, planes);
     if (kvflash_) {
@@ -368,6 +392,7 @@ bool Qwen35BatchEngine::reinstate_device_state(std::string & error) {
         kvflash_start_scorer_thread(/*preload_drafter=*/false);
     }
     if (fixed_chain_ready_ && !init_slot_feature_mirrors()) {
+        ggml_backend_cuda_release_halo_split_attn();
         error = "qwen35: failed to rebuild slot feature mirrors on reinstate";
         return false;
     }
@@ -392,6 +417,11 @@ Qwen35BatchEngine::~Qwen35BatchEngine() {
         if (st) draft_kv_free(*st);
     }
     free_slot_feature_mirrors();
+    if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+        halo_worker_poisoned_ = true;
+        if (kvflash_) kvflash_->quarantine_external_failure();
+    }
+    ggml_backend_cuda_release_halo_split_attn();
 }
 
 void Qwen35BatchEngine::release_target_graphs() {
@@ -531,7 +561,7 @@ bool Qwen35BatchEngine::chain_spec_input_capable(
     // resident set: when verifying eff_width tokens would cross a chunk boundary
     // requiring eviction, let this single step run AR so eviction happens before
     // the target forward (exact parity with AR residency).
-    if (kvflash_ && kvflash_->would_evict(input.slot, slot.cur_pos, eff_width)) {
+    if (kvflash_ && !kvflash_->halo_mapped_requested() && kvflash_->would_evict(input.slot, slot.cur_pos, eff_width)) {
         return false;
     }
     return true;
@@ -1676,11 +1706,10 @@ Qwen35BatchEngine::TrOutcome Qwen35BatchEngine::kvflash_tr_evaluate(int slot, bo
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> m4_scores;
-    KvFlashFusedTiming ftm{};
     std::string gpu_err;
     if (!kvflash_->score_exact_mass_gpu(
             slot, sealed, n_layers, n_q_heads, n_kv_heads, head_dim,
-            qs, m4_scores, &ftm, &gpu_err)) {
+            qs, m4_scores, nullptr, &gpu_err)) {
         if (!kvflash_->k2_ws_healthy()) {
             return TrOutcome::Failed;
         }
@@ -2775,8 +2804,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     // lane keeps the unsplit kernels. The launches happen inside
     // graph_compute, so the scope closes after it.
     ggml_backend_cuda_set_mmq_splitk_scope(spec_count >= 2);
-    const ggml_status verify_status =
-        ggml_backend_graph_compute(b_.target_backend_, graph.gf);
+    const ggml_status verify_status = compute_with_halo(
+        b_.target_backend_, graph.gf, kvflash_.get(), b_.cache_.attn_k, b_.cache_.attn_v,
+        slot_count(), chain_query_slots_, 0, (int)chain_query_slots_.size(),
+        &halo_worker_poisoned_);
     ggml_backend_cuda_set_mmq_splitk_scope(false);
     if (verify_status != GGML_STATUS_SUCCESS) {
         ggml_backend_synchronize(b_.target_backend_);
@@ -3569,6 +3600,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     } else {
         for (size_t pi = 0; pi < plan.prefills.size(); ++pi) prefill_order.push_back(pi);
     }
+    if (kvflash_ && kvflash_->halo_mapped_requested() && prefill_order.size() > 1) {
+        std::stable_partition(prefill_order.begin(), prefill_order.end(), [&](size_t pi) {
+            const auto & sl = plan.prefills[pi]; const Qwen35Slot & sq = slots_.slot(sl.slot);
+            return std::min(sl.max_tokens, sq.prompt_len - sq.cur_pos) > 128;
+        });
+    }
     bool armed_commit_claimed = false;
     int think_staged = 0;
     const int live_count = (int)live_tokens_.size();
@@ -4110,7 +4147,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     {
         const Qwen35RoctxRange roctx_compute(
             "qwen35.graph_compute", roctx_metadata);
-        st = ggml_backend_graph_compute(b_.target_backend_, sg.gf);
+        st = compute_with_halo(b_.target_backend_, sg.gf, kvflash_.get(), b_.cache_.attn_k, b_.cache_.attn_v,
+                               slot_count(), with_prefill ? query_slot_ids_ : active_slot_ids_,
+                               0, with_prefill ? (n_prefill + live_count) : live_count,
+                               &halo_worker_poisoned_);
     }
     if (st != GGML_STATUS_SUCCESS) {
         // The pinned embedding rows may still be in flight.

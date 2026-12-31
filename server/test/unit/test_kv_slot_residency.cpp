@@ -1,6 +1,7 @@
 #include "CppUnitTestFramework.hpp"
 #include "kvflash_fused_mass_ref.h"
 #include "common/batching/kv_slot_residency.h"
+#include "common/batching/halo_split_attn_scope.h"
 #include "common/kvflash_paged_transfer_cuda.h"
 #include "common/batching/batch_slot_manager.h"
 #include "common/kvflash_pager.h"
@@ -2528,5 +2529,81 @@ TEST_CASE(KvSlotResidencyFixture, test_kvflash4_dcbox128_residency_and_flat_quan
     }
     TEST_ASSERT(res.detach_tensors());
     ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_kvflash4_failed_drain_quarantine_and_scope_checks) {
+    // 1. Failed-drain quarantine keeps residency poisoned and refuses buffer recycle/detach.
+    ggml_backend_t be = ggml_backend_cuda_init(0); if (!be) SKIP("no CUDA/HIP device");
+    constexpr int L = 1, HK = 2, D = 128, B = 16, ct = 64, n_blocks = 64, per_slot = 256;
+    ggml_init_params ip{ggml_tensor_overhead() * 8 + 1024, nullptr, true};
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tk = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, n_blocks * B, HK);
+    ggml_tensor * tv = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, n_blocks * B, HK);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be); TEST_ASSERT(buf != nullptr);
+    ggml_backend_buffer_clear(buf, 0);
+    std::vector<PagedKvTensor> planes;
+    for (int h = 0; h < HK; ++h) planes.push_back({tk, (size_t)h * tk->nb[2], (size_t)B * tk->nb[1]});
+    for (int h = 0; h < HK; ++h) planes.push_back({tv, (size_t)h * tv->nb[2], (size_t)B * tv->nb[1]});
+    PagedKvPool pool(n_blocks, 2, B); BatchSlotManager sm(pool, 2048); sm.set_max_resident_tokens(per_slot);
+    KvSlotResidency::Config cfg; cfg.per_slot_tokens = per_slot; cfg.chunk_tokens = ct; cfg.preamble_reserve_tokens = ct;
+    cfg.tail_window_chunks = 1; cfg.force_halo_mapped = true; cfg.archive_format = KvSlotResidency::ArchiveFormat::DCBOX256;
+    KvSlotResidency res(pool, be, planes, cfg); res.configure_k2(L, HK, D);
+    std::string err;
+    std::vector<int32_t> prompt(640, 3);
+    auto ar = sm.admit(1, prompt, SamplerCfg{}); TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot; res.init_slot(s0, sm.slot(s0).handle, ct);
+    for (int pos = 0; pos < 576; pos += ct) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, ct, err) && sm.append_prefill(s0, ct).ok);
+        res.on_tokens_written(s0, pos, pos + ct);
+    }
+    TEST_ASSERT(res.k2_ws_healthy());
+    res.quarantine_external_failure();
+    TEST_ASSERT(!res.k2_ws_healthy());
+    res.clear(s0); sm.retire(s0);
+    TEST_ASSERT(!res.k2_ws_healthy());
+    TEST_ASSERT(!res.detach_tensors());
+    bool poisoned = true;
+    std::vector<ggml_tensor *> fk_vec{tk}, fv_vec{tv};
+    std::vector<int32_t> rows{0};
+    TEST_ASSERT(compute_with_halo(be, nullptr, &res, fk_vec, fv_vec, 2, rows, 0, 1, &poisoned) == GGML_STATUS_FAILED);
+    ggml_backend_buffer_free(buf); ggml_free(ctx); ggml_backend_free(be);
+
+    // 2. infer_halo_n_heads_and_layers rejects geometry-mismatched present layers instead of skipping them.
+    ggml_init_params cip{ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(16, false) + 4096, nullptr, true};
+    ggml_context * cctx = ggml_init(cip); TEST_ASSERT(cctx != nullptr);
+    int k0_dum = 0, k1_dum = 0;
+    ggml_tensor * k0 = ggml_new_tensor_3d(cctx, GGML_TYPE_Q8_0, 128, 16, 2); k0->data = &k0_dum;
+    ggml_tensor * k1 = ggml_new_tensor_3d(cctx, GGML_TYPE_Q8_0, 128, 16, 2); k1->data = &k1_dum;
+    ggml_tensor * k1_bad_kv = ggml_new_tensor_3d(cctx, GGML_TYPE_Q8_0, 128, 16, 4); k1_bad_kv->data = &k1_dum;
+    ggml_tensor * q_ok = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 8, 32);
+    ggml_tensor * q_bad_rows = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 4, 32);
+    ggml_tensor * n0 = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 8, 32); n0->op = GGML_OP_PAGED_ATTN; n0->src[0] = q_ok; n0->src[1] = k0;
+    ggml_tensor * n1_ok = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 8, 32); n1_ok->op = GGML_OP_PAGED_ATTN; n1_ok->src[0] = q_ok; n1_ok->src[1] = k1;
+    ggml_tensor * n1_rows = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 4, 32); n1_rows->op = GGML_OP_PAGED_ATTN; n1_rows->src[0] = q_bad_rows; n1_rows->src[1] = k1;
+    ggml_tensor * n1_kv = ggml_new_tensor_3d(cctx, GGML_TYPE_F32, 128, 8, 32); n1_kv->op = GGML_OP_PAGED_ATTN; n1_kv->src[0] = q_ok; n1_kv->src[1] = k1_bad_kv;
+    std::vector<ggml_tensor *> full_k{k0, k1};
+    std::vector<uint8_t> present; int expected = 0;
+
+    ggml_cgraph * g_prefix = ggml_new_graph_custom(cctx, 4, false);
+    ggml_build_forward_expand(g_prefix, n0);
+    TEST_ASSERT(infer_halo_n_heads_and_layers(g_prefix, full_k, 8, 2, present, expected) == 32);
+    TEST_ASSERT(expected == 1 && present.size() == 2 && present[0] == 1 && present[1] == 0);
+
+    ggml_cgraph * g_full = ggml_new_graph_custom(cctx, 4, false);
+    ggml_build_forward_expand(g_full, n0);
+    ggml_build_forward_expand(g_full, n1_ok);
+    TEST_ASSERT(infer_halo_n_heads_and_layers(g_full, full_k, 8, 2, present, expected) == 32);
+    TEST_ASSERT(expected == 2 && present[0] == 1 && present[1] == 1);
+
+    ggml_cgraph * g_bad_rows = ggml_new_graph_custom(cctx, 4, false);
+    ggml_build_forward_expand(g_bad_rows, n0);
+    ggml_build_forward_expand(g_bad_rows, n1_rows);
+    TEST_ASSERT(infer_halo_n_heads_and_layers(g_bad_rows, full_k, 8, 2, present, expected) == 0);
+
+    ggml_cgraph * g_bad_kv = ggml_new_graph_custom(cctx, 4, false);
+    ggml_build_forward_expand(g_bad_kv, n0);
+    ggml_build_forward_expand(g_bad_kv, n1_kv);
+    TEST_ASSERT(infer_halo_n_heads_and_layers(g_bad_kv, full_k, 8, 2, present, expected) == 0);
+    ggml_free(cctx);
 }
 #endif

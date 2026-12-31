@@ -759,6 +759,7 @@ private:
     std::vector<PendingSample>           need_full_scratch_;
     std::vector<size_t>                  step_pooled_scratch_;
     std::vector<size_t>                  step_on_thread_scratch_;
+    bool                                 halo_worker_poisoned_ = false;
 };
 
 }  // namespace luce::common

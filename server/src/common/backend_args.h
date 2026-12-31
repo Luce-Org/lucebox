@@ -123,6 +123,7 @@ struct BackendArgs {
     long long       kv_pool_reserve_bytes = 0;
     // Device index for the Mode 5 KVFlash residency drafter (-1 = target GPU).
     int             kvflash_drafter_gpu = -1;
+    bool kvflash_halo = false;
     // Device memory a model that sizes itself to its GPUs (qwen4exp) leaves
     // free for the PFlash drafter scoring beside it: on GPU pflash_reserve_gpu
     // (-1: none), its weights plus a workspace per context position.
