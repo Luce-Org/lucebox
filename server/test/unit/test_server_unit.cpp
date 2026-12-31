@@ -32898,7 +32898,8 @@ TEST_CASE(ServerUnitFixture, test_cancelled_reservation_does_not_age_evict_grace
     TEST_ASSERT(r_c1.active());
     TEST_ASSERT(r_c1.slot() == s_small);
     TEST_ASSERT(r_c1.commit(c1));
-    TEST_ASSERT(cache.lookup(big).first == s_big);
+    // Inspect without lookup() so s_big stays at the LRU head (oldest) with grace == 0.
+    TEST_ASSERT(cache.tokens(s_big) == (int)big.size());
 
     // Grace is now 0, so the next eviction uses oldest-first LRU and evicts s_big.
     std::vector<int32_t> c2(100, 60);
@@ -32953,7 +32954,8 @@ TEST_CASE(ServerUnitFixture, test_followup_and_post_decode_capture_preserve_back
         kv.captured(post, ev, bg_full, DiskPrefixCacheMode::Off, {}, /*trim=*/false);
 
         std::vector<int32_t> fg2 = {9, 900, 3, 901};
-        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size());
+        auto est64 = [](int) -> size_t { return 64; };
+        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size(), -1, est64);
         TEST_ASSERT(r.active());
         TEST_ASSERT(r.slot() == post_slot);
         TEST_ASSERT(r.commit(fg2, 64, false));
@@ -32982,8 +32984,9 @@ TEST_CASE(ServerUnitFixture, test_followup_and_post_decode_capture_preserve_back
 
         // Slot 1: background base prefix (ancestor of the follow-up capture).
         std::vector<int32_t> bg_prompt = {2, 200, 3, 201, 4, 202, 2, 3, 203, 4};
+        auto est64 = [](int) -> size_t { return 64; };
         auto r_base = pc.reserve_inline_snap(
-            bg_prompt, 0, false, /*forced_cut=*/3, -1, nullptr,
+            bg_prompt, 0, false, /*forced_cut=*/3, -1, est64,
             0, 0, false, -1, nullptr, true, /*background=*/true);
         TEST_ASSERT(r_base.active());
         const int base_slot = r_base.slot();
@@ -33005,7 +33008,7 @@ TEST_CASE(ServerUnitFixture, test_followup_and_post_decode_capture_preserve_back
         // Slot 1 is a strict ancestor of fu_slot, so the leaf candidates are
         // slot 0 (older foreground) and fu_slot (newer background). fu_slot must go first.
         std::vector<int32_t> fg2 = {9, 900, 3, 901};
-        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size());
+        auto r = pc.reserve_inline_snap(fg2, 0, false, (int)fg2.size(), -1, est64);
         TEST_ASSERT(r.active());
         TEST_ASSERT(r.slot() == fu_slot);
         TEST_ASSERT(r.commit(fg2, 64, false));
