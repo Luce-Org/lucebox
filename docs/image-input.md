@@ -2,7 +2,8 @@
 
 The server accepts JPEG and PNG images through its OpenAI and Anthropic APIs
 when a model is started with its vision projector, `--mmproj <file>`. Without
-`--mmproj` nothing in the text serving path changes.
+`--mmproj` the text serving path stays as it is, and the model gets a note in
+place of an image.
 
 | Model | Decoder | Projector | Runs on |
 | --- | --- | --- | --- |
@@ -151,7 +152,10 @@ Only base64 JPEG and PNG data is supported. Remote URLs, file IDs, and images
 in other messages are rejected. Agents send a tool's result again with every
 later request, so an image there that the server cannot take is no error: the
 model reads the reason in its place, such as `[image omitted: images must be
-base64 JPEG or PNG data]`. A model without image input reads a note too.
+base64 JPEG or PNG data]`.
+
+A model without image input reads `[image omitted: no image input for this
+model]` in place of every image, in user messages and in tool results.
 
 By default a request carries at most 16 images, 16 MiB encoded each and 32 MiB
 combined. Pass `--max-request-images <N>` at startup to change the image count
