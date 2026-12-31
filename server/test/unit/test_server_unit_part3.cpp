@@ -235,6 +235,9 @@ static ParsedRequest resolve_qwen4exp_reasoning(const json & body) {
 }
 }  // namespace
 
+// Qwen3.8-Flash-Next's official template thinks by default (reasoning effort xhigh); an omitted thinking field must
+// keep it on, with the budget envelope active so the reply reserve applies. Explicit off still wins. Other Qwen
+// architectures keep the server's thinking-off default.
 TEST_CASE(ServerUnitFixture, test_qwen4exp_thinks_by_default) {
     const ParsedRequest by_default = resolve_qwen4exp_reasoning(json::object());
     TEST_ASSERT(by_default.thinking_enabled && by_default.thinking_opt_in);
@@ -249,6 +252,9 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_thinks_by_default) {
     TEST_ASSERT(!resolve_qwen_reasoning(json::object()).thinking_enabled);
 }
 
+// chat_template_kwargs.preserve_thinking is a tri-state Jinja-only toggle:
+// absent leaves req.preserve_thinking at -1 (template default applies), and
+// an explicit bool sets 0/1. It must not disturb thinking_enabled/opt_in.
 TEST_CASE(ServerUnitFixture, test_qwen4exp_preserve_thinking_kwarg) {
     const ParsedRequest absent = resolve_qwen4exp_reasoning(json::object());
     TEST_ASSERT(absent.preserve_thinking == -1);
@@ -261,6 +267,7 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_preserve_thinking_kwarg) {
     TEST_ASSERT(on.preserve_thinking == 1);
 }
 
+// Qwen3.8-Flash-Next's template knows low, medium and xhigh (its default); Lucebox's high, x-high and max map to xhigh.
 TEST_CASE(ServerUnitFixture, test_qwen4exp_template_effort_mapping) {
     TEST_ASSERT(qwen4exp_template_effort("") == "");
     TEST_ASSERT(qwen4exp_template_effort("low") == "low");
@@ -270,6 +277,8 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_template_effort_mapping) {
     TEST_ASSERT(qwen4exp_template_effort("max") == "xhigh");
 }
 
+// reasoning_effort="off" disables thinking only for codecs that advertise it (Qwen4);
+// Qwen3.8 and Qwen3.5 keep their existing fallback behavior.
 TEST_CASE(ServerUnitFixture, test_reasoning_effort_off_scoped_to_qwen4) {
     auto resolve_with = [](const char * arch, const char * codec, const json & body) {
         ServerConfig config = deepseek_reasoning_test_config();
@@ -291,6 +300,7 @@ TEST_CASE(ServerUnitFixture, test_reasoning_effort_off_scoped_to_qwen4) {
     TEST_ASSERT(q35.thinking_enabled && q35.thinking_opt_in && q35.reasoning_effort == "high");
 }
 
+// The Jinja path hands the reasoning effort to the template only when one is set (templates default it themselves).
 TEST_CASE(ServerUnitFixture, test_jinja_render_passes_reasoning_effort) {
     const std::string tmpl = "{% if reasoning_effort is defined %}{{ reasoning_effort }}{% else %}unset{% endif %}";
     const std::vector<ChatMessage> msgs = {{"user", "hi", ""}};
@@ -448,6 +458,9 @@ TEST_CASE(ServerUnitFixture, test_deepseek_reasoning_request_precedence_and_togg
     TEST_ASSERT(no_control.per_req_phase1_cap == -1);
 }
 
+// A max_tokens at or below the reply reserve still leaves room to think: the
+// reply takes half of it. The full reserve used to take all of it, so asking
+// for an effort with max_tokens 4096 (reserve 4096) gave no thinking.
 TEST_CASE(ServerUnitFixture, test_reply_reserve_leaves_room_to_think) {
     TEST_ASSERT(luce::common::reply_reserve_within(4096, 32768) == 4096);
     TEST_ASSERT(luce::common::reply_reserve_within(4096, 4096) == 2048);
@@ -916,6 +929,12 @@ TEST_CASE(ServerUnitFixture, test_draft_residency_dflash_auto_and_request_scoped
     TEST_ASSERT(action == DraftResidencyAction::KeepLoaded);
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// Jinja chat template
+// ═══════════════════════════════════════════════════════════════════════
+
+// The V4 encoder opens the assistant turn only after a user turn, so a
+// conversation with no user turn ends where its last message ends.
 TEST_CASE(ServerUnitFixture, test_deepseek4_render_system_only_gen_prompt) {
     std::vector<ChatMessage> msgs = {
         {"system", "sys only", ""},
@@ -956,6 +975,8 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_render_official_role_format) {
         "<role>ASSISTANT</role>\n<think></think>");
 }
 
+// Chat Completions' "developer" role is the system role: the instructions a
+// client sends under it reach the model, first in the conversation or later.
 TEST_CASE(ServerUnitFixture, test_builtin_templates_render_developer_as_system) {
     const std::string tools =
         R"([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}])";
@@ -1123,6 +1144,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_drops_tool_call_under_tool_choice_none
     TEST_ASSERT(bare.accumulated_text() == "Visible answer");
 }
 
+// Ling 3 routes in groups: a group scores the sum of its two strongest
+// experts, only the top groups stay, and the experts come from those.
 TEST_CASE(ServerUnitFixture, test_bailingmoe3_router_builds_group_mask) {
     ggml_init_params params{16 * 1024 * 1024, nullptr, false};
     ggml_context * ctx = ggml_init(params);
@@ -1164,6 +1187,8 @@ TEST_CASE(ServerUnitFixture, test_bailingmoe3_router_builds_group_mask) {
     ggml_free(ctx);
 }
 
+// The prefix cache budgets captures before they exist, so the Qwen estimate
+// must equal the buffer snapshot_target_cache() allocates at each length.
 TEST_CASE(ServerUnitFixture, test_qwen_snapshot_estimate_matches_saved_snapshot) {
     TargetWeights w;
     w.n_layer = 4;
@@ -1308,6 +1333,7 @@ TEST_CASE(ServerUnitFixture, test_drafter_sets_target_capture_layers) {
     }
 }
 
+// The target feature ring is as wide as the drafter's fc input.
 TEST_CASE(ServerUnitFixture, test_target_feature_ring_follows_drafter_capture_count) {
     TargetWeights w;
     w.n_layer = 4;
@@ -1450,6 +1476,8 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_mtp_profile_and_verify_restore) {
     TEST_ASSERT(!invariant(previous_invariant));
 }
 
+// Qwen4Exp QSA indexer pooling: block b is the mean of the r consecutive token keys r*b .. r*b+r-1
+// (reference modeling_qwen4_exp.py: block_token_indices.view(n, ratio) then mean over the ratio axis).
 TEST_CASE(ServerUnitFixture, test_qwen4exp_pool_blocks_averages_consecutive_tokens) {
     ggml_init_params ip{1 << 20, nullptr, false};
     ggml_context * c = ggml_init(ip);
@@ -1472,6 +1500,9 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_pool_blocks_averages_consecutive_toke
     ggml_free(c);
 }
 
+// The stable T=1 decode span is a function of kv_len alone that reproduces the spans token-by-token decode rebuilt
+// its graph with (((kv_len + 511) / 256) * 256 whenever kv_len outgrew the last one), so an MTP verify row attends
+// over exactly the span plain decode uses at that position.
 TEST_CASE(ServerUnitFixture, test_qwen4exp_stable_kv_span_matches_decode_rebuilds) {
     for (const int64_t max_ctx : {4096, 32768, 40000}) {
         for (const int64_t first : {1, 2, 100, 255, 256, 257, 511, 512, 513, 2000, 3999}) {
@@ -1508,6 +1539,8 @@ TEST_CASE(ServerUnitFixture, test_qwen4exp_ple_table_validation) {
     TEST_ASSERT(!qwen4exp_validate_ple_table(32, 2000, 32, offsets, {0, 500}, err));
 }
 
+// The Qwen report adds up the live cache and each snapshot from the buffers
+// snapshot_target_cache() actually allocates.
 TEST_CASE(ServerUnitFixture, test_qwen_memory_report_matches_buffers) {
     TargetWeights w;
     w.n_layer = 4;
@@ -1684,6 +1717,9 @@ TEST_CASE(ServerUnitFixture, test_normalize_responses_tool_followup_messages) {
     }
 }
 
+// Claude Code shape: tool_use blocks in the assistant turn, tool_result
+// blocks (any order, string or block content) plus reminder text in the
+// next user turn, then a system note.
 TEST_CASE(ServerUnitFixture, test_normalize_anthropic_tool_followup_messages) {
     ToolMemory tool_memory;
     const std::string raw =
@@ -1832,6 +1868,8 @@ TEST_CASE(ServerUnitFixture, test_normalize_openai_streamed_tool_calls) {
     TEST_ASSERT_MSG(rendered.find(raw) != std::string::npos, rendered);
 }
 
+// Equivalent histories exercise each API's distinct normalization branch.
+// Results deliberately arrive in the reverse order from the calls.
 namespace {
 static std::vector<std::pair<ApiFormat, json>> tool_history_inputs(
         const json & arguments, const std::string & second_id = "call_b") {
@@ -2238,6 +2276,10 @@ TEST_CASE(ServerUnitFixture, test_gemma_tool_turn_continuation_preserves_results
         }
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// Placement config tests
+// ═══════════════════════════════════════════════════════════════════════
 
 TEST_CASE(ServerUnitFixture, test_parse_target_device_list) {
     using B = PlacementBackend;
@@ -2688,6 +2730,7 @@ TEST_CASE(ServerUnitFixture, test_layer_split_backend_shutdown_is_idempotent) {
     TEST_ASSERT(raw->shutdown_calls == 1);
 }
 
+// Model switching: a backend that holds GPU 0 until released.
 namespace {
 struct ResidencyBackend : MockBackend {
     bool released = false;
@@ -2718,6 +2761,8 @@ struct ResidencyBackend : MockBackend {
 };
 }  // namespace
 
+// A queued release stops admission, runs in the blocking dequeue once nothing
+// runs, and the next request brings the model back before it is handed out.
 TEST_CASE(ServerUnitFixture, test_residency_release_then_request_reinstates) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2756,6 +2801,8 @@ TEST_CASE(ServerUnitFixture, test_residency_release_then_request_reinstates) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+// A model that cannot come back answers the waiting request instead of
+// running it on released GPUs.
 TEST_CASE(ServerUnitFixture, test_residency_failed_reinstate_answers_the_request) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2796,6 +2843,7 @@ TEST_CASE(ServerUnitFixture, test_residency_failed_reinstate_answers_the_request
     TEST_ASSERT(SchedulerTestHarness::residency_info(server)["last"]["reinstate"]["ok"] == false);
 }
 
+// A request with the wrong JSON types is answered 400 and changes nothing.
 TEST_CASE(ServerUnitFixture, test_residency_rejects_malformed_requests) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2825,6 +2873,7 @@ TEST_CASE(ServerUnitFixture, test_residency_rejects_malformed_requests) {
 }
 
 #endif  // #if !defined(_WIN32)  // socketpair()
+// A release of GPUs the model holds nothing on leaves it as it is.
 TEST_CASE(ServerUnitFixture, test_residency_release_of_other_gpus_changes_nothing) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2841,6 +2890,8 @@ TEST_CASE(ServerUnitFixture, test_residency_release_of_other_gpus_changes_nothin
     unlink(path.c_str());
 }
 
+// At shutdown, an operation the serving thread has started keeps its client
+// waiting until it finishes; one still queued gives up.
 namespace {
 struct GatedResidencyBackend : ResidencyBackend {
     std::atomic<bool> entered{false}, open{false};
@@ -2897,6 +2948,9 @@ TEST_CASE(ServerUnitFixture, test_residency_shutdown_waits_for_the_running_opera
     unlink(path.c_str());
 }
 
+// The default snapshot_detach feeds the disk writer; a pooled (KVFlash)
+// snapshot keeps its KV in a pager blob outside the exported ggml context, so
+// it must never be detached as if it were a full dense state.
 namespace {
 struct PooledRefBackend : MockBackend {
     ggml_context * ctx = nullptr;
@@ -2923,6 +2977,9 @@ TEST_CASE(ServerUnitFixture, test_default_snapshot_detach_refuses_pooled_snapsho
     ggml_free(backend.ctx);
 }
 
+// PFlash admission asks the server how much of a prompt a restore would skip.
+// The answer is the backend's: a KVFlash live session can cover more than the
+// snapshot the prefix cache holds, and the default trusts the snapshot.
 namespace {
 struct LiveSessionBackend : ShortInlineSnapshotBackend {
     int live_cut = 0;
@@ -2978,6 +3035,9 @@ TEST_CASE(ServerUnitFixture, test_ram_restorable_prefix_defers_to_the_backend) {
     TEST_ASSERT(SchedulerTestHarness::ram_restorable_prefix_tokens(server, prompt) == 3);
 }
 
+// Qwen saves at the chunk boundary at or before the requested cut. The entry
+// stays keyed at the requested cut so the next request treats that cut as
+// covered and deepens past it; only the disk/shutdown key uses the saved rows.
 TEST_CASE(ServerUnitFixture,
           test_inline_snapshot_finalization_keys_requested_cut) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -3017,6 +3077,8 @@ TEST_CASE(ServerUnitFixture,
     unlink(path.c_str());
 }
 
+// A new turn's snapshot supersedes the intermediate turns before it: the
+// server frees their payloads and keeps only the conversation head.
 TEST_CASE(ServerUnitFixture, test_inline_snapshot_finalization_prunes_chain) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3065,6 +3127,9 @@ TEST_CASE(ServerUnitFixture, test_inline_snapshot_finalization_prunes_chain) {
     unlink(path.c_str());
 }
 
+// The live state after generation covers the prompt and the decoded part
+// of the reply; it is saved only as far as the next request's rendering of
+// the turn agrees with it.
 namespace {
 struct LiveStateBackend : ShortInlineSnapshotBackend {
     int live_position = 0;
@@ -3213,10 +3278,17 @@ TEST_CASE(ServerUnitFixture, test_save_generated_turn_keys_live_state) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+// How a client talks to the server in send_thinking_tool_turn.
 namespace {
 enum class ToolTurnApi { chat, chat_stream, responses, anthropic };
 }  // namespace
 
+// A stateless agent's two requests to `server` over `api`: a thinking
+// tool-call turn, then the conversation with the call's result. `reply` sets
+// what the backend generates next. Returns the generated turn: by default
+// Qwen's, whose model closes its thinking with the </think> token followed by
+// the "\n\n" token, then calls a tool and ends its turn. `answer` is what the
+// model generates for the result, and `answered` gets the client's view of it.
 namespace {
 static std::vector<int32_t> send_thinking_tool_turn(
         HttpServer & server, const Tokenizer & tokenizer,
@@ -3348,6 +3420,8 @@ static std::vector<int32_t> send_thinking_tool_turn(
 }
 }  // namespace
 
+// Where `next` stops following `prompt` + `generated`; empty when it extends
+// them.
 namespace {
 static std::string generated_turn_gap(
         const Tokenizer & tokenizer, std::vector<int32_t> turn,
@@ -3363,6 +3437,10 @@ static std::string generated_turn_gap(
 }
 }  // namespace
 
+// A stateless agent sends the thinking tool-call turn back with its tool
+// result. The next prompt must hold the turn exactly as generated (previous
+// prompt + generated tokens), and the server's checkpoint of the generated
+// turn must serve it, so only the tool result is prefilled.
 TEST_CASE(ServerUnitFixture, test_thinking_tool_turn_replays_as_generated) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3391,6 +3469,8 @@ TEST_CASE(ServerUnitFixture, test_thinking_tool_turn_replays_as_generated) {
                     std::to_string(turn));
 }
 
+// Under continuous batching too, the thinking tool-call turn comes back on the
+// next request exactly as generated: streamed or not, and over every API.
 TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_generated) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3430,6 +3510,9 @@ TEST_CASE(ServerUnitFixture, test_concurrent_thinking_tool_turn_replays_as_gener
 }
 
 #endif  // #if !defined(_WIN32)  // socketpair()
+// ── Chat codec ─────────────────────────────────────────────────────────────
+// What the golden corpus (below) does not cover: control-token text in a
+// message, image markers, late system messages, replayed turns, rejections.
 TEST_CASE(ServerUnitFixture, test_chat_codec_qwen38_pieces) {
     std::string bytes;
     for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
@@ -3526,6 +3609,11 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_qwen38_pieces) {
 
 #if defined(LUCE_CHAT_GOLDEN_DIR)
 #if !defined(_WIN32)  // socketpair()
+// Qwen3.8 27B, Qwen3.8-Flash-Next and Qwen3.6 27B against their official templates over
+// cases.json, on each prompt path: the codec and the Jinja engine with the official template
+// (--chat-template-file). known_divergences.json lists them as
+// <model>/<path>. Set LUCE_CHAT_GOLDEN_QWEN38_GGUF to a Qwen3.8 GGUF to compare token IDs as
+// well; its vocabulary is Qwen3.6's with seven audio tokens added, so it checks Qwen3.6's too.
 TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38) {
     ChatGoldenTokenizer tok("LUCE_CHAT_GOLDEN_QWEN38_GGUF", kQwenControlTokens, kQwenUserDefinedTokens);
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
@@ -3584,6 +3672,8 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38) {
     TEST_ASSERT_MSG(failures.empty(), "\n" + failures);
 }
 
+// A call the model writes in the template's format comes back with its arguments in the
+// model's order (the heuristic parser sorts them), so the client's echo renders as generated.
 TEST_CASE(ServerUnitFixture, test_chat_codec_reply_keeps_argument_order) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
@@ -3610,6 +3700,8 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_reply_keeps_argument_order) {
     }
 }
 
+// Turn memory: a turn the client sends back unchanged is the turn the model generated, token
+// for token, where the template would spell it differently; any edit is a miss.
 TEST_CASE(ServerUnitFixture, test_chat_codec_turn_memory) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
@@ -3688,6 +3780,8 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_turn_memory) {
     TEST_ASSERT(tok.tokenizer.decode(edited).find("<think>\n\n</think>\n\n<tool_call>") != std::string::npos);
 }
 
+// PFlash maps messages to tokens by rendering a placeholder per message. Both codecs trim as
+// Python does (\x1c-\x1f are whitespace there), so the placeholder must survive that.
 TEST_CASE(ServerUnitFixture, test_chat_codec_keeps_pflash_placeholders) {
     for (const char * name : {"qwen3.8", "deepseek4.1"}) {
         const auto codec = make_chat_codec(name);
@@ -3706,6 +3800,8 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_keeps_pflash_placeholders) {
     }
 }
 
+// tool_choice "required" with the deepseek4.1 codec: the grammar lets the reply open a call only
+// in DSML (after "\n\n", as the encoder writes it), and the call reads back.
 TEST_CASE(ServerUnitFixture, test_chat_codec_forced_call_grammar_deepseek41) {
     ChatGoldenTokenizer tok("", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
                             {"<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜"});
@@ -3756,6 +3852,10 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_forced_call_grammar_deepseek41) {
     TEST_ASSERT(message["tool_calls"][0]["function"]["arguments"] == "{\"path\":\"/a\"}");
 }
 
+// An agent on Gemma 4, over every API: the call reaches the client, the turn comes back as
+// generated, so that its checkpoint serves it, and the reply to the tool result is split into
+// thinking and text. The prompt leaves the thinking channel open after a result, so that reply
+// has no opening marker.
 TEST_CASE(ServerUnitFixture, test_gemma_tool_loop_reaches_client) {
     ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
     const std::vector<int32_t> call = tok.tokenizer.encode(

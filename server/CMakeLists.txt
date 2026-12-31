@@ -2875,9 +2875,6 @@ if(LUCE_TESTS)
                     -DCTEST_FILE=${_server_unit_ctest_generated}
                     -DTEST_PREFIX=test_server_unit.
                     -DTEST_LABELS=cpu
-                    -DTEST_BATCH_COUNT=24
-                    -DTEST_BATCH_PREFIX=server_unit_batch.
-                    -DTEST_BATCH_LABELS=cpu-batch
                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/DiscoverCppUnitTests.cmake
                 VERBATIM
                 COMMENT "Discovering CppUnitTestFramework tests for test_server_unit")
@@ -3564,28 +3561,23 @@ if(LUCE_TESTS)
         if(NOT _luce_cpu_test_jobs OR _luce_cpu_test_jobs LESS 1)
             set(_luce_cpu_test_jobs 4)
         endif()
-        set(_luce_check_cpu_script "${CMAKE_CURRENT_BINARY_DIR}/run_check_cpu.cmake")
-        file(WRITE "${_luce_check_cpu_script}"
-            "if(DEFINED ENV{CTEST_PARALLEL_LEVEL} AND NOT \"\$ENV{CTEST_PARALLEL_LEVEL}\" STREQUAL \"\")\n"
-            "    set(_parallel_args \"\")\n"
-            "else()\n"
-            "    set(_parallel_args --parallel \"${_luce_cpu_test_jobs}\")\n"
-            "endif()\n"
-            "execute_process(\n"
-            "    COMMAND \"${CMAKE_CTEST_COMMAND}\" --output-on-failure \${_parallel_args} -L \"^(cpu|cpu-batch)\$\" -E \"^test_server_unit\\\\.\" --no-tests=error\n"
-            "    WORKING_DIRECTORY \"${CMAKE_CURRENT_BINARY_DIR}\"\n"
-            "    RESULT_VARIABLE _rc\n"
-            ")\n"
-            "if(NOT _rc EQUAL 0)\n"
-            "    message(FATAL_ERROR \"ctest failed with exit code \${_rc}\")\n"
-            "endif()\n"
-        )
+        set(_luce_check_cpu_server_arg)
+        if(TARGET test_server_unit AND NOT CMAKE_CROSSCOMPILING)
+            set(_luce_check_cpu_server_arg
+                -DSERVER_UNIT_EXECUTABLE=$<TARGET_FILE:test_server_unit>
+                -DSERVER_UNIT_BATCH_COUNT=24)
+        endif()
         add_custom_target(check-cpu
-            COMMAND ${CMAKE_COMMAND} -P "${_luce_check_cpu_script}"
+            COMMAND ${CMAKE_COMMAND}
+                -DCTEST_EXECUTABLE=${CMAKE_CTEST_COMMAND}
+                -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                -DDEFAULT_JOBS=${_luce_cpu_test_jobs}
+                ${_luce_check_cpu_server_arg}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunCheckCpu.cmake
             COMMENT "Building and running the CPU-only unit subset"
             USES_TERMINAL)
         add_dependencies(check-cpu ${_luce_cpu_test_targets})
-        unset(_luce_check_cpu_script)
+        unset(_luce_check_cpu_server_arg)
         unset(_luce_cpu_test_jobs)
     endif()
     unset(_luce_cpu_test_targets)

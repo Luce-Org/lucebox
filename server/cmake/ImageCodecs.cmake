@@ -39,9 +39,15 @@ set(_luce_jpeg_cmake_args
     -DWITH_SIMD=OFF
     -DWITH_TURBOJPEG=OFF)
 if(WIN32)
-    # Match CMake's default MultiThreadedDLL (/MD) runtime used by luce_server
-    # instead of libjpeg-turbo's default static /MT runtime.
-    list(APPEND _luce_jpeg_cmake_args -DWITH_CRT_DLL=ON)
+    # Match the parent MSVC runtime library: default to MultiThreadedDLL (/MD)
+    # unless CMAKE_MSVC_RUNTIME_LIBRARY explicitly selects static /MT (not DLL).
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY
+       AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL ""
+       AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+        list(APPEND _luce_jpeg_cmake_args -DWITH_CRT_DLL=OFF)
+    else()
+        list(APPEND _luce_jpeg_cmake_args -DWITH_CRT_DLL=ON)
+    endif()
 endif()
 if(CMAKE_C_COMPILER_LAUNCHER)
     list(APPEND _luce_jpeg_cmake_args

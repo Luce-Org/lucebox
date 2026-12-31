@@ -373,6 +373,8 @@ TEST_CASE(ServerUnitFixture, test_unified_distinct_tokenizers_keep_lines_whole) 
     TEST_ASSERT(content.find("item 33 value kiwikiwikiwikiwi\n") != std::string::npos);
 }
 
+// PFlash on the concurrent scheduler. The engine counts the steps that ran
+// while the drafter scored.
 namespace {
 class PflashStageEngine final : public BatchEngine {
 public:
@@ -466,6 +468,9 @@ struct PflashStageRun {
 };
 }  // namespace
 
+// Long prompts (PFlash) and short chats (served as they are) on a 2-slot
+// engine; a chat starts first and the long prompts arrive while it decodes.
+// Routed long prompts report their admission to a model router.
 namespace {
 static PflashStageRun run_pflash_stage_case(int chats, int long_prompts,
                                             bool routed = false) {
@@ -549,6 +554,8 @@ static PflashStageRun run_pflash_stage_case(int chats, int long_prompts,
 }
 }  // namespace
 
+// A long prompt on an idle server is scored, then served compressed; its
+// usage counts the prompt the client sent.
 TEST_CASE(ServerUnitFixture, test_scheduler_pflash_serves_a_long_prompt_on_an_idle_server) {
     const auto run = run_pflash_stage_case(/*chats=*/0, /*long_prompts=*/1);
     TEST_ASSERT(run.done);
@@ -559,6 +566,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_pflash_serves_a_long_prompt_on_an_id
     TEST_ASSERT(run.usage_prompt_tokens[0] == run.raw_tokens);
 }
 
+// The chat already decoding keeps its slot stepping while the drafter
+// scores the long prompt beside it.
 TEST_CASE(ServerUnitFixture, test_scheduler_pflash_decodes_while_the_drafter_scores) {
     const auto run = run_pflash_stage_case(/*chats=*/1, /*long_prompts=*/1);
     TEST_ASSERT(run.done);
@@ -568,6 +577,9 @@ TEST_CASE(ServerUnitFixture, test_scheduler_pflash_decodes_while_the_drafter_sco
     TEST_ASSERT(run.admitted_sizes[1] < run.raw_tokens);
 }
 
+// Two long prompts that arrive together are both served compressed. They are
+// the same prompt: the second repeats the first's view when that view is
+// stored before it is prepared, without a drafter pass of its own.
 TEST_CASE(ServerUnitFixture, test_scheduler_pflash_serves_two_long_prompts) {
     const auto run = run_pflash_stage_case(/*chats=*/0, /*long_prompts=*/2);
     TEST_ASSERT(run.done);
@@ -577,6 +589,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_pflash_serves_two_long_prompts) {
     TEST_ASSERT(run.admitted_sizes[1] < run.raw_tokens);
 }
 
+// A routed long prompt is scored too, and served by the model that scored it.
 TEST_CASE(ServerUnitFixture, test_scheduler_pflash_compresses_a_routed_prompt) {
     const auto run = run_pflash_stage_case(/*chats=*/0, /*long_prompts=*/1,
                                            /*routed=*/true);
@@ -589,6 +602,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_pflash_compresses_a_routed_prompt) {
     TEST_ASSERT(run.usage_prompt_tokens[0] == run.raw_tokens);
 }
 
+// Each thread reads the error its own failing call set: the PFlash thread
+// scores beside the scheduler, and neither may see, or free, the other's.
 TEST_CASE(ServerUnitFixture, test_last_error_is_per_thread) {
     luce::common::set_last_error("scheduler error");
     std::string seen_by_other;
@@ -600,6 +615,11 @@ TEST_CASE(ServerUnitFixture, test_last_error_is_per_thread) {
     TEST_ASSERT(seen_by_other == "drafter error");
     TEST_ASSERT(std::string(luce_last_error()) == "scheduler error");
 }
+
+// ---------------------------------------------------------------------------
+// Undeclared-tool recovery: the emitter reports a buffered call that produced
+// no callable call, and the tool-check note names the tools that do exist.
+// ---------------------------------------------------------------------------
 
 TEST_CASE(ServerUnitFixture, test_emitter_flags_dropped_undeclared_tool_call) {
     const json tools = shell_tools();
@@ -1140,6 +1160,9 @@ TEST_CASE(ServerUnitFixture, test_serial_stop_sequence_ends_decode_before_cap) {
 }
 
 #endif  // #if !defined(_WIN32)
+// /v1/chat/completions with stream=true, tools, and tool_checks enabled
+// streams delta.reasoning_content live BEFORE the check gate completes, while
+// holding post-</think> content and tool_calls until the check passes.
 TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_single_pass_live_reasoning) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     Tokenizer & t = tok.tokenizer;
@@ -1320,6 +1343,8 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_single_pass_live_reasoni
     TEST_ASSERT(usage_reasoning_tokens > 0);
 }
 
+// Multi-pass tool_checks (empty-reply redraw, dropped-call retry, final check)
+// continues streaming reasoning_content live across passes and releases only final checked output.
 TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_multipass_continues_live_reasoning) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     Tokenizer & t = tok.tokenizer;
@@ -1555,6 +1580,7 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_undeclared_tool_recovery_names_too
     }
 }
 
+// Thinking-only / unclosed <think> turn hitting max_tokens under tool_checks.
 TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_thinking_only_unclosed_think) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     Tokenizer & t = tok.tokenizer;
@@ -1617,6 +1643,7 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_thinking_only_unclosed_t
     TEST_ASSERT(close_kind == "open");
 }
 
+// Routed inner request returning RoutingAdmission::busy must write 0 bytes to outer fd.
 TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_routed_busy_writes_zero_bytes) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     auto owner = std::make_unique<ScriptedReplyBackend>();
@@ -1656,6 +1683,7 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_streaming_routed_busy_writes_zero_
     TEST_ASSERT_MSG(wire.empty(), wire);
 }
 
+// Non-streaming /v1/responses reasoning output item and output_tokens_details.
 TEST_CASE(ServerUnitFixture, test_responses_non_streaming_reasoning_item) {
     const std::vector<ToolCall> calls = {{"call_1", "ls", R"({"path":"."})"}};
     const json with_reasoning = responses_output_items("msg_1", "Done.", calls, "Plan first.", "rs_fixed");
@@ -1700,6 +1728,8 @@ TEST_CASE(ServerUnitFixture, test_responses_non_streaming_reasoning_item) {
     TEST_ASSERT(body["usage"]["output_tokens_details"]["reasoning_tokens"] == 4);
 }
 
+// Streaming /v1/responses reasoning lifecycle, ordering, <think> re-entry,
+// stop-sequence REASONING flush, and response.completed.response.output alignment.
 TEST_CASE(ServerUnitFixture, test_responses_streaming_reasoning_lifecycle_and_reentry) {
     {
         SseEmitter em(ApiFormat::RESPONSES, "resp_stream_r", "test-model", 10,
@@ -1794,6 +1824,8 @@ TEST_CASE(ServerUnitFixture, test_responses_streaming_reasoning_lifecycle_and_re
     }
 }
 
+// Multi-turn replay via normalize_chat_messages attaches non-empty reasoning items
+// while still skipping empty reasoning items.
 TEST_CASE(ServerUnitFixture, test_normalize_responses_replays_non_empty_reasoning_and_skips_empty) {
     ToolMemory memory;
     const json input = json::array({
@@ -1818,6 +1850,8 @@ TEST_CASE(ServerUnitFixture, test_normalize_responses_replays_non_empty_reasonin
     TEST_ASSERT(chat[3].role == "user" && chat[3].content == "next");
 }
 
+// Exact streaming vs non-streaming parity for finish_details and reasoning_tokens
+// across /v1/chat/completions, /v1/responses, and /v1/messages.
 TEST_CASE(ServerUnitFixture, test_streaming_vs_non_streaming_metadata_parity) {
     const std::string tok_path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1952,6 +1986,8 @@ TEST_CASE(ServerUnitFixture, test_streaming_vs_non_streaming_metadata_parity) {
     }
 }
 
+// Incremental tool-call argument streaming across OPENAI_CHAT, ANTHROPIC, RESPONSES
+// for Qwen XML, DeepSeek DSML, Laguna, Inkling 2 (including zero-arg), multi-call, and typed params.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_args_qwen_dsml_laguna_inkling) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2121,6 +2157,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_args_qwen_dsml_laguna
     }
 }
 
+// Safety fallbacks: tool_choice="none", tool_from_reasoning_, undeclared tools,
+// QuotedCall containing <function=, and cut-off call after header opened.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_safety_fallbacks) {
     const json tools = weather_tools();
 
@@ -2198,6 +2236,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_safety_fallbacks) {
     }
 }
 
+// Qwen <tool_call><function=NAME> split across tokens must stream
+// arguments incrementally rather than re-entering wrapped HEADER and falling back to TOOL_BUFFER.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_split_qwen_function_header) {
     const json tools = weather_tools();
     SseEmitter em(ApiFormat::OPENAI_CHAT, "req_split_hdr", "test-model", 10, tools, nullptr);
@@ -2214,6 +2254,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_split_qwen_function_h
     TEST_ASSERT(em.tool_calls().size() == 1);
 }
 
+// Batched Qwen calls where </tool_call> is omitted between </function> and the
+// next <tool_call> must still terminate call 1 cleanly and stream both calls.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_qwen_missing_tool_call_close_between_batched_calls) {
     const json tools = weather_tools();
     SseEmitter em(ApiFormat::OPENAI_CHAT, "req_qwen_missing_close", "test-model", 10, tools, nullptr);
@@ -2233,6 +2275,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_qwen_missing_tool_call_clo
     }
 }
 
+// With token-boundary thinking (Qwen4), an unclosed tool tag quoted inside
+// <think> must not hide the real </think> boundary token from emit_finish().
 TEST_CASE(ServerUnitFixture, test_emitter_think_close_token_recovers_after_unclosed_tool_tag_in_reasoning) {
     const auto codec = make_chat_codec("qwen4");
     TEST_ASSERT(codec != nullptr);
@@ -2310,6 +2354,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_think_close_token_recovers_after_unclo
     }
 }
 
+// DeepSeek DSML token ending right after "<｜DSML｜ " must set
+// prefix_wait=true in match_dsml_prefix() rather than falling back to TOOL_BUFFER.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_dsml_space_boundary) {
     const json tools = weather_tools();
     SseEmitter em(ApiFormat::OPENAI_CHAT, "req_dsml_sp", "test-model", 10, tools, nullptr);
@@ -2327,6 +2373,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_dsml_space_boundary) 
     TEST_ASSERT(em.tool_calls().size() == 1);
 }
 
+// Unclosed <function= inside a string parameter value (e.g., echo "<function=fake>")
+// must parse cleanly like parse_tool_calls() rather than leaving inc_quote_depth_ > 0 and dropping the call.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_quoted_unclosed_function_tag) {
     const json tools = weather_tools();
     const std::string xml =
@@ -2345,6 +2393,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_quoted_unclosed_funct
     TEST_ASSERT(json::parse(em.tool_calls()[0].arguments)["command"] == "echo \"<function=fake>\"");
 }
 
+// Multi-byte UTF-8 holdback boundary inside PARAM_STR must not
+// slice mid-codepoint (causing nlohmann::json UTF-8 errors) across any format or API.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_utf8_holdback_boundaries) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2405,6 +2455,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_tool_utf8_holdback_boundar
     }
 }
 
+// DSML <｜DSML｜ invoke> with JSON object body (and mixed/split invokes)
+// must fall back cleanly rather than dropping the call, matching parse_tool_calls().
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_dsml_json_object_body) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2465,6 +2517,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_dsml_json_object_body) {
     TEST_ASSERT(json::parse(em.tool_calls()[1].arguments) == json::object());
 }
 
+// PARAM_QUOTED_HOLD handles bare Qwen and wrapped Laguna values
+// containing unclosed call openers without swallowing trailing prose or close tags.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_quoted_hold_bare_qwen_and_wrapped_laguna) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2514,6 +2568,9 @@ TEST_CASE(ServerUnitFixture, test_emitter_incremental_quoted_hold_bare_qwen_and_
     }
 }
 
+// parse_tool_calls() parity edge cases:
+// (a) wrapped Qwen missing </function>; (b) two <function=...> inside one <tool_call>...</tool_call>;
+// (c) DSML parameter with omitted string attribute and surrounding whitespace.
 TEST_CASE(ServerUnitFixture, test_emitter_parse_tool_calls_parity_edge_cases) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2577,6 +2634,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_parse_tool_calls_parity_edge_cases) {
     }
 }
 
+// Skipped undeclared DSML invoke (with its parameters) amidst declared invokes
+// must neither emit the undeclared call/parameters nor disrupt subsequent declared invokes.
 TEST_CASE(ServerUnitFixture, test_emitter_incremental_dsml_skips_undeclared_parameter) {
     const json tools = json::array({
         {{"type", "function"}, {"function", {
@@ -2822,6 +2881,10 @@ TEST_CASE(ServerUnitFixture, test_responses_sdk_and_finish_details_edge_cases) {
 }
 
 #if !defined(_WIN32)  // socketpair(), close(), unlink()
+// Prefix-leader disconnect handoff: when a prefilling slot disconnects while
+// another request is waiting on its in-flight shared-prefix capture, the
+// scheduler finishes the capture as an orphaned leader so the waiter restores
+// the newly committed checkpoint instead of restarting prefill from scratch.
 TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2984,6 +3047,8 @@ TEST_CASE(ServerUnitFixture, test_prefix_leader_disconnect_handoff_serves_waiter
 }
 
 #endif  // #if !defined(_WIN32)  // socketpair(), close(), unlink()
+// The prefix-aware queue's score: the longest resident entry that is a strict
+// prefix of the prompt; a state-only entry without its KV does not count.
 TEST_CASE(ServerUnitFixture, test_fast_cached_prefix_len_scores_restorable_strict_prefix) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3009,6 +3074,9 @@ TEST_CASE(ServerUnitFixture, test_fast_cached_prefix_len_scores_restorable_stric
     unlink(path.c_str());
 }
 
+// A queued job whose cached prefix beats the head's by min_gain tokens goes
+// first, the head is passed over at most max_skips times, and taking the tail
+// keeps the queue linked.
 TEST_CASE(ServerUnitFixture, test_prefix_aware_dequeue_promotes_warm_job_with_bounded_skips) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3036,6 +3104,8 @@ TEST_CASE(ServerUnitFixture, test_prefix_aware_dequeue_promotes_warm_job_with_bo
 }
 
 #if !defined(_WIN32)
+// A warm-prefix promotion that returns busy must return to its original queue
+// slot and let the FIFO head admit instead of stalling the head behind `deferred`.
 TEST_CASE(ServerUnitFixture, test_busy_prefix_promotion_falls_back_to_fifo_head) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3241,6 +3311,9 @@ TEST_CASE(ServerUnitFixture, test_busy_prefix_promotion_falls_back_to_fifo_head)
     TEST_ASSERT(backend.engine.admitted_lens[2] == 1000);
 }
 
+// When a clean mixed prefill+decode step fails with multiple prefills, the
+// scheduler narrows mixed prefill concurrency so each slice can succeed alone
+// instead of failing both after 3 sheds.
 TEST_CASE(ServerUnitFixture, test_clean_mixed_step_failure_shrinks_prefill_batch_before_failing) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3393,6 +3466,9 @@ TEST_CASE(ServerUnitFixture, test_clean_mixed_step_failure_shrinks_prefill_batch
     TEST_ASSERT(backend.engine.multi_prefill_sheds >= 1);
 }
 
+// #1104 shared scheduler behavior: leader-SRPT prefill ordering prioritizes a
+// prefix leader with waiting followers first, then shorter remaining prompts
+// ahead of longer ones.
 TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_and_shorter_remaining) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3586,6 +3662,9 @@ TEST_CASE(ServerUnitFixture, test_leader_srpt_prefill_order_prioritizes_leader_a
     TEST_ASSERT(s.size() >= 4 && s[0] == 0 && s[1] == 0 && s[2] == 0);
 }
 
+// #1104 shared scheduler behavior: once an intermediate prefill chunk saves a
+// prefix capture, the scheduler calls KvCache::plan_followup_capture() and
+// BatchEngine::arm_followup_capture() for deeper turn boundaries.
 TEST_CASE(ServerUnitFixture, test_arm_followup_capture_arms_deep_capture_after_first_capture) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;

@@ -1,6 +1,7 @@
 // Unit tests for server components (shard 1/8) — no GPU, no model files required.
 #include "test_server_unit_common.hpp"
 
+// Device ordinals must not wrap when matching routing priority to placement.
 TEST_CASE(ServerUnitFixture, test_placement_device_rejects_gpu_index_overflow) {
     DevicePlacement device;
     TEST_ASSERT(parse_placement_device("hip:0", device));
@@ -13,6 +14,8 @@ TEST_CASE(ServerUnitFixture, test_placement_device_rejects_gpu_index_overflow) {
     TEST_ASSERT(!parse_placement_device_list("hip:0,hip:4294967296", device));
 }
 
+// --target-device auto sizes the KV cache from the GGUF header for the
+// Qwen3.5/3.6 hybrids: only full-attention layers, excluding NextN blocks.
 TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_layers) {
     auto write = [](const char * arch, const char * name) {
         gguf_context * g = gguf_init_empty();
@@ -236,6 +239,8 @@ TEST_CASE(ServerUnitFixture, test_gguf_kv_cache_bytes_counts_full_attention_laye
     }
 }
 
+// gguf_model_memory separates dense vs routed-expert GPU-resident bytes across
+// split shards and excludes host-only PLE / Engram / token embedding tables.
 TEST_CASE(ServerUnitFixture, test_gguf_model_memory_splits_dense_and_experts) {
     auto add_f32_tensor = [](ggml_context * ctx, gguf_context * g, const char * name, int64_t ne0, int64_t ne1) {
         ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
@@ -428,6 +433,9 @@ TEST_CASE(ServerUnitFixture, test_api_format_names_are_total) {
     CHECK(std::string(api_format_name(ApiFormat::COMPLETIONS)) == "completions");
 }
 
+// Claude Code sends its environment as a system message after the user's
+// first one; a template that takes a system message only first gets it as a
+// user turn in place, and one that takes it anywhere keeps it.
 TEST_CASE(ServerUnitFixture, test_template_gets_late_system_message_as_user_turn) {
     const std::string strict =
         "{%- for m in messages -%}"
@@ -585,6 +593,9 @@ TEST_CASE(ServerUnitFixture, test_pflash_bounded_mapping_stays_inside_content_st
     TEST_ASSERT(bounded.end - bounded.tokens == 5);
 }
 
+// BPE joins the adjacent pair with the lowest merge rank, the leftmost one
+// first among equals, until no listed pair is left. The encoder has to give
+// exactly that for every input, however it finds the pair.
 TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_merges_lowest_rank_leftmost_first) {
     // Ranks chosen so merges compete: "b c" outranks "a b" inside "a b c",
     // and "aa a" and "a aa" overlap in a run of a.
@@ -646,6 +657,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_merges_lowest_rank_leftmost_firs
     }
 }
 
+// One piece has no length limit: a line of base64, a sequence of bases or a
+// ruler of dashes is a single run for the pre-tokenizer. Rescanning the
+// piece after each merge made that quadratic, minutes for 100 KB.
 TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_long_piece_is_not_quadratic) {
     const std::string path = write_pflash_bpe_tokenizer_fixture(
         {"aa", "aaaa", "aaaaaaaa", "ac", "gt", "acgt"}, "acgt",
@@ -671,6 +685,8 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_bpe_long_piece_is_not_quadratic) {
                     "encoding one 400 KB piece took over a minute");
 }
 
+// \s*[\r\n]+ backtracks to the last newline of a whitespace run, so HF splits
+// "a\n \nb" as a | \n \n | b. The engine used to split it as a | \n | " \n" | b.
 TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline) {
     const std::string a = "a\n \nb", x = "x \t\n  \n y";
     const std::string path = write_pflash_bpe_tokenizer_fixture(
@@ -683,6 +699,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_whitespace_run_ends_at_last_newline)
     TEST_ASSERT(tok.decode(tok.encode(x)) == x);
 }
 
+// \p{L}, \p{M} and \p{N} are the whole Unicode categories. The engine used short
+// range lists and cut Vietnamese and Thai words at the letters they left out.
+// Qwen2's pattern has no \p{M}, so there a mark still ends the word.
 TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
     const std::string viet = "Tiếng Việt", thai = "เก่าไม่", arabic = "حالك؟", bengali = "বাংলা";
     const std::vector<std::string> vocab = {
@@ -716,6 +735,10 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_splits_words_by_unicode_category) {
     }
 }
 
+// DeepSeek V3/V4 (`deepseek-v3`, `joyai-llm` pre) isolates \p{N}{1,3} and
+// [一-龥぀-ゟ゠-ヿ]+ before its main split, so a whitespace run in front of a
+// number or CJK text ends its segment and stays one piece: HF splits "a  1" as
+// a | "  " | 1. The engine split it as Qwen does: a | " " | " " | 1.
 TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
     const std::string text = "a  1\t\t42  中文x 12345 10² ①②③④";
     for (const char * pre : {"joyai-llm", "deepseek-v3", "qwen35"}) {
@@ -751,6 +774,9 @@ TEST_CASE(ServerUnitFixture, test_tokenizer_deepseek_isolates_digits_and_cjk) {
     }
 }
 
+// A SentencePiece vocabulary (Gemma 4's) writes a character it has no token for as
+// <0xNN> tokens, one per UTF-8 byte, as Hugging Face's byte_fallback does: "a b"
+// (no-break space) is a | <0xC2> | <0xA0> | b. The engine wrote the first byte only.
 TEST_CASE(ServerUnitFixture, test_tokenizer_sentencepiece_byte_fallback_writes_every_byte) {
     std::vector<std::string> tokens = {"<pad>", "<eos>", "<bos>", "a", "b", "\xE2\x96\x81",
                                        "▁❤\uFE0F", "❤\uFE0F❤\uFE0F", "a\u0301"};
@@ -840,6 +866,8 @@ TEST_CASE(ServerUnitFixture, test_generated_angle_brackets_preserve_normal_vocab
     TEST_ASSERT(stream.accumulated_text() == "<div>a");
 }
 
+// `<>`, `<?>` and `<()>` are single tokens in the Qwen, Muse, Laguna and NemoChonk
+// vocabularies: without them a file a coding agent writes is another program.
 TEST_CASE(ServerUnitFixture, test_generated_tool_call_arguments_keep_bracketed_operators) {
     std::string bytes = "\n";
     for (char c = ' '; c <= '~'; ++c) bytes += c;
@@ -1088,6 +1116,8 @@ TEST_CASE(ServerUnitFixture, test_codec_layout_marks_messages_and_tools) {
     TEST_ASSERT(ds.tools.valid() && ds.tools.end == ds.messages[0].turn.begin);
 }
 
+// Remembers `turn` as message `index` generated after the messages before it,
+// as the server does after a generation: keyed by that prompt's context.
 namespace {
 static void remember_turn(TurnMemory & memory, const std::string & codec_name, ChatCodecInput input,
                           size_t index, TurnMemory::Turn turn) {
@@ -1107,6 +1137,8 @@ static void remember_turn(TurnMemory & memory, const std::string & codec_name, C
 }
 }  // namespace
 
+// Two remembered turns with the same text but different tokens (which
+// "</think>" is the token) make different prompts for the turns after them.
 TEST_CASE(ServerUnitFixture, test_turn_memory_key_holds_remembered_tokens) {
     std::vector<ChatMessage> messages = {{"user", "q"}, {"assistant", "Done."}, {"user", "next"}};
     ChatCodecInput input;
@@ -1133,6 +1165,8 @@ TEST_CASE(ServerUnitFixture, test_turn_memory_key_holds_remembered_tokens) {
     TEST_ASSERT(contexts[0] != contexts[1]);
 }
 
+// A remembered turn stands in the prompt as generated; its content span is the
+// client's content in it, not its reasoning, calls or role line.
 TEST_CASE(ServerUnitFixture, test_codec_layout_content_span_of_a_remembered_turn) {
     struct Case { const char * codec; std::string generated; };
     for (const Case & c : {Case{"qwen3.8", "assistant\n<think>\nPlan answer.\n</think>\n\nAnswer."},
@@ -1190,6 +1224,9 @@ TEST_CASE(ServerUnitFixture, test_codec_layout_content_span_of_a_remembered_turn
     TEST_ASSERT_MSG(span_text(prompt, prompt.messages[1].content) == "Checking.", prompt.text());
 }
 
+// Turn memory gives a turn back only after the prompt it was generated from:
+// another conversation with the same assistant turn, or this one edited before
+// the turn, renders the turn as sent and never sees its reasoning.
 TEST_CASE(ServerUnitFixture, test_turn_memory_is_scoped_to_its_conversation) {
     for (const char * name : {"qwen3.8", "qwen3.5", "deepseek4.1", "deepseek4"}) {
         const bool qwen = std::string(name).rfind("qwen", 0) == 0;
@@ -1261,6 +1298,8 @@ TEST_CASE(ServerUnitFixture, test_turn_memory_is_scoped_to_its_conversation) {
     }
 }
 
+// A final assistant message (prefill) is closed and the generation opens a new
+// assistant turn, on DeepSeek as on Qwen.
 TEST_CASE(ServerUnitFixture, test_codec_opens_a_turn_after_a_final_assistant) {
     const std::vector<ChatMessage> messages{{"user", "Hi", ""}, {"assistant", "Partial", ""}};
     const auto ends_with = [](const std::string & text, const std::string & suffix) {
@@ -1294,6 +1333,8 @@ TEST_CASE(ServerUnitFixture, test_sha256_takes_empty_updates) {
     TEST_ASSERT(hash.hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
 
+// Responses items with no form in the template (a replayed reasoning item, an
+// item reference) are left out, not read as empty user messages.
 TEST_CASE(ServerUnitFixture, test_normalize_responses_skips_other_items) {
     ToolMemory tool_memory;
     const json input = json::array({
@@ -1312,6 +1353,8 @@ TEST_CASE(ServerUnitFixture, test_normalize_responses_skips_other_items) {
     }
 }
 
+// Anthropic thinking blocks are the turn's reasoning as the client sent it, so
+// an edit to them counts; tool_use input keeps the client's key order.
 TEST_CASE(ServerUnitFixture, test_normalize_anthropic_thinking_and_input_order) {
     ToolMemory tool_memory;
     const std::string body = R"({"messages":[
@@ -1461,6 +1504,8 @@ TEST_CASE(ServerUnitFixture, test_pflash_tail_query_window) {
     TEST_ASSERT(!http_detail::pflash_tail_query_window(long_prompt, 128, 201).valid());
 }
 
+// Renders ``messages`` with the server's own chat template and returns the
+// chat-query turn the scorer would use, decoded as {header, content}.
 namespace {
 struct PflashRenderedQueryTurn {
     bool valid = false;
@@ -2160,6 +2205,10 @@ TEST_CASE(ServerUnitFixture, test_openai_include_usage_false_with_zero_output) {
     TEST_ASSERT(chunks.back() == "data: [DONE]\n\n");
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// UTF-8 utility tests
+// ═══════════════════════════════════════════════════════════════════════
+
 TEST_CASE(ServerUnitFixture, test_utf8_safe_len_partial_4byte) {
     // 🚩 = 0xF0 0x9F 0x9A 0xA9
     std::string s = "A \xF0\x9F\x9A\xA9 done";
@@ -2206,6 +2255,9 @@ TEST_CASE(ServerUnitFixture, test_emitter_started_in_thinking_without_open_tag) 
     TEST_ASSERT(all.find("\"content\":\"Thinking Process") == std::string::npos);
 }
 
+// With thinking-boundary tokens (a codec's vocabulary), only the tokens open
+// and close the thinking: the tags spelled in ordinary pieces, as the codec
+// shows a file that quotes them, stay text.
 TEST_CASE(ServerUnitFixture, test_emitter_think_tokens_only_tokens_switch) {
     auto em = make_emitter(ApiFormat::OPENAI_CHAT, json::array(), true);
     em.set_think_tags_are_tokens(true);
@@ -2295,6 +2347,10 @@ TEST_CASE(ServerUnitFixture, test_emitter_think_tokens_only_tokens_switch) {
     TEST_ASSERT(by_token.tool_calls().size() == by_text.tool_calls().size());
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// Tool parser tests
+// ═══════════════════════════════════════════════════════════════════════
+
 TEST_CASE(ServerUnitFixture, test_parse_qwen_multiline_xml_parameters_lf) {
     auto result = parse_tool_calls(qwen_read_probe_call("\n"),
                                    qwen_read_probe_tools());
@@ -2358,6 +2414,9 @@ TEST_CASE(ServerUnitFixture, test_parse_qwen_multiline_xml_parameter_at_true_eof
     }
 }
 
+// A model writing a file emits one parameter value tens of KB long. On a
+// 2 MiB thread stack the regex matcher overflows at about 15 KB; the parser
+// runs on a stack sized to the text, so a 256 KB value parses.
 TEST_CASE(ServerUnitFixture, test_parse_qwen_xml_long_parameter_on_sized_stack) {
     std::string content;
     while (content.size() < 256 * 1024) {
@@ -3713,6 +3772,15 @@ TEST_CASE(ServerUnitFixture, test_parse_dsml_tool_calls_literal_param_tag_in_str
     }
 }
 
+// ─── Pattern 5: call:<verb>{...} plain-text tool calls ─────────────────
+//
+// Covers the gemma plain-text emission path added in
+// server/src/server/tool_parser.cpp (PR #340). The opener regex requires
+// a sentinel character before `call:` (start-of-string or one of
+// [\s,;:\(\[\{\}\)\]\>_]); the body is brace-balanced and string-aware;
+// and the args go through coerce_relaxed_json before becoming the
+// argument object.
+
 TEST_CASE(ServerUnitFixture, test_parse_call_verb_empty_args) {
     // Bareword `call:get_weather{}` at start-of-string — sentinel
     // matches the leading `^` anchor; body is the empty object `{}`.
@@ -3792,6 +3860,12 @@ TEST_CASE(ServerUnitFixture, test_parse_call_verb_glued_to_word_rejected) {
     // `.` is not a sentinel either: prose like "narrative.call:" stays text.
     TEST_ASSERT(parse_tool_calls("narrative.call:foo{x:1}").tool_calls.empty());
 }
+
+// ─── Pattern 5 (cont.): PR #341 imports — narrative & quoting edge cases ─
+//
+// These tests originated in PR #341 alongside sse_emitter Pattern-B work
+// and were relocated here when #341 was split. They focus on edge cases
+// that complement the core call:<verb>{} suite above.
 
 TEST_CASE(ServerUnitFixture, test_parse_call_verb_namespaced) {
     std::string text = "call:execute-bead:read-file{path: \"crates/foo/src/lib.rs\"}";

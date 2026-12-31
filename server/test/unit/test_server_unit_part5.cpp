@@ -1,6 +1,8 @@
 // Unit tests for server components (shard 5/8) — no GPU, no model files required.
 #include "test_server_unit_common.hpp"
 
+// One model's shutdown drain, with no time left, cancels its own queued
+// writes only: another model sharing the directory keeps its queue.
 TEST_CASE(ServerUnitFixture, test_disk_drain_scoped_to_its_model) {
     MockBackendWithAdopt backend, backend_b;
     const std::string dir = test_tmp_path("luce_test_disk_scoped_drain").string();
@@ -280,6 +282,9 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_init_deletes_corrupt_files) {
 }
 
 #if !defined(_WIN32)
+// A second server: a child process forked before this one opens the
+// directory, so its store is its own. `script` runs there, one step per
+// byte the parent sends; each step's result comes back as one byte.
 namespace {
 struct OtherServer {
     pid_t pid = -1;
@@ -326,6 +331,10 @@ uint64_t dkv_bytes(const std::string & dir) {
 }
 }  // namespace
 
+// Two servers on one directory: both keep a disk cache, the directory keeps
+// one budget across both (the least recently used file of either goes when
+// one of them publishes), one identity is served by one server only, and an
+// older server's exclusive lock stays refused while they run.
 TEST_CASE(ServerUnitFixture, test_disk_store_shared_by_two_servers) {
     MockBackendWithAdopt backend;
     std::array<uint8_t, 16> salt_a{}, salt_b{};
@@ -394,6 +403,8 @@ TEST_CASE(ServerUnitFixture, test_disk_store_shared_by_two_servers) {
     rm_rf(dir);
 }
 
+// A server that holds the directory's index lock for good (stopped, or stuck
+// on a slow disk) costs this one the write, not a hung drain or shutdown.
 TEST_CASE(ServerUnitFixture, test_disk_store_index_lock_held_by_a_stuck_server) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_stuck_index").string();
@@ -420,6 +431,8 @@ TEST_CASE(ServerUnitFixture, test_disk_store_index_lock_held_by_a_stuck_server) 
     rm_rf(dir);
 }
 
+// A temporary file a writer holds survives another server's start-up; one
+// nobody holds (an interrupted write) is removed.
 TEST_CASE(ServerUnitFixture, test_disk_store_keeps_temporaries_being_written) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_live_temp").string();
@@ -549,6 +562,7 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_write_failure_is_not_fatal) {
     rm_rf(dir);
 }
 
+// Commit `prompt` as an inline snapshot at its end, the way a request does.
 namespace {
 int commit_turn(HttpServer & server, DiskPayloadBackend & backend,
                 const std::vector<int32_t> & prompt, int restore_slot = -1,
@@ -643,6 +657,8 @@ TEST_CASE(ServerUnitFixture,
 }
 
 #if !defined(_WIN32)  // socketpair()
+// The single-request engine: generates `reply` for every request and keeps the
+// snapshots that go to the disk cache.
 namespace {
 struct ScriptedDiskBackend : DiskPayloadBackend {
     std::vector<int32_t> reply;
@@ -665,6 +681,10 @@ struct ScriptedDiskBackend : DiskPayloadBackend {
 };
 }  // namespace
 
+// A model can leave a character unfinished: most emoji are three tokens in
+// Qwen's vocabulary, each of them sampled. The client gets U+FFFD in its place.
+// What the server keeps of the turn holds the bytes as generated, and an
+// exception over them on the serving thread ends the server for every client.
 TEST_CASE(ServerUnitFixture, test_unfinished_character_in_a_tool_call) {
     struct Model {
         const char * arch, * codec;
@@ -801,6 +821,8 @@ TEST_CASE(ServerUnitFixture, test_disk_session_compressed_snapshot_keeps_ram_reu
     unlink(path.c_str());
 }
 
+// Disk prefix cache identity must include the standalone --ple table so restarting
+// with a different shape-compatible PLE file never restores stale KV/recurrent state.
 TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
     const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -855,6 +877,9 @@ TEST_CASE(ServerUnitFixture, test_disk_session_ple_path_changes_identity) {
     unlink(tok_path.c_str());
 }
 
+// Disk prefix cache identity must include effective --ds4-router-bias and
+// --ds4-protected-experts paths and contents so enabling or modifying routing
+// adjustments never reuses KV/logit/spec snapshots computed under native routing.
 TEST_CASE(ServerUnitFixture, test_disk_session_ds4_routing_changes_identity) {
     const std::string tok_path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1060,6 +1085,10 @@ TEST_CASE(ServerUnitFixture, test_disk_session_failed_init_keeps_ram_cache_worki
     unlink(path.c_str());
 }
 
+// "Another conversation" means the restoring prompt does not extend the
+// capturing prompt's history. Two conversations of one project open their
+// first user message alike (a harness's CLAUDE.md reminder or environment
+// context, far more than 32 tokens) and must still count as two.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_another_conversation_by_extension) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1092,6 +1121,9 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_another_conversation_by_extensio
     unlink(path.c_str());
 }
 
+// A shared prefix another conversation restores is pinned: its KV goes to
+// disk after the response, the pin is saved with the ring, a restart loads
+// it, and its file outlives the TTL. Its own conversation does not pin it.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_pinned_on_restore_by_another_conversation) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1181,6 +1213,10 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_pinned_on_restore_by_another_con
     unlink(path.c_str());
 }
 
+// Regression test: KvCache's EngineCheckpoints adapter must outlive
+// BatchScheduler so the final shutdown flush after stop_serving() can estimate
+// and persist pending shared-prefix pins without dereferencing a dead stack
+// object from the joined worker thread.
 TEST_CASE(ServerUnitFixture, test_scheduler_shutdown_flush_uses_live_engine_checkpoints) {
     constexpr size_t kBytesPerToken = 1234;
     class ShutdownPinEngine final : public BatchEngine {
@@ -1314,6 +1350,10 @@ TEST_CASE(ServerUnitFixture, test_scheduler_shutdown_flush_uses_live_engine_chec
     unlink(path.c_str());
 }
 
+// At startup a pin longer than the context is not warmed (it stays for
+// settings that can serve it), the single-sequence path warms nothing, and a
+// pinned file of this layout no pin lists (a crash between the mark and the
+// catalog's save) is unpinned.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_startup_skips_long_pins_and_stray_marks) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1366,6 +1406,7 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_startup_skips_long_pins_and_stra
     unlink(path.c_str());
 }
 
+// `freeze` keeps the pin set as it is: no pin expires, as none is added.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_freeze_keeps_pins) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1402,6 +1443,8 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_freeze_keeps_pins) {
     unlink(path.c_str());
 }
 
+// The pins catalog: one per path in a process (the models of one token
+// identity share it), one file per model layout, the caps, and a reload.
 TEST_CASE(ServerUnitFixture, test_prefix_pins_catalog) {
     const std::string dir = test_tmp_path("luce_test_prefix_pins_catalog").string();
     rm_rf(dir);
@@ -1550,6 +1593,8 @@ TEST_CASE(ServerUnitFixture, test_prefix_pins_catalog) {
     rm_rf(dir);
 }
 
+// A pin deleted over HTTP (any thread) leaves its RAM entry unpinned at the
+// next flush_pins, run on the cache's own thread.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_delete_unpins_ram_entry) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1579,6 +1624,8 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_delete_unpins_ram_entry) {
     unlink(path.c_str());
 }
 
+// A pinned file on disk: kept by ancestor pruning and by the budget, and
+// its bit survives a restart.
 TEST_CASE(ServerUnitFixture, test_disk_pinned_files) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_pinned_files").string();
@@ -1663,6 +1710,9 @@ TEST_CASE(ServerUnitFixture, test_disk_pinned_files) {
     rm_rf(dir);
 }
 
+// Persist-on-evict policy: every conversation's newest snapshot and the
+// shared heads are written; a previous turn kept only as an edit backup is
+// not, while its conversation's deeper snapshot is resident.
 TEST_CASE(ServerUnitFixture, test_prefix_cache_persist_on_evict_skips_edit_backups) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1722,6 +1772,12 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_persist_on_evict_skips_edit_backu
     unlink(path.c_str());
 }
 
+// Single-sequence path: a snapshot the resident budget evicts is written to
+// disk in the background and a later request restores it from there.
+
+// An entry's disk key, aux blob and agent-turn mark live and die with it:
+// every way an entry leaves the index drops them, and the eviction records
+// carry them out (the disk writer needs them after the entry is gone).
 TEST_CASE(ServerUnitFixture, test_prefix_cache_entry_state_follows_the_entry) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1854,6 +1910,8 @@ TEST_CASE(ServerUnitFixture, test_disk_session_ram_eviction_writes_and_restores)
     unlink(path.c_str());
 }
 
+// Single-sequence path: a long session that arrives after several short
+// ones is captured; the short ones it pushes out of RAM go to disk first.
 TEST_CASE(ServerUnitFixture, test_disk_session_large_capture_evicts_several_to_disk) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1908,6 +1966,8 @@ TEST_CASE(ServerUnitFixture, test_disk_session_large_capture_evicts_several_to_d
     unlink(path.c_str());
 }
 
+// Refuses a save that would take its resident snapshots past a byte
+// allowance, as Qwen4ExpBackend::snapshot_fits does.
 namespace {
 struct SaveAllowanceBackend : DiskPayloadBackend {
     size_t allowance = 0;
@@ -1925,6 +1985,8 @@ struct SaveAllowanceBackend : DiskPayloadBackend {
 };
 }  // namespace
 
+// Four 4-token turns resident (1400 bytes each), then an agent turn saved at
+// 43 tokens (5300 bytes): a 7000-byte budget evicts the three oldest for it.
 namespace {
 struct SeveralVictims {
     std::vector<std::vector<int32_t>> small = {
@@ -1956,6 +2018,9 @@ ServerConfig several_victims_config() {
 }
 }  // namespace
 
+// The backend checks its allowance when it saves, so every victim the plan
+// counted on must be gone by then (qwen4exp on 2026-11-13: once 8k turns were
+// resident, no 32k turn was ever saved).
 TEST_CASE(ServerUnitFixture, test_capture_evicting_several_fits_backend_allowance) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1983,6 +2048,8 @@ TEST_CASE(ServerUnitFixture, test_capture_evicting_several_fits_backend_allowanc
     unlink(path.c_str());
 }
 
+// A capture that fails anyway leaves no index entry pointing at a victim
+// whose payload already left RAM.
 TEST_CASE(ServerUnitFixture, test_failed_capture_keeps_index_and_payloads_in_step) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2005,6 +2072,9 @@ TEST_CASE(ServerUnitFixture, test_failed_capture_keeps_index_and_payloads_in_ste
     unlink(path.c_str());
 }
 
+// Tool path: an agent turn saved with its generated text (the live state
+// after generation) is written when the resident budget evicts it, keyed
+// by the tokens the next request renders.
 TEST_CASE(ServerUnitFixture, test_disk_session_agent_turn_eviction_writes_live_state) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2127,6 +2197,9 @@ TEST_CASE(ServerUnitFixture, test_disk_agent_turn_respects_request_scope) {
     unlink(path.c_str());
 }
 
+// Graceful shutdown is one last eviction: the head and each conversation's
+// newest snapshot are written, the edit backup and pruned turns are not, and
+// a restarted server restores the session from disk.
 TEST_CASE(ServerUnitFixture, test_disk_session_shutdown_flush_then_restart_restores) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2185,6 +2258,9 @@ TEST_CASE(ServerUnitFixture, test_disk_session_shutdown_flush_then_restart_resto
     unlink(path.c_str());
 }
 
+// A session evicted to disk still matches the shared head in RAM; its
+// next request restores the deeper disk state, not the head. When that read
+// fails, the RAM head is still used.
 TEST_CASE(ServerUnitFixture, test_disk_session_deeper_than_ram_hit_restores_from_disk) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2225,6 +2301,8 @@ TEST_CASE(ServerUnitFixture, test_disk_session_deeper_than_ram_hit_restores_from
     unlink(path.c_str());
 }
 
+// Corruption fails closed: a flipped payload byte or a cut file is a logged
+// miss, the file is deleted, and nothing is adopted.
 TEST_CASE(ServerUnitFixture, test_disk_cache_checksum_rejects_corrupt_payload) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_checksum").string();
@@ -2274,6 +2352,8 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_checksum_rejects_corrupt_payload) {
     rm_rf(dir);
 }
 
+// Tensor metadata is untrusted too: reject it before GGML can assert,
+// divide by zero on a removed type, or allocate from overflowing dimensions.
 TEST_CASE(ServerUnitFixture, test_disk_cache_rejects_corrupt_tensor_metadata) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_tensor_metadata").string();
@@ -2322,6 +2402,9 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_rejects_corrupt_tensor_metadata) {
     rm_rf(dir);
 }
 
+// Writes are asynchronous: a queued snapshot counts against the budget and
+// is served from memory at once; the payload handed over is owned by the
+// cache; the budget is clamped to the free space.
 TEST_CASE(ServerUnitFixture, test_disk_cache_save_async_queue_and_free_space) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_disk_async").string();
@@ -2377,6 +2460,9 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_save_async_queue_and_free_space) {
 }
 
 #if !defined(_WIN32)
+// Concurrent (paged) serving: a checkpoint evicted by another capture is
+// written to disk, the conversation's next request is restored from it
+// through the staging checkpoint, and shutdown writes the rest.
 TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_eviction_and_restore) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2455,6 +2541,8 @@ TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_eviction_and_restore) 
     unlink(path.c_str());
 }
 
+// A request whose disk read finishes while another one waits for KV room
+// must not take the waiting one's place: both are answered once room frees.
 TEST_CASE(ServerUnitFixture, test_disk_read_ready_while_deferred_keeps_the_deferred_job) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2552,6 +2640,8 @@ TEST_CASE(ServerUnitFixture, test_disk_read_ready_while_deferred_keeps_the_defer
     unlink(path.c_str());
 }
 
+// Without a disk cache, the checkpoint a capture displaces is freed rather
+// than left in the backend until its slot is captured again.
 TEST_CASE(ServerUnitFixture, test_concurrent_capture_frees_displaced_without_disk) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2605,6 +2695,9 @@ TEST_CASE(ServerUnitFixture, test_concurrent_capture_frees_displaced_without_dis
     unlink(path.c_str());
 }
 
+// Concurrent serving: a pin with no KV for these settings (token ids only)
+// is warmed on the engine at idle: captured into RAM at its cut, written to
+// disk and pinned, and a later request on that head restores from it.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_concurrent_warm) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2753,6 +2846,9 @@ TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_respects_request_scope
     unlink(path.c_str());
 }
 
+// Concurrent (paged) serving does the same: a long session's checkpoint
+// that no single resident one makes room for evicts several when it lands,
+// writes them to disk (with the disk on) and frees their payloads.
 TEST_CASE(ServerUnitFixture, test_disk_session_concurrent_large_capture_evicts_several) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3070,6 +3166,14 @@ TEST_CASE(ServerUnitFixture, test_moe_hybrid_canonical_rocmfp2_q2_is_tokenwise) 
     ggml_free(ctx);
 }
 
+// Overlapping owners (moe_overlap.h) with ROCmFP2 owners and a shared expert:
+// every node has an owner, the secondary owner's nodes come before the main
+// owner's in graph order, and the join is last. Token by token, the input
+// crosses to the secondary owner once, not per token, and each owner runs three
+// products per token. With batch-invariant rows (moe_overlap.h, 3), each owner
+// runs one grouped product per projection over all rows instead, with no
+// per-row concat. check = false (one row) only builds. Returns the graph's
+// nodes, op by op, with their placement.
 namespace {
 static std::string check_moe_hybrid_overlap_owners(int n_tokens, bool batch_invariant_rows, bool check = true) {
     luce_unsetenv("LUCE_MOE_TP_GROUPED_MMVQ");
@@ -3267,6 +3371,10 @@ TEST_CASE(ServerUnitFixture, test_moe_hybrid_overlap_owners_shared_rows) {
     TEST_ASSERT(!plain.empty());
     TEST_ASSERT(plain == invariant);
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// Sampler tests (model-independent, CPU-only)
+// ═══════════════════════════════════════════════════════════════════════
 
 TEST_CASE(ServerUnitFixture, test_sampler_cfg_defaults) {
     SamplerCfg cfg;

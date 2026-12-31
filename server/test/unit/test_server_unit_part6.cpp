@@ -9,6 +9,13 @@ TEST_CASE(ServerUnitFixture, test_server_config_cache_defaults) {
     TEST_ASSERT(cfg.prefill_cache_cap == 0);
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// /props body shape tests (model-free)
+//
+// Verify build_props_body's new wholesale-sidecar `model_card` + new
+// `budget_envelope` section per docs/specs/props-endpoint.md §4.9 / §4.X.
+// ═══════════════════════════════════════════════════════════════════════
+
 namespace {
 static ServerConfig make_props_config_with_sidecar(const json & sidecar) {
     ServerConfig cfg;
@@ -261,6 +268,10 @@ TEST_CASE(ServerUnitFixture, test_props_budget_envelope_shape) {
     TEST_ASSERT(body["server"]["props_schema"].get<int>() == 3);
 }
 
+// ─── /props.runtime captures full config (§4.16) ──────────────────────
+// Snapshot/bench tooling reads /props.runtime wholesale into
+// result.json.server_info; this test pins the field set so additions
+// elsewhere don't accidentally drop a knob we depend on for forensics.
 TEST_CASE(ServerUnitFixture, test_props_runtime_shape) {
     ServerConfig cfg = make_props_config_with_sidecar(json{
         {"name", "Qwen3.6 27B"},
@@ -322,6 +333,12 @@ TEST_CASE(ServerUnitFixture, test_props_runtime_shape) {
                     ["admission_coalesce_ms"].get<int>() == 7);
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// usage.timings — per-request prefill / decode wall-clock breakdown
+// surfaced under usage.timings (spec §6.3). Tests cover all three
+// response shapes plus the zero-decode_s div-by-zero guard.
+// ═══════════════════════════════════════════════════════════════════════
+
 TEST_CASE(ServerUnitFixture, test_usage_timings_streaming_every_format) {
     // Every streaming finish carries `timings.{prefill_ms, decode_ms,
     // decode_tokens_per_sec}` when timings are passed to emit_finish:
@@ -356,6 +373,8 @@ TEST_CASE(ServerUnitFixture, test_usage_timings_streaming_every_format) {
     }
 }
 
+// The repetition watchdog closed the reply: every API, streamed or not, says
+// it was cut short.
 TEST_CASE(ServerUnitFixture, test_degenerate_decode_finishes_as_length) {
     GenerateResult result;
     result.degenerate_decode_close = true;
@@ -386,6 +405,8 @@ TEST_CASE(ServerUnitFixture, test_degenerate_decode_finishes_as_length) {
     }
 }
 
+// finish_details.close_kind: "open" for a reply that ended inside its
+// thinking, "natural" once the thinking closed, "hard" when the budget closed it.
 TEST_CASE(ServerUnitFixture, test_close_kind_open_when_reply_ends_in_thinking) {
     const GenTimings timings{};
     CompletionTokenCounts counts;
@@ -427,6 +448,8 @@ TEST_CASE(ServerUnitFixture, test_usage_timings_zero_decode_no_div_by_zero) {
     TEST_ASSERT(finish_str.find("nan") == std::string::npos);
 }
 
+// A request that waited for admission: the wait is queue_s, the prefill starts at the successful admit.
+// Before: prefill_s ran from the first attempt (265 s reported for a real 131 s prefill that waited 134 s).
 TEST_CASE(ServerUnitFixture, test_admit_timing_prefill_excludes_the_deferred_wait) {
     using clk = std::chrono::steady_clock;
     const clk::time_point t0{}, admitted = t0 + std::chrono::seconds(134), end = admitted + std::chrono::seconds(131);
@@ -438,6 +461,8 @@ TEST_CASE(ServerUnitFixture, test_admit_timing_prefill_excludes_the_deferred_wai
     TEST_ASSERT(n.queue_s == 0.0 && n.prefill_s == 7.0);
 }
 
+// The wait a request reports starts when it arrives. With every slot decoding the scheduler does not dequeue, and a request
+// that then waited 30 s in the queue reported queue_ms 0: the clock used to start at the scheduler's first look at the job.
 TEST_CASE(ServerUnitFixture, test_enqueue_stamps_the_request_arrival) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -497,6 +522,9 @@ TEST_CASE(ServerUnitFixture, test_usage_timings_omitted_when_null) {
     TEST_ASSERT(finish_str.find("\"timings\"") == std::string::npos);
     TEST_ASSERT(finish_str.find("[DONE]") != std::string::npos);
 }
+
+// ModelBackend common empty-spec retry tests
+// ═══════════════════════════════════════════════════════════════════════
 
 namespace {
 struct EmptySpecRetryBackend : MockBackend {
@@ -562,6 +590,8 @@ TEST_CASE(ServerUnitFixture, test_model_backend_retries_empty_spec_generate_once
     TEST_ASSERT(backend.generate_saw_force_ar);
 }
 
+// A deferred snapshot the first attempt consumed cannot be restored again:
+// the retry prefills the whole prompt.
 TEST_CASE(ServerUnitFixture, test_model_backend_retries_consumed_restore_with_prefill) {
     EmptySpecRetryBackend backend;
     backend.snapshot_present = false;
@@ -600,6 +630,9 @@ TEST_CASE(ServerUnitFixture, test_model_backend_retries_empty_visible_spec_resto
     TEST_ASSERT(backend.restore_calls == 2);
     TEST_ASSERT(backend.restore_saw_force_ar);
 }
+
+// GenerateResult speculative telemetry plumbing tests (Day 1 of bandit MVP)
+// ═══════════════════════════════════════════════════════════════════════
 
 TEST_CASE(ServerUnitFixture, test_generate_result_accept_rate_defaults_to_zero) {
     GenerateResult r;
@@ -745,6 +778,10 @@ TEST_CASE(ServerUnitFixture, test_sse_emitter_responses_error_is_terminal) {
     TEST_ASSERT(emitter.emit_finish(0).empty());
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// normalize_system_for_cache — header-strip tests
+// ═══════════════════════════════════════════════════════════════════════
+
 TEST_CASE(ServerUnitFixture, test_normalize_idempotent_across_changing_header) {
     // Two OpenAI messages arrays identical except the header turn value.
     // normalize_system_for_cache must return EQUAL strings for both.
@@ -802,6 +839,7 @@ TEST_CASE(ServerUnitFixture, test_normalize_keeps_text_after_billing_header_in_b
     TEST_ASSERT(from_blocks == from_string);
 }
 
+// Session feedback overrides the static/curve ratio.
 TEST_CASE(ServerUnitFixture, test_pflash_session_keep_ratio_override) {
     HttpServerSessions sessions;
     sessions.update("adaptive", 0.95f);
@@ -829,6 +867,20 @@ TEST_CASE(ServerUnitFixture, test_pflash_session_keep_ratio_override) {
     TEST_ASSERT(std::fabs(sessions.get_keep_ratio("wide") - 0.20f) < 1e-6f);
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// Qwen3-0.6B model loader: truncated GGUF guard (bug #438)
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Builds a minimal but structurally valid Qwen3-0.6B-style GGUF on disk, then
+// verifies that load_qwen3_model:
+//   (1) loads the full, untruncated file successfully (positive control), and
+//   (2) fails cleanly with a "truncated or corrupt" error when the tensor-data
+//       section is truncated — instead of letting the H2D copy read past the
+//       end of the mmap and SIGSEGV inside the device copy.
+
+// Write a tiny valid model GGUF and return its path. The loader fixes
+// n_vocab at 151936 (Qwen3Weights default), so token_embd stays the
+// largest tensor (~2.4 MB BF16) while every other tensor is minimal.
 namespace {
 static std::string write_qwen3_model_fixture_gguf() {
     const int n_embd    = 8;
@@ -935,6 +987,13 @@ TEST_CASE(ServerUnitFixture, test_qwen3_model_rejects_truncated_gguf) {
     remove_test_path(path);
 }
 
+// ─── GGUF tensor bounds (gguf_tensor_in_file / gguf_bounds_error) ───────
+//
+// The shared overflow-safe bounds check used by every GGUF loader
+// (draft/target/laguna) to reject truncated/corrupt files before a copy reads
+// past the mapping (#438), without wrongly rejecting valid files (#318). These
+// tests pin the boundary and, critically, the size_t overflow behaviour that a
+// naive `data_off + tensor_off + tensor_sz > file_size` test gets wrong.
 TEST_CASE(ServerUnitFixture, test_gguf_tensor_in_file_bounds) {
     // Typical layout: 100-byte header/kv, 900-byte data section, 1000-byte file.
     const size_t data_off = 100;
@@ -1600,6 +1659,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_tool_only_bare_name_remains_zero_arg_c
     TEST_ASSERT(em.accumulated_text().empty());
 }
 
+// Without the stripped-Laguna protocol, a reply that happens to equal a
+// declared tool name is ordinary text, not a zero-argument tool call.
 TEST_CASE(ServerUnitFixture, test_emitter_plain_answer_equal_to_tool_name_stays_content) {
     json tools = json::array({
         {
@@ -1620,6 +1681,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_plain_answer_equal_to_tool_name_stays_
     TEST_ASSERT(wire.find("\"content\":\"ping\"") != std::string::npos);
 }
 
+// Under tool_choice "none" there is no call to recognise: a reply that is
+// only a declared tool's name is the answer, not a call to drop.
 TEST_CASE(ServerUnitFixture, test_emitter_bare_name_is_content_under_tool_choice_none) {
     json tools = json::array({
         {
@@ -1665,6 +1728,7 @@ TEST_CASE(ServerUnitFixture, test_parse_function_calls_mixed_invoke_and_json_lin
     TEST_ASSERT(res.cleaned_text == "Processing files:");
 }
 
+// EOS on the cap token is a normal stop, streamed or not; the same count without EOS was cut off.
 TEST_CASE(ServerUnitFixture, test_eos_at_cap_finishes_as_stop) {
     Tokenizer tok;
     TEST_ASSERT(tok.load_from_gguf(write_deepseek_marker_tokenizer_fixture().c_str()));  // eos id 2
@@ -1700,6 +1764,7 @@ TEST_CASE(ServerUnitFixture, test_eos_at_cap_finishes_as_stop) {
     }
 }
 
+// With ignore_eos an end token does not stop the generation, so one on the cap token was cut off.
 TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
     Tokenizer tok;
     TEST_ASSERT(tok.load_from_gguf(write_deepseek_marker_tokenizer_fixture().c_str()));  // eos id 2
@@ -1727,6 +1792,7 @@ TEST_CASE(ServerUnitFixture, test_ignore_eos_at_cap_finishes_as_length) {
 }
 
 #if !defined(_WIN32)  // socketpair()
+// The single-request engine: writes `reply` as far as the thinking budget lets it.
 namespace {
 struct BudgetedReplyBackend : MockBackend {
     std::vector<int32_t> reply;
@@ -1743,6 +1809,10 @@ struct BudgetedReplyBackend : MockBackend {
 };
 }  // namespace
 
+// The budget closes thinking that leaves max_tokens no room for the answer. These models decide
+// themselves whether to think: a reply that begins with its answer, a call or the JSON a grammar
+// asks for has nothing to close, and the close would land in the middle of it.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
 TEST_CASE(ServerUnitFixture, test_thinking_budget_leaves_answers_and_calls_alone) {
     struct Model {
         const char * arch, * codec, * gguf;
@@ -1879,6 +1949,8 @@ TEST_CASE(ServerUnitFixture, test_thinking_budget_leaves_answers_and_calls_alone
     TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
+// A non-streamed reply that matched a stop sequence ended there, as when streamed, even at
+// max_tokens: "stop", and the stream's "end_turn" for Anthropic, not "length" / "max_tokens".
 TEST_CASE(ServerUnitFixture, test_nonstream_stop_sequence_at_cap_finishes_as_stop) {
     const std::string path = write_thinking_tool_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2003,6 +2075,7 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT((emitted == std::vector<int32_t>{101, 2}));
 }
 
+// Any text works; the transport must not know a model's marker.
 namespace {
 constexpr char IMAGE_PLACEHOLDER[] = "<image>";
 }  // namespace
@@ -2232,6 +2305,7 @@ TEST_CASE(ServerUnitFixture, test_http_image_policy_preserves_text_without_image
     TEST_ASSERT(images.size() == many_count);
 }
 
+// A tool session's tool definitions.
 namespace {
 static json pflash_tool_session_tools() {
     return json::array({
@@ -2243,6 +2317,10 @@ static json pflash_tool_session_tools() {
 }
 }  // namespace
 
+// system + task + (assistant tool call + long tool result) + assistant tool
+// call + a short new tool result.
+// ─── Tool sessions ─────────────────────────────────────────────────────────
+
 namespace {
 static std::string pflash_keep_filler(const char * line, int count) {
     std::string out;
@@ -2251,6 +2329,8 @@ static std::string pflash_keep_filler(const char * line, int count) {
 }
 }  // namespace
 
+// system + task + read_file call + tool result (``tool_lines`` lines) +
+// the agent's answer: an earlier conversation with tool activity.
 namespace {
 static json pflash_keep_agent_history(int tool_lines) {
     const json call = json::array({{{"id", "call-1"}, {"type", "function"},
@@ -2279,6 +2359,12 @@ static json pflash_keep_user(const std::string & content) {
 }
 }  // namespace
 
+// The prefix-cache snapshot of a tool session's PFlash view (a paste turn), with the system/tools head already restored: the
+// view asks for its cut (the start of its generation prompt), a tool request
+// drops that forced cut, and #835's rule saves the end of the prompt's last
+// message instead -- one token past the cut, the generation prompt's role
+// marker, which the next turn's continued view repeats. So the next turn
+// restores the whole view without a cut of its own.
 TEST_CASE(ServerUnitFixture, test_pflash_tool_view_snapshot_at_last_message_end) {
     const json messages = pflash_keep_with(pflash_keep_agent_history(6),
         pflash_keep_user("And what about signals?"));
@@ -3045,6 +3131,7 @@ TEST_CASE(ServerUnitFixture, test_unified_oversized_edge_line_is_paged_inline) {
     }
 }
 
+// A tool output whose body is one line of ``filler`` around ``needle``, framed by short lines.
 namespace {
 static std::string unified_long_line_output(const std::string & needle) {
     std::string filler;
@@ -3366,6 +3453,7 @@ TEST_CASE(ServerUnitFixture, test_unified_recall_off_flag) {
     TEST_ASSERT(run.prepared[1].pflash_stats["unified"].value("decision", "") == "continue");
 }
 
+// Like unified_fruit_score, with filler near zero: the head's mass sits on the line the question asks for.
 namespace {
 static double unified_sharp_fruit_score(const std::string & segment, const std::string & prompt) {
     double score = 0.01;

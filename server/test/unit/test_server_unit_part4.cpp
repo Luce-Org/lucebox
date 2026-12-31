@@ -3,6 +3,8 @@
 
 #if defined(LUCE_CHAT_GOLDEN_DIR)
 #if !defined(_WIN32)  // socketpair()
+// tool_choice "required" on Gemma 4: the grammar lets the reply open a call in the model's
+// own format, not answer in text, and the call reads back. No other model may do that.
 TEST_CASE(ServerUnitFixture, test_gemma_forced_call_grammar) {
     ChatGoldenTokenizer tok("", kGemmaControlTokens, kGemmaUserDefinedTokens);
     struct Capture : ScriptedReplyBackend {
@@ -50,6 +52,7 @@ TEST_CASE(ServerUnitFixture, test_gemma_forced_call_grammar) {
     }
 }
 
+// What the client gets of a reply that holds tool tokens.
 TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
     std::vector<std::string> user_defined = kGemmaUserDefinedTokens;
     user_defined.push_back("<table>");
@@ -165,6 +168,8 @@ TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
     }
 }
 
+// Tool checks (on by default) serve a request through inner requests; their prompt must still
+// show the tools in the client's key order, as the official template does.
 TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
@@ -199,6 +204,9 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
                     prompt);
 }
 
+// End-to-end repro of #1196: malformed tools entries (null name / null array
+// entries) with tool_choice="required" must be filtered at HTTP intake rather
+// than forcing a GBNF tool constraint or throwing on the serving worker.
 TEST_CASE(ServerUnitFixture, test_http_chat_completions_tolerates_malformed_tools_repro_1196) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     struct Capture : ScriptedReplyBackend {
@@ -354,6 +362,11 @@ TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_che
         explicit_high_prompt);
 }
 
+// The template's tags spelled in what a request carries (a file in a tool
+// result, earlier reasoning, a call's arguments, a tool's description) stay
+// text, each one alone, as Hugging Face's sanitize_control_tokens writes them.
+// The tags the template writes are tokens, and so are those of a tool response
+// a client wraps in a user message, which the template reads as one.
 TEST_CASE(ServerUnitFixture, test_chat_codec_tags_in_request_text_stay_text) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     Tokenizer & t = tok.tokenizer;
@@ -506,6 +519,8 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tags_in_request_text_stay_text) {
     }
 }
 
+// An empty reply (the model ended its turn inside its thinking) is drawn
+// again, the same request without a note, up to twice.
 TEST_CASE(ServerUnitFixture, test_tool_checks_redraw_empty_reply) {
     ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
     Tokenizer & t = tok.tokenizer;
@@ -572,6 +587,8 @@ TEST_CASE(ServerUnitFixture, test_tool_checks_redraw_empty_reply) {
     TEST_ASSERT_MSG(tool_checks::empty_reply(response), response.dump());
 }
 
+// The same with the deepseek4.1 codec: the reply in DSML, its reasoning ending in spaces. The
+// encoder keeps every character, so only the reasoning exactly as the server sent it matches.
 TEST_CASE(ServerUnitFixture, test_chat_codec_turn_memory_deepseek41) {
     ChatGoldenTokenizer tok("", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
                             {"<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜"});
@@ -677,6 +694,9 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_turn_memory_deepseek41) {
 }
 
 #endif  // #if !defined(_WIN32)  // socketpair()
+// The same for DeepSeek V4 and V4.1: every assistant turn DeepSeek's encoder renders with its
+// thinking ("<｜Assistant｜><think>" + "REASONING</think>CONTENT" + calls) parses back into the
+// message the case sent and renders to the same text.
 TEST_CASE(ServerUnitFixture, test_chat_golden_deepseek_round_trip) {
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
     const json tools = json(corpus["tools"]);
@@ -772,6 +792,10 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_deepseek_round_trip) {
     TEST_ASSERT(parsed_calls.tool_calls[1].arguments == R"({"path":"a</｜DSML｜ parameter>b"})");
 }
 
+// The codec's parser is the reverse of its renderer: every assistant turn in the official
+// Qwen3.8 and Qwen3.5 renders that shows its thinking (a model that kept the format would
+// have generated it) parses back into the message the case sent, and renders to the same
+// text again. Qwen3.5 writes scalar arguments with Python's str() (True, None).
 TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38_round_trip) {
     const auto corpus = read_chat_golden<nlohmann::ordered_json>("cases.json");
     const json tools = json(corpus["tools"]);
@@ -968,6 +992,10 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_qwen38_round_trip) {
     }
 }
 
+// DeepSeek V4 / V4.1 against DeepSeek's encoder (encoding/encoding_dsv4.py, encoding.py): the
+// corpus cases through the server's request path with the model's codec (<model>/codec), and
+// the encoder's own golden pairs (official_N) rendered from their conversations directly. Set
+// `env` to the model's GGUF to compare token IDs as well. Returns the failures.
 namespace {
 static std::string check_chat_golden_deepseek(const std::string & model, const char * arch,
                                               const char * codec_name, const char * env) {
@@ -1074,6 +1102,11 @@ TEST_CASE(ServerUnitFixture, test_chat_golden_deepseek4) {
 }
 
 #endif  // #if defined(LUCE_CHAT_GOLDEN_DIR)
+// Tool memory keeps a generated turn minus its end-of-turn token, and the
+// template closes the turn again. A Laguna GGUF has no EOT key, and its
+// backend ends turns at </assistant> even when the vocabulary has
+// <|im_end|>: the server must too, or the replayed turn holds two
+// </assistant>.
 TEST_CASE(ServerUnitFixture, test_laguna_end_of_turn_matches_backend) {
     gguf_context * g = gguf_init_empty();
     const char * tokens[] = {"x", "<|EOS|>", "<|im_end|>", "<assistant>", "</assistant>"};
@@ -1158,6 +1191,10 @@ static std::vector<int> prefill_chunk_starts(
 }
 }  // namespace
 
+// Chunks start at every restore point, keep to the 512 grid in between, and
+// are never shorter than 16 tokens before the end of the prompt. The expected
+// starts below assume those values of kQwen35PrefillUbatch and
+// kQwen35MinChunkTokens.
 TEST_CASE(ServerUnitFixture, test_qwen35_prefill_chunks) {
     TEST_ASSERT((prefill_chunk_starts(0, 1300, {}) ==
                  std::vector<int>{0, 512, 1024}));
@@ -1184,6 +1221,9 @@ TEST_CASE(ServerUnitFixture, test_qwen35_prefill_chunks) {
                 off_grid[1] - off_grid[0] >= kQwen35OffGridLeadTokens);
 }
 
+// Long prefills trim the legacy device pools by default (a cold 125K-token
+// prompt filled a 32 GB card without it); 0 opts out, and a bad value keeps
+// the default rather than turning the trims off.
 TEST_CASE(ServerUnitFixture, test_qwen35_prefill_pool_trim_tokens) {
     bool valid = false;
     TEST_ASSERT(kQwen35PrefillPoolTrimTokens > 0);
@@ -1200,6 +1240,9 @@ TEST_CASE(ServerUnitFixture, test_qwen35_prefill_pool_trim_tokens) {
     TEST_ASSERT(qwen35_prefill_pool_trim_tokens("99999999999999999999", &valid) == kQwen35PrefillPoolTrimTokens && !valid);
 }
 
+// An agent turn that continues a generated-turn checkpoint skips its own
+// snapshot while another checkpoint lies close behind; it keeps it when the
+// other checkpoints are far behind, and other requests always keep it.
 TEST_CASE(ServerUnitFixture, test_agent_continuation_throttles_snapshot) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1386,6 +1429,8 @@ struct MemoryReportBackend : MockBackend {
 };
 }  // namespace
 
+// /props reports where memory goes: the live cache, each saved snapshot
+// labelled by its cache role, and the process's resident set.
 TEST_CASE(ServerUnitFixture, test_props_memory_report) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1460,6 +1505,9 @@ struct SchedulerPrefixBackend : MockBackend {
 };
 }  // namespace
 
+// Concurrent serving: two requests admitted together both capture, and a
+// conversation's new checkpoint frees the ones it supersedes (keeping the
+// shallowest, the shared head, and the previous turn for an edit).
 TEST_CASE(ServerUnitFixture,
           test_scheduler_captures_concurrently_and_prunes_superseded) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -1555,6 +1603,11 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT(freed_turn2);
 }
 
+// Subagents launched together share their head: the first one admitted saves
+// it, and the next one waits for that checkpoint and restores it instead of
+// prefilling the same tokens beside it. With the wait off, both prefill cold.
+// `task_in_system`: each task ends the system message (as hermes's
+// subagents' do, after the tools), so the shared prefix ends mid-message.
 namespace {
 static std::vector<PrefixStoreRef> run_shared_head_pair(int wait_min_tokens,
                                                         bool task_in_system = false) {
@@ -1624,6 +1677,8 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT(run_shared_head_pair(/*wait_min_tokens=*/4).empty());
 }
 
+// The system messages differ at their end: the first one admitted captures
+// what it shares with the one still queued, not its whole system message.
 TEST_CASE(ServerUnitFixture,
           test_scheduler_subagents_share_a_prefix_that_ends_mid_message) {
     const auto restored = run_shared_head_pair(/*wait_min_tokens=*/2, /*task_in_system=*/true);
@@ -1632,6 +1687,8 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT(run_shared_head_pair(/*wait_min_tokens=*/0, /*task_in_system=*/true).empty());
 }
 
+// A subagent waiting for another's prefix whose client leaves is finished at
+// once, even while every slot is busy and nothing can be admitted.
 TEST_CASE(ServerUnitFixture,
           test_scheduler_finishes_a_prefix_waiter_whose_client_left) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -1836,6 +1893,9 @@ TEST_CASE(ServerUnitFixture,
     TEST_ASSERT(stats.restore_stall_us_total == 2500);
 }
 
+// A long prompt shares the time with a decoding request: after each of its
+// chunks the decoder steps alone for as long as the chunk took. Prompt steps
+// here take 40 ms and decode steps 2 ms.
 namespace {
 class TimeShareEngine final : public BatchEngine {
 public:
@@ -1920,6 +1980,8 @@ struct TimeShareBackend : MockBackend {
 };
 }  // namespace
 
+// A chat that decodes, then prompts (128 tokens each: 8 chunks) beside it.
+// Returns the most decode-only steps the chat took between two prompt chunks.
 namespace {
 static int decode_only_steps_between_chunks(int long_prompt_tokens,
                                             int prompts = 1) {
@@ -2004,11 +2066,16 @@ TEST_CASE(ServerUnitFixture, test_scheduler_gives_decoders_time_beside_a_long_pr
     TEST_ASSERT(decode_only_steps_between_chunks(/*long_prompt_tokens=*/256) == 0);
 }
 
+// Subagents starting together: two prompts, each under the long-prompt size,
+// are long work together, and the chat beside them gets its time back.
 TEST_CASE(ServerUnitFixture, test_scheduler_gives_decoders_time_beside_prompts_together) {
     TEST_ASSERT(decode_only_steps_between_chunks(/*long_prompt_tokens=*/200, /*prompts=*/2) >= 5);
     TEST_ASSERT(decode_only_steps_between_chunks(/*long_prompt_tokens=*/300, /*prompts=*/2) == 0);
 }
 
+// Shutdown while a residency operation waits behind a decoding chat: the
+// scheduler answers the request queued behind it, and the operation's client
+// gives up once the serving thread is gone.
 TEST_CASE(ServerUnitFixture, test_scheduler_shutdown_answers_requests_behind_a_residency_operation) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2070,6 +2137,7 @@ TEST_CASE(ServerUnitFixture, test_scheduler_shutdown_answers_requests_behind_a_r
     TEST_ASSERT(!release_ok);
 }
 
+// A prompt that fits in one step runs before a longer one, alone.
 TEST_CASE(ServerUnitFixture, test_scheduler_runs_a_short_prompt_before_a_long_one) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2124,6 +2192,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_runs_a_short_prompt_before_a_long_on
     TEST_ASSERT(last_document_step > question_step);
 }
 
+// An engine that thinks in a loop of 10, 11, 12 and answers (EOS) once the
+// close marker is fed back. It bursts four tokens when allowed.
 namespace {
 class LoopingThinkerEngine final : public BatchEngine {
 public:
@@ -2180,6 +2250,8 @@ struct LoopingThinkerBackend : MockBackend {
 };
 }  // namespace
 
+// Runs one greedy thinking request whose thinking loops through the
+// scheduler; loop_repeats < 0 keeps the default --thinking-loop-repeats.
 namespace {
 static std::vector<LoopingThinkerEngine::Step> run_looping_thinker(int loop_repeats) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -2228,6 +2300,8 @@ static std::vector<LoopingThinkerEngine::Step> run_looping_thinker(int loop_repe
 }
 }  // namespace
 
+// Tokens generated before the step that feeds the first close token, or -1
+// when thinking never closed.
 namespace {
 static int tokens_before_close(const std::vector<LoopingThinkerEngine::Step> & steps) {
     int generated = 1;
@@ -2239,6 +2313,10 @@ static int tokens_before_close(const std::vector<LoopingThinkerEngine::Step> & s
 }
 }  // namespace
 
+// Thinking speculates while the budget is far from its close, and with
+// --thinking-loop-repeats a loop closes it: the close starts on a step that
+// emitted one token, never inside a burst, and the request answers instead of
+// looping to its cap.
 TEST_CASE(ServerUnitFixture, test_scheduler_thinking_speculates_and_a_loop_closes_it) {
     const auto steps = run_looping_thinker(6);
     int bursts = 0, close_step = -1;
@@ -2253,12 +2331,16 @@ TEST_CASE(ServerUnitFixture, test_scheduler_thinking_speculates_and_a_loop_close
     TEST_ASSERT(tokens_before_close(steps) < 120);  // well short of the thinking cap
 }
 
+// By default the server leaves looping thinking alone, as vLLM and SGLang do:
+// only the thinking budget the request asked for closes it.
 TEST_CASE(ServerUnitFixture, test_scheduler_thinking_loop_runs_to_its_budget_by_default) {
     // The loop closes thinking at ~80 tokens when the closer is on; by
     // default it runs to the request's 300-token thinking cap.
     TEST_ASSERT(tokens_before_close(run_looping_thinker(-1)) >= 300);
 }
 
+// Short prompts arriving one after another hold a longer one back for a
+// few steps at most.
 TEST_CASE(ServerUnitFixture, test_scheduler_short_prompts_do_not_stall_a_long_one) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2328,6 +2410,9 @@ TEST_CASE(ServerUnitFixture, test_scheduler_short_prompts_do_not_stall_a_long_on
     TEST_ASSERT(longest <= 4);
 }
 
+// Regression test: an empty step plan produced by KV reservation recovery
+// must not erase the short-first anti-starvation streak, or short prompts get
+// another full 4-step preferential window ahead of a waiting long prompt.
 TEST_CASE(ServerUnitFixture, test_scheduler_empty_plan_preserves_short_first_streak) {
     class EmptyPlanShortFirstEngine final : public BatchEngine {
     public:
@@ -2520,6 +2605,8 @@ TEST_CASE(ServerUnitFixture, test_scheduler_empty_plan_preserves_short_first_str
     TEST_ASSERT(longest == 4);
 }
 
+// Every decode step verifies a drafted chain of 8 positions; the first step
+// accepts 4 of them, the second 2.
 namespace {
 class SpecRoundEngine final : public BatchEngine {
 public:
@@ -2566,6 +2653,9 @@ struct SpecRoundBackend : MockBackend {
 };
 }  // namespace
 
+// A request the parallel scheduler decoded with drafted rounds reports, in
+// its response usage and its /status perf record, that it speculated and
+// the rounds' acceptance.
 TEST_CASE(ServerUnitFixture, test_scheduler_perf_record_reports_speculative_rounds) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3238,6 +3328,8 @@ TEST_CASE(ServerUnitFixture,
     unlink(path.c_str());
 }
 
+// The shared PFlash window (pflash_window.h): what every backend's
+// compress_batch runs, checked through its hooks without a GPU or a drafter.
 namespace {
 struct PFlashWindowProbe {
     int drains = 0, parks = 0, unparks = 0, releases = 0;
@@ -3515,6 +3607,7 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_full_lookup_lengths) {
     TEST_ASSERT(disk_prefix_cache_full_lookup_lengths(300, {100}, 512).empty());
 }
 
+// A key shorter than min_tokens is not persisted; one at the minimum is.
 TEST_CASE(ServerUnitFixture, test_disk_cache_save_below_min_tokens) {
     MockBackendWithAdopt backend;
     const std::string dir = test_tmp_path("luce_test_save_below").string();
@@ -3623,6 +3716,9 @@ TEST_CASE(ServerUnitFixture, test_disk_cache_rejects_snapshot_past_key) {
     rm_rf(dir);
 }
 
+// Two models of one process on one directory share its store (one lock,
+// one index, one writer, one budget); each restores only what it wrote. A
+// directory another process holds turns the cache off.
 TEST_CASE(ServerUnitFixture, test_disk_store_shared_by_models_of_one_process) {
     MockBackendWithAdopt backend_a, backend_b;
     std::vector<int32_t> prompt;

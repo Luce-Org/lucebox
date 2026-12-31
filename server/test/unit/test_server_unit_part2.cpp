@@ -74,6 +74,8 @@ TEST_CASE(ServerUnitFixture, test_parse_call_verb_backtick_with_inner_doublequot
     }
 }
 
+// ─── Pattern 12: Gemma 4's own format ──────────────────────────────────
+
 TEST_CASE(ServerUnitFixture, test_parse_gemma_tool_calls) {
     const json string = {{"type", "string"}}, integer = {{"type", "integer"}};
     const auto tool = [](const char * name, const json & properties) {
@@ -271,6 +273,8 @@ Now the other:
     }
 }
 
+// Google ends a Gemma 4 reply at <eos>, <turn|>, or the <|tool_response> after
+// its calls. A GGUF names only one of them, or none.
 TEST_CASE(ServerUnitFixture, test_gemma_reply_ends_at_every_end_token) {
     const char * tokens[] = {"<pad>", "<eos>", "<bos>", "<end>", "<|tool_response>", "<turn|>", "<stop>"};
     for (const int named : {-1, 1, 5, 6}) {
@@ -287,6 +291,15 @@ TEST_CASE(ServerUnitFixture, test_gemma_reply_ends_at_every_end_token) {
         }
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// SSE Emitter tests
+// ═══════════════════════════════════════════════════════════════════════
+
+// SseEmitter::first_content_token_index() and emit_token_count() drive
+// http_server's finish_details accounting (thinking_tokens). Each test
+// feeds tokens one-per-call so the emit_token index is straightforward
+// to reason about.
 
 TEST_CASE(ServerUnitFixture, test_emitter_first_content_index_never_closed) {
     // Model opens <think> then emits reasoning only — never closes
@@ -754,6 +767,11 @@ TEST_CASE(ServerUnitFixture, test_emitter_anthropic_structure) {
     TEST_ASSERT(finish_str.find("message_stop") != std::string::npos);
 }
 
+// The Responses stream's terminal event: response.incomplete with
+// incomplete_details.reason "max_output_tokens" when the turn hit the
+// output-token cap (clients such as Codex and Repo2RLEnv retry on it),
+// response.completed otherwise -- including an EOS or a stop sequence that
+// lands on the cap.
 namespace {
 static json responses_terminal(SseEmitter & em, const std::string & text,
                                bool at_cap, bool ended_on_eos,
@@ -807,6 +825,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_responses_stop_sequence_at_cap_is_comp
     TEST_ASSERT(data["response"]["status"] == "completed");
 }
 
+// A complete call followed by one the cap cut off: the first call is kept,
+// and the response still says the cap was hit.
 TEST_CASE(ServerUnitFixture, test_emitter_responses_tool_call_then_cut_call_is_incomplete) {
     auto em = make_emitter(ApiFormat::RESPONSES, qwen_read_probe_tools());
     std::string event_type;
@@ -854,6 +874,7 @@ TEST_CASE(ServerUnitFixture, test_emitter_responses_bare_function_tool_call) {
     TEST_ASSERT((token_str + finish_str).find("response.function_call_arguments.done") != std::string::npos);
 }
 
+// One streamed Responses turn: the events' data payloads, in order.
 namespace {
 struct ResponsesTurn {
     std::vector<json> events;
@@ -882,6 +903,8 @@ ResponsesTurn stream_responses_turn(const std::string & generated, ToolMemory * 
 }
 }  // namespace
 
+// A client replaying the turn (Pi, OMP): the completed output items as
+// input, then one function_call_output per call.
 namespace {
 json responses_replay(const json & output) {
     json input = json::array({{{"role", "user"}, {"content", "go"}}});
@@ -903,6 +926,10 @@ size_t count_of(const std::string & hay, const std::string & needle) {
 }
 }  // namespace
 
+// Round trips: the completed turn, replayed, normalises to ONE assistant
+// turn -- the remembered raw generation once on a tool-memory hit, the prose
+// plus the calls' native rendering on a miss -- with no duplicated prose and
+// no extra assistant boundary.
 TEST_CASE(ServerUnitFixture, test_responses_turn_round_trip_one_assistant_turn) {
     const std::string call_ls = "<tool_call>\n<function=ls>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>";
     const std::string call_read = "<tool_call>\n<function=read>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>";
@@ -947,6 +974,8 @@ TEST_CASE(ServerUnitFixture, test_responses_turn_round_trip_one_assistant_turn) 
     }
 }
 
+// Several calls: unique, ordered output indices; the arguments of each call
+// equal across delta, arguments done, item done and the completed output.
 TEST_CASE(ServerUnitFixture, test_responses_multiple_calls_indices_and_arguments) {
     const auto turn = stream_responses_turn(
         "Two.\n<tool_call>\n<function=ls>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>\n"
@@ -1184,6 +1213,10 @@ TEST_CASE(ServerUnitFixture, test_stop_sequence_holdback_extends) {
     em.emit_finish(10);
     TEST_ASSERT(em.accumulated_text() == "prefix ");
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// Prefix cache hash tests (model-free)
+// ═══════════════════════════════════════════════════════════════════════
 
 TEST_CASE(ServerUnitFixture, test_resolve_deepseek_chat_markers) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -1569,6 +1602,8 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_resident_budget_and_stall_stats) 
     unlink(path.c_str());
 }
 
+// Resident budget: a capture that fits the budget but that no single entry
+// makes room for evicts several, least recently used first, when it commits.
 TEST_CASE(ServerUnitFixture, test_prefix_cache_budget_evicts_several_for_large_capture) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1660,6 +1695,9 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_budget_evicts_several_for_large_c
     unlink(path.c_str());
 }
 
+// What a several-entry plan never takes: protected pins, heads that other
+// entries extend, the capture's own ancestors and restore source, and the
+// entries another capture in flight evicts.
 TEST_CASE(ServerUnitFixture, test_prefix_cache_budget_plan_keeps_protected_and_in_use) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1722,6 +1760,8 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_budget_plan_keeps_protected_and_i
     unlink(path.c_str());
 }
 
+// An edit backup goes before an older leaf, and is not written to disk while
+// its conversation's deeper snapshot is resident.
 TEST_CASE(ServerUnitFixture, test_prefix_cache_budget_plan_evicts_edit_backups_first) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -1768,6 +1808,8 @@ TEST_CASE(ServerUnitFixture, test_canonical_turn_matches_replay_checkpoint) {
         {1, 2, 3}, {1, 2, 3, 4}, 4));
 }
 
+// Without a codec (built-in renderers, Jinja), the remembered turn keeps the
+// text the template put after the generation prompt.
 TEST_CASE(ServerUnitFixture, test_completed_tool_turn_preserves_generation_prefix) {
     const std::string sentinel = "__AGENT_TURN_SENTINEL__";
     for (bool thinking : {false, true}) {
@@ -2308,6 +2350,9 @@ TEST_CASE(ServerUnitFixture, test_hash_prefix_golden_bytes) {
     TEST_ASSERT(hex_string(empty.data(), 16) == "9069ca78e7450a285173431b3e52c5c2");
 }
 
+// Boundary detection with and without a system message. Qwen-shaped
+// synthetic markers: {100,200} = "<im_start>system", {101} = "<im_end>",
+// {100} = "<im_start>" as the next-role start.
 namespace {
 static ChatMarkers make_qwen_boundary_markers_for_test() {
     ChatMarkers markers;
@@ -2487,6 +2532,8 @@ TEST_CASE(ServerUnitFixture, test_inline_snapshot_boundary_advances_past_restore
     TEST_ASSERT(select_inline_snapshot_boundary({100}, 0) == 100);
 }
 
+// Families with a trailing role marker can snapshot through the tool results.
+// Gemma instead continues the open model turn; its continuation is tested below.
 TEST_CASE(ServerUnitFixture, test_tool_result_prompt_prefix_survives_next_agent_turn) {
     struct Family { const char * renderer; const char * marker; };
     const Family families[] = {
@@ -2522,6 +2569,10 @@ TEST_CASE(ServerUnitFixture, test_tool_result_prompt_prefix_survives_next_agent_
     }
 }
 
+// Qwen saves only at prefill chunk starts past the restore point. Cuts it
+// cannot reach are skipped: a short system/tools head is not pinned (it would
+// never be saved and the cache would never deepen), and the next reachable
+// boundary is taken instead.
 TEST_CASE(ServerUnitFixture, test_spaced_restore_points) {
     const std::vector<int> b = {300, 900, 1500, 2600, 2700, 5000, 5100};
     TEST_ASSERT((spaced_restore_points(b, 2048) == std::vector<int>{300, 2600, 5000}));
@@ -2555,6 +2606,8 @@ TEST_CASE(ServerUnitFixture, test_spaced_restore_points) {
     TEST_ASSERT(!none.active());
 }
 
+// Concurrent requests each capture their own prefix at once: a capture in
+// flight holds its slot and bytes, and the same prefix is not captured twice.
 TEST_CASE(ServerUnitFixture, test_inline_captures_in_flight_hold_their_slots) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -2678,6 +2731,9 @@ TEST_CASE(ServerUnitFixture, test_shared_prefix_mode_and_head_preference) {
     TEST_ASSERT(!off.prefers_head({4, 9}, true));
 }
 
+// The cut is where a prompt agrees with a recent prefix region: at the
+// deepest chat boundary inside the agreement when it is far enough in, else
+// mid-message, backed off to the end of the last line.
 TEST_CASE(ServerUnitFixture, test_shared_prefix_cut_against_the_ring) {
     std::vector<bool> newline(100, false);
     newline[10] = true;  // token 10 ends a line
@@ -2768,6 +2824,8 @@ TEST_CASE(ServerUnitFixture, test_ppp_tool_prefix_source_ignores_pflash_view) {
     TEST_ASSERT(PinFriendlyPrompt::annotate_pin_end(
         raw, boundaries, ring, /*window=*/8, /*min=*/512) == boundary);
 }
+
+// ── Pin-Friendly Prompt Processor (PPP) ─────────────────────────────────
 
 TEST_CASE(ServerUnitFixture, test_ppp_lcp_and_safe_boundary) {
     const std::vector<int32_t> a = {1, 2, 3, 4, 5, 6};
@@ -2959,6 +3017,11 @@ TEST_CASE(ServerUnitFixture, test_evict_all_protected_falls_back) {
     TEST_ASSERT(select_inline_evict_victim(ids, &protect) == 0);
 }
 
+// ── Restore-source-aware eviction (prefix-cache slide) ─────────────────
+
+// (a) Linear chain at capacity: the new snapshot must land in a different
+// slot than the restore source, so the restore point can slide forward past
+// the deepest slot.
 TEST_CASE(ServerUnitFixture, test_slide_evicts_ancestor_not_restore_source) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3019,6 +3082,8 @@ TEST_CASE(ServerUnitFixture, test_slide_evicts_ancestor_not_restore_source) {
     unlink(path.c_str());
 }
 
+// (b) The in-flight restore source is never the eviction victim, at any LRU
+// position, whether it is the only leaf (linear chain) or not.
 TEST_CASE(ServerUnitFixture, test_slide_restore_source_never_evicted) {
     std::vector<std::vector<int32_t>> ids = {
         {9}, {9, 1}, {9, 1, 2}, {9, 1, 2, 3},
@@ -3035,6 +3100,8 @@ TEST_CASE(ServerUnitFixture, test_slide_restore_source_never_evicted) {
     TEST_ASSERT(select_inline_evict_victim(ids, nullptr, 1) == 0);
 }
 
+// (c) The restore source's own tools pin is never evicted, even when it is
+// the shallowest ancestor and the only other entry besides the restore source.
 TEST_CASE(ServerUnitFixture, test_slide_restore_source_pin_never_evicted) {
     std::vector<std::vector<int32_t>> ids = {
         {9}, {9, 1}, {9, 1, 2}, {9, 1, 2, 3},
@@ -3079,6 +3146,9 @@ TEST_CASE(ServerUnitFixture, test_slide_restore_source_pin_never_evicted) {
     unlink(path.c_str());
 }
 
+// (c2) A cache full of other conversations' pins still takes the restored
+// conversation's next snapshot: the least recently used pin that is a leaf
+// goes. Otherwise the conversation never saves another turn.
 TEST_CASE(ServerUnitFixture, test_slide_full_cache_of_pins_evicts_oldest_pin) {
     // {9} heads the restore source; {7} and {8} head other conversations.
     std::vector<std::vector<int32_t>> ids = {{9}, {7}, {8}, {9, 1}};
@@ -3121,6 +3191,8 @@ TEST_CASE(ServerUnitFixture, test_slide_full_cache_of_pins_evicts_oldest_pin) {
     unlink(path.c_str());
 }
 
+// A capture in flight holds the oldest pin's slot: a restored conversation
+// takes the next pin instead of saving nothing.
 TEST_CASE(ServerUnitFixture, test_slide_skips_pin_held_by_capture_in_flight) {
     std::vector<std::vector<int32_t>> ids = {{7}, {8}, {9}};
     std::vector<bool> protect = {true, true, true};
@@ -3156,6 +3228,8 @@ TEST_CASE(ServerUnitFixture, test_slide_skips_pin_held_by_capture_in_flight) {
     unlink(path.c_str());
 }
 
+// (d) Branching conversations are unchanged: with two leaves, the oldest
+// non-restore-source leaf is still the victim.
 TEST_CASE(ServerUnitFixture, test_slide_branching_oldest_leaf_unchanged) {
     // [9] is a shared root; leaves are idx 1 ([9,1]) and idx 2 ([9,2]).
     std::vector<std::vector<int32_t>> ids = {{9}, {9, 1}, {9, 2}};
@@ -3171,6 +3245,9 @@ TEST_CASE(ServerUnitFixture, test_slide_branching_oldest_leaf_unchanged) {
     TEST_ASSERT(select_inline_evict_victim(ids, &protect, 2) == 0);
 }
 
+// (e) Free-slot path (not at capacity) must skip the restore source too, so
+// the http_server / agent-replay guards do not cancel the reservation and the
+// restore point can advance.
 TEST_CASE(ServerUnitFixture, test_slide_free_slot_skips_restore_source) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3224,6 +3301,8 @@ TEST_CASE(ServerUnitFixture, test_slide_free_slot_skips_restore_source) {
     unlink(path.c_str());
 }
 
+// (f) Below capacity, a free slot is taken before a live one. Round-robin
+// alone wraps onto committed snapshots once a slot in the middle is freed.
 TEST_CASE(ServerUnitFixture, test_free_slot_taken_before_live_slot) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3250,6 +3329,10 @@ TEST_CASE(ServerUnitFixture, test_free_slot_taken_before_live_slot) {
     unlink(path.c_str());
 }
 
+// (g) A new turn supersedes the intermediate turns of its conversation. The
+// shallowest ancestor (shared head), protected pins and sibling branches stay.
+// The turns behind a conversation's newest snapshot repeat its attention
+// rows: with state backups they stay, state only, and thin out with distance.
 TEST_CASE(ServerUnitFixture, test_state_backups_keep_superseded_turns) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3314,6 +3397,8 @@ TEST_CASE(ServerUnitFixture, test_state_backups_keep_superseded_turns) {
     unlink(path.c_str());
 }
 
+// A capture counts what its commit gives back: a dense turn behind it keeps
+// a state backup's bytes, and a state backup gives back nothing.
 TEST_CASE(ServerUnitFixture, test_state_backups_budget_credit) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3348,6 +3433,8 @@ TEST_CASE(ServerUnitFixture, test_state_backups_budget_credit) {
     unlink(path.c_str());
 }
 
+// The conversation being served keeps its backups while another one still
+// has a leaf to give; then its own turns go, before any head.
 TEST_CASE(ServerUnitFixture, test_evict_keeps_served_conversation_backups) {
     // 0 head, 1 and 2 turns behind the served leaf 4, 3 another conversation's leaf.
     std::vector<std::vector<int32_t>> ids = {
@@ -3426,6 +3513,9 @@ TEST_CASE(ServerUnitFixture, test_prune_superseded_ancestors) {
     unlink(path.c_str());
 }
 
+// (h) With pruning on, the budget counts what a capture supersedes (its
+// restore source included) as freed. Otherwise a deep capture has to evict
+// the shared system/tools head to fit.
 TEST_CASE(ServerUnitFixture, test_budget_counts_superseded_snapshots_as_freed) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3510,6 +3600,9 @@ TEST_CASE(ServerUnitFixture, test_parallel_reservations_do_not_double_credit_sha
     unlink(path.c_str());
 }
 
+// (i) A capture can commit shorter than it reserved (agent-turn replay saves
+// at the backend's position), so an ancestor credited as freed may stay
+// resident. Enforcing the budget after the commit restores the invariant.
 TEST_CASE(ServerUnitFixture, test_budget_enforced_after_shorter_commit) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
     Tokenizer tokenizer;
@@ -3542,6 +3635,10 @@ TEST_CASE(ServerUnitFixture, test_budget_enforced_after_shorter_commit) {
     TEST_ASSERT(cache.enforce_resident_budget(slot).empty());
     unlink(path.c_str());
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// PFlash config tests (model-free)
+// ═══════════════════════════════════════════════════════════════════════
 
 TEST_CASE(ServerUnitFixture, test_pflash_config_defaults) {
     ServerConfig cfg;
@@ -3659,6 +3756,8 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_applies_defaults_and_ove
     TEST_ASSERT(std::fabs(sampler.rep_pen - 1.1f) < 0.001f);
 }
 
+// The stream a request samples from: no "seed" field gives fresh entropy on
+// every request; any explicit seed, zero and UINT64_MAX included, is the seed.
 TEST_CASE(ServerUnitFixture, test_parse_request_sampler_tells_no_seed_from_seed_zero) {
     const SamplingDefaults defaults;
     const uint64_t max_seed = std::numeric_limits<uint64_t>::max();
@@ -3733,6 +3832,17 @@ TEST_CASE(ServerUnitFixture, test_parse_request_sampler_rejects_wrong_non_null_t
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// sampling_no_thinking: per-card sampler defaults for requests whose final
+// thinking state resolves to OFF (e.g. Qwen3.8-Flash-Next's instruct-mode
+// recipe vs. its thinking-mode one). See docs/specs/thinking-budget.md §3.3.
+// ═══════════════════════════════════════════════════════════════════════
+
+// Mirrors the real pipeline in HttpServer::handle_model_request: sampler
+// defaults are parsed before the final thinking state is known, then
+// apply_request_reasoning resolves req.thinking_enabled, then (only when
+// thinking ended up OFF) apply_no_thinking_sampler_defaults backfills the
+// still-omitted fields from the card's no-thinking block.
 namespace {
 static SamplerCfg resolve_request_sampler(const json & body, const ServerConfig & config) {
     SamplerCfg sampler = parse_request_sampler(body, config.sampler_defaults);
@@ -3747,6 +3857,7 @@ static SamplerCfg resolve_request_sampler(const json & body, const ServerConfig 
 }
 }  // namespace
 
+// Qwen3.8-Flash-Next's published thinking vs. instruct sampling sets.
 namespace {
 static ServerConfig qwen4exp_dual_sampling_config() {
     ServerConfig config;
@@ -3916,6 +4027,10 @@ TEST_CASE(ServerUnitFixture, test_sampler_defaults_no_thinking_absent_keeps_toda
     TEST_ASSERT(std::fabs(sampler.pres_pen - 0.0f) < 0.001f);
 }
 
+// A greedy card (`default_sampling: greedy`, Qwen 3.8 27B and DeepSeek V4.1
+// Flash): a request that does not sample decodes greedily with no penalties,
+// whatever the thinking state, so the drafter stays on; one that sets a
+// temperature above 0 gets the card's sampling recipe for what it omits.
 TEST_CASE(ServerUnitFixture, test_greedy_card_samples_only_when_the_request_does) {
     ServerConfig config = qwen4exp_dual_sampling_config();
     config.sampler_defaults.greedy = true;

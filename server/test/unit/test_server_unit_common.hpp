@@ -134,9 +134,10 @@ inline long long current_pid() {
 #endif
 }
 
-// Fixtures use fixed names, and ctest runs each case in its own process, in
-// parallel: each process writes them to a directory of its own, removed at
-// exit.
+// Fixtures use fixed names. Individual ctest runs execute each case in its
+// own process, while check-cpu batches pure-CPU cases sequentially inside
+// parallel worker processes; each process writes into a PID-scoped
+// directory removed at exit.
 inline fs::path test_tmp_path(const char * name) {
     struct ProcessDir {
         long long owner = current_pid();
@@ -582,6 +583,12 @@ struct ServerUnitFixture {};
 
 // Shared mocks and helper fixtures used across test_server_unit shards.
 
+// ─── Explicit query / required-text span mapping ────────────────────────
+// A minimal GPT-2 byte-BPE tokenizer whose vocab reproduces the runtime
+// failure shape: " What" and "What" are distinct tokens, so a standalone
+// query encoding cannot match a prompt where the question's first character
+// merges with the preceding space.
+
 inline std::string test_gpt2_encode(const std::string & text) {
     static const auto fwd = []() {
         std::array<uint32_t, 256> table{};
@@ -703,6 +710,7 @@ inline std::string write_muse_marker_tokenizer_fixture() {
     return path;
 }
 
+// `renderer`: a chat codec's name, or "gemma4" / "laguna" / "bailingmoe3" for those built-in renderers.
 inline std::string render_with(const std::string & renderer, const std::vector<ChatMessage> & messages,
                                bool add_generation_prompt, bool thinking) {
     if (renderer == "gemma4") return render_chat_template(messages, ChatFormat::GEMMA4, add_generation_prompt, thinking);
@@ -712,6 +720,8 @@ inline std::string render_with(const std::string & renderer, const std::vector<C
     }
     return codec_text(renderer, messages, add_generation_prompt, thinking);
 }
+
+// ─── Helper: create an SseEmitter with minimal config ──────────────────
 
 inline json weather_tools() {
     return json::array({
@@ -832,6 +842,7 @@ inline SseEmitter make_emitter(ApiFormat fmt, json tools = json::array(),
                       tools, nullptr, {}, started_in_thinking);
 }
 
+// Concatenate all SSE chunks into a single string.
 inline std::string concat(const std::vector<std::string> & chunks) {
     std::string out;
     for (const auto & c : chunks) out += c;
@@ -846,12 +857,19 @@ inline json responses_turn_tools() {
          {"parameters", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}}}}});
 }
 
+// ═══════════════════════════════════════════════════════════════════════
+// Stop sequences tests
+// ═══════════════════════════════════════════════════════════════════════
+
 inline SseEmitter make_emitter_with_stops(ApiFormat fmt,
                                            const std::vector<std::string> & stops) {
     return SseEmitter(fmt, "test_id_001", "test-model", 10,
                       json::array(), nullptr, stops);
 }
 
+// ── Prefix-aware eviction policy (model-free) ───────────────────────────
+
+// The policy over token vectors held by value.
 inline int select_inline_evict_victim(const std::vector<std::vector<int32_t>> & ids_lru,
                                       const std::vector<bool> * protected_lru = nullptr,
                                       int skip_index = -1,
@@ -862,6 +880,10 @@ inline int select_inline_evict_victim(const std::vector<std::vector<int32_t>> & 
     return luce::common::select_inline_evict_victim(ptrs, protected_lru, skip_index, held_lru);
 }
 
+// Disk Prefix Cache Tests
+// ═══════════════════════════════════════════════════════════════════════
+
+// Minimal mock backend for testing (no GPU needed).
 struct MockBackend : ModelBackend {
     void print_ready_banner() const override {}
     bool pflash_gives_candidate_scores() const override { return candidate_scores; }
@@ -903,6 +925,9 @@ struct PruningSnapshotBackend : ShortInlineSnapshotBackend {
 };
 
 #if !defined(_WIN32)  // socketpair()
+// Serves every generation with `reply`, keeping the state a real backend
+// would: an inline snapshot at the planned cut, and after decode the prompt
+// plus every generated token but the last (sampled, never decoded).
 struct ScriptedReplyBackend : MockBackend {
     std::vector<int32_t> reply;
     std::vector<std::vector<int32_t>> prompts;
@@ -945,6 +970,8 @@ struct ScriptedReplyBackend : MockBackend {
     }
 };
 
+// Qwen-shaped vocabulary: the think and tool markers are single tokens, and
+// "\n\n" and "\n\n\n" are distinct newline tokens.
 inline std::string write_thinking_tool_tokenizer_fixture() {
     std::string printable = "\n";
     for (char c = ' '; c <= '~'; ++c) printable += c;
@@ -954,6 +981,8 @@ inline std::string write_thinking_tool_tokenizer_fixture() {
          "</tool_call>", "<tool_response>", "</tool_response>"});
 }
 
+// The concurrent engine samples `reply` for every request: the token that
+// ends each prompt's prefill, then one token per decode step.
 class ScriptedReplyEngine final : public BatchEngine {
 public:
     int32_t eos = -1;
@@ -999,6 +1028,13 @@ struct ScriptedReplySeqBackend : MockBackend {
 
 #endif  // #if !defined(_WIN32)  // socketpair()
 #if defined(LUCE_CHAT_GOLDEN_DIR)
+// ── Chat golden corpus (test/chat_golden) ──────────────────────────────────
+// The prompt Lucebox serves must be the one the model's official chat template
+// renders; test/chat_golden/generate.py writes those references.
+// known_divergences.json lists the cases that still differ, each with the
+// reason. A case that differs without a listing fails, and so does a listed
+// case that now matches, so the list stays the current state.
+
 template <typename Json = json>
 inline Json read_chat_golden(const std::string & name) {
     std::ifstream in(std::string(LUCE_CHAT_GOLDEN_DIR) + "/" + name);
@@ -1006,6 +1042,7 @@ inline Json read_chat_golden(const std::string & name) {
     return Json::parse(in);
 }
 
+// Where `got` first leaves `want`, with the text around it.
 inline std::string chat_golden_diff(const std::string & want, const std::string & got) {
     size_t at = 0;
     while (at < want.size() && at < got.size() && want[at] == got[at]) ++at;
@@ -1033,6 +1070,8 @@ inline std::string chat_golden_token_diff(const std::vector<int32_t> & want,
            "\n      official: " + piece(want) + "\n      lucebox:  " + piece(got);
 }
 
+// Compares every case against its listing in known_divergences.json[`section`][`model`];
+// `check` returns "" when the case matches, else what differs. Returns the failures.
 inline std::string check_chat_golden(
         const std::string & model, const std::string & section, const json & cases,
         const std::function<std::string(const std::string &, const json &)> & check) {
@@ -1060,6 +1099,8 @@ inline std::string check_chat_golden(
     return failures;
 }
 
+// With LUCE_CHAT_GOLDEN_DUMP set to a directory, Lucebox's prompt for each case is written
+// there as <model>.<path>.<case>.txt, to read beside expected/<model>.json.
 inline void dump_chat_golden(std::string key, const std::string & id,
                              const std::string & text) {
     const char * dir = std::getenv("LUCE_CHAT_GOLDEN_DUMP");
@@ -1068,6 +1109,9 @@ inline void dump_chat_golden(std::string key, const std::string & id,
     std::ofstream(std::string(dir) + "/" + key + "." + id + ".txt", std::ios::binary) << text;
 }
 
+// The tokenizer the checks render with: the real one when `env` names the model's GGUF
+// (token IDs are then compared too), else a byte-level fixture with the model's control
+// tokens, which round-trips any prompt text exactly.
 struct ChatGoldenTokenizer {
     Tokenizer tokenizer;
     bool real = false;
@@ -1092,6 +1136,7 @@ struct ChatGoldenTokenizer {
     }
 };
 
+// As typed in the Qwen3.8 GGUFs: control, then user-defined.
 inline const std::vector<std::string> kQwenControlTokens = {
     "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|vision_start|>", "<|vision_end|>", "<|image_pad|>"};
 
@@ -1099,6 +1144,9 @@ inline const std::vector<std::string> kQwenUserDefinedTokens = {
     "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"};
 
 #if !defined(_WIN32)  // socketpair()
+// The prompt the server builds for an OpenAI chat request `body`, through the whole
+// request path (API parsing, normalization, rendering, tokenization).
+// `reply` (end of turn appended) is what the model generates; `wire` gets the response.
 inline std::vector<int32_t> chat_golden_served_prompt(
         Tokenizer & tokenizer, const ServerConfig & config, nlohmann::ordered_json body,
         std::string & error, std::vector<int32_t> reply = {}, std::string * wire_out = nullptr) {
@@ -1133,6 +1181,7 @@ inline std::vector<int32_t> chat_golden_served_prompt(
     return backend.prompts[0];
 }
 
+// Gemma 4's special tokens, typed as its GGUFs type them.
 inline const std::vector<std::string> kGemmaControlTokens = {
     "<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>", "<|think|>", "<|tool>", "<tool|>"};
 
@@ -1141,6 +1190,8 @@ inline const std::vector<std::string> kGemmaUserDefinedTokens = {
 
 #endif  // #if !defined(_WIN32)  // socketpair()
 #endif  // #if defined(LUCE_CHAT_GOLDEN_DIR)
+// A hit whose backend snapshot is gone (a deferred snapshot a live
+// continuation consumed) is dropped and the next deepest entry restored.
 struct SlotSetBackend : MockBackend {
     std::map<int, int> positions;
     bool cuts_at_restore_points = false;
@@ -1307,6 +1358,8 @@ private:
 };
 
 #endif  // #if !defined(_WIN32)
+// Keeps a prefix of the input that fits the requested ratio, so the target
+// ceiling check sees a real compression.
 struct MockPflashBudgetBackend : MockBackend {
     int compress_calls = 0;
     CompressRequest last_request;
@@ -1362,6 +1415,8 @@ inline PflashSystemPromptCase pflash_long_system_prompt_case(
     return out;
 }
 
+// Failure policy D5: the drafter fails the way the R9700 did on 9 Oct
+// (non-finite request-probe scores, empty result).
 namespace luce::common { void set_last_error(std::string msg); }
 
 struct MockPflashFailingBackend : MockBackend {
@@ -1428,6 +1483,10 @@ inline PflashFallbackRun run_pflash_fallback_case(int max_ctx, int max_output) {
     return run;
 }
 
+// ─── MockBackendWithLayout ──────────────────────────────────────────────
+// Extends MockBackend with a real ggml_context so DiskPrefixCache can
+// iterate tensors in compute_layout_id and write a real .dkv file.
+// KV: one layer, K=[16,32,4,1] F32 + V=[32,16,4,1] F32.
 struct MockBackendWithLayout : MockBackend {
     static constexpr int     kNLayer  = 1;
     static constexpr int64_t kHeadDim = 16;
@@ -1485,11 +1544,14 @@ struct MockBackendWithLayout : MockBackend {
     int  snapshot_cur_pos(int) const override { return kMaxPos; }
 };
 
+// Helper: recursively remove a directory.
 inline void rm_rf(const std::string & path) {
     std::error_code ec;
     fs::remove_all(path, ec);
 }
 
+// Layout mock with a settable live position that can also adopt
+// deserialized snapshots (lookup path).
 struct MockBackendWithAdopt : MockBackendWithLayout {
     std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> adopted_;
     int adopted_cur_pos_ = 0;
@@ -1532,6 +1594,7 @@ inline std::vector<std::string> dkv_files(const std::string & dir) {
     return out;
 }
 
+// Size of one snapshot file the mock produces for a key of `n` tokens.
 inline uint64_t one_file_size(MockBackendWithAdopt & backend, const std::string & dir, int n) {
     rm_rf(dir);
     DiskCacheConfig cfg; cfg.cache_dir = dir; cfg.min_tokens = 1;
@@ -1547,6 +1610,9 @@ inline uint64_t one_file_size(MockBackendWithAdopt & backend, const std::string 
     return size;
 }
 
+// Snapshot payloads in real host ggml buffers, one per slot, so the server
+// can detach them for the disk writer and adopt them back. A payload of
+// `pos` positions holds one F32 tensor [4, pos] filled with `pos`.
 struct DiskPayloadBackend : MockBackend {
     struct Payload {
         ggml_context * ctx = nullptr;
@@ -1646,6 +1712,10 @@ inline ServerConfig disk_session_config(const std::string & dir) {
 }
 
 #if !defined(_WIN32)
+// A concurrent engine whose checkpoints live in the backend's snapshot
+// slots (as Qwen's paged checkpoints do): a capture replaces the slot's
+// payload and leaves the old one displaced; restoring checkpoint 64 reads
+// the disk staging slot.
 class DiskCheckpointEngine final : public BatchEngine {
 public:
     explicit DiskCheckpointEngine(DiskPayloadBackend & backend)
@@ -1844,6 +1914,12 @@ struct StderrCapture {
     }
 };
 
+// ── The unified view ─────────────────────────────────────────────────────
+
+// Scores every candidate (a line, a paragraph ending in a blank line, or ``chunk`` tokens) with
+// ``score(segment text, prompt text)`` and returns the candidate scores the unified path admits units by; the
+// selection itself is ignored there.
+// ``Base`` MockBackend, or DiskPayloadBackend for a server with the disk session cache.
 template <class Base>
 struct MockUnifiedBackendT : Base {
     const Tokenizer * tokenizer = nullptr;
@@ -1976,6 +2052,9 @@ struct UnifiedOptions {
     std::vector<std::string> control_tokens;    // target tokenizer control tokens (empty = default Qwen)
 };
 
+// One server with the unified view, the turns in order. By default one fixture tokenizer is target and drafter, so
+// every token boundary is shared; ``distinct_drafter`` gives the drafter its own merges. ``region_tools`` nullptr
+// lists no tool (PFLASH_REGION_TOOLS set empty; unset would be the "*" default).
 inline UnifiedRun run_unified_session(const std::vector<json> & turns, const json & tools, const char * region_tools,
                                       int threshold, const UnifiedScore & score, int chunk = 0,
                                       float keep_ratio = 0.3f, const char * recall = nullptr,
@@ -2134,6 +2213,7 @@ inline UnifiedRun run_unified_session(const std::vector<json> & turns, const jso
     return run;
 }
 
+// "Line i: plain filler text here[ mark]\n" for i in 1..lines.
 inline std::string unified_doc(int lines, const std::map<int, std::string> & marks,
                                const std::string & prefix = "Line ") {
     std::string out;
@@ -2152,6 +2232,7 @@ inline size_t unified_occurrences(const std::string & text, const std::string & 
     return n;
 }
 
+// Wants the kiwi line when the prompt asks KIWI?, the mango line when it asks MANGO?.
 inline double unified_fruit_score(const std::string & segment, const std::string & prompt) {
     double score = 1.0;
     if (prompt.find("KIWI?") != std::string::npos && segment.find("kiwi") != std::string::npos) score += 50.0;
@@ -2163,6 +2244,7 @@ inline json unified_tool_call(const std::string & id, const std::string & name, 
     return {{"id", id}, {"type", "function"}, {"function", {{"name", name}, {"arguments", arguments.dump()}}}};
 }
 
+// The error HttpServer's constructor throws with --pflash on (empty: it started), under the caller's environment.
 inline std::string pflash_startup_error(bool remote_drafter, bool candidate_scores = true) {
     Tokenizer tokenizer;
     auto backend = std::make_unique<MockBackend>();
@@ -2179,6 +2261,7 @@ inline std::string pflash_startup_error(bool remote_drafter, bool candidate_scor
     return "";
 }
 
+// The four lines of paragraph ``p`` of unified_paragraph_doc().
 inline std::string unified_paragraph_lines(int p, const std::map<int, std::string> & marks) {
     std::string out;
     for (int i = 1; i <= 4; ++i) {
@@ -2190,6 +2273,8 @@ inline std::string unified_paragraph_lines(int p, const std::map<int, std::strin
     return out;
 }
 
+// Paragraphs of four lines "P<p> line <i>: filler text[ mark]\n", each followed by a blank line; a mark goes on line
+// 3 of its paragraph, and paragraph ``gap`` gets a second blank line.
 inline std::string unified_paragraph_doc(int paragraphs, const std::map<int, std::string> & marks, int gap = -1) {
     std::string out;
     for (int p = 1; p <= paragraphs; ++p) {
@@ -2199,6 +2284,8 @@ inline std::string unified_paragraph_doc(int paragraphs, const std::map<int, std
     return out;
 }
 
+// ``served`` is a paged form of ``raw``: every served line is the next raw line, a marker for the raw lines it
+// hides, or the one preamble, whose counts agree. "" when it holds, else what broke.
 inline std::string unified_check_paged(const std::string & served, const std::string & raw) {
     const auto split = [] (const std::string & text) {
         std::vector<std::string> out;
@@ -2250,6 +2337,7 @@ inline std::string unified_check_paged(const std::string & served, const std::st
     return "";
 }
 
+// The content of the ``nth`` (0-based) message of ``role`` in a rendered Qwen prompt.
 inline std::string unified_rendered_content(const std::string & text, const std::string & role, int nth) {
     const std::string open = "<|im_start|>" + role + "\n";
     size_t at = 0;
