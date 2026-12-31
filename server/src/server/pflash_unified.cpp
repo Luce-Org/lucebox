@@ -985,7 +985,13 @@ nlohmann::json view_to_json(const View & view) {
         });
     }
     json pieces = json::array();
-    for (const auto & p : view.pieces) pieces.push_back(json::array({p.begin, p.end, p.kind, p.region, p.turn}));
+    for (const auto & p : view.pieces) {
+        if (p.unit_begin >= 0 && p.unit_end > p.unit_begin) {
+            pieces.push_back(json::array({p.begin, p.end, p.kind, p.region, p.turn, p.unit_begin, p.unit_end}));
+        } else {
+            pieces.push_back(json::array({p.begin, p.end, p.kind, p.region, p.turn}));
+        }
+    }
     return {{"format", 1}, {"lineage", view.lineage}, {"version", view.version}, {"config", view.config},
             {"raw_tokens", view.raw_tokens}, {"raw_gen_begin", view.raw_gen_begin},
             {"drafter_ids", view.drafter_ids}, {"drafter_gen_begin", view.drafter_gen_begin},
@@ -1086,6 +1092,15 @@ bool view_from_json(const nlohmann::json & j, View & out, std::string & error) {
                 p.region >= (int) v.regions.size()) {
                 error = "piece";
                 return false;
+            }
+            if (jp.size() >= 7) {
+                p.unit_begin = jp.at(5).get<int>();
+                p.unit_end = jp.at(6).get<int>();
+                if (p.region < 0 || p.unit_begin < 0 || p.unit_begin >= p.unit_end ||
+                    p.unit_end > v.regions[(size_t) p.region].layout.units()) {
+                    error = "piece unit range";
+                    return false;
+                }
             }
             v.pieces.push_back(std::move(p));
         }

@@ -62,6 +62,10 @@ struct PrefixStorePlan {
     // skip the duplicate Mode-5 0.8B drafter pass and let KVFlash manage its
     // VRAM pool directly with GPU-K2 exact-mass TF-Rewind.
     bool skip_mode5_drafter = false;
+    // Pre-computed 64-token chunk scores from HTTP Unified PFlash v3 (for
+    // served prompt_tokens) so backends without GPU-K2 TF-Rewind (e.g. Muse
+    // Glimmer) can run Mode-5 recall directly with zero duplicate drafter pass.
+    std::vector<float> pflash_chunk_scores;
 };
 
 struct PrefixStoreAdmission {

@@ -23,6 +23,7 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include "common/batching/kv_slot_residency.h"
 #include "pflash/pflash_drafter.h"
 #include <list>
 #include <memory>
@@ -53,6 +54,7 @@ struct MuseGlimmerBackendConfig {
     int             max_concurrency = 1;
     int64_t         kv_pool_tokens = 0;
     size_t          kv_pool_reserve_bytes = 0;
+    int             kvflash_drafter_gpu = -1;
     std::string     mmproj_path;
     int             mmproj_gpu = -1;
     size_t          max_request_images = MAX_REQUEST_IMAGES;
@@ -121,6 +123,7 @@ struct MuseGlimmerSnapshot {
     std::vector<int32_t>  tokens;
     std::vector<float>    last_logits;
     int32_t               last_tok = -1;
+    KvSlotResidency::Snapshot kvflash_snap;
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 };
@@ -166,7 +169,8 @@ struct MuseGlimmerPagedCache {
     std::vector<ggml_tensor *> v;
     ggml_tensor * full_block_table = nullptr;  // [max_blocks_per_seq, n_slots] I32
     ggml_tensor * swa_block_table  = nullptr;  // [swa_ring_blocks, n_slots] I32
-    ggml_tensor * kv_seq_lens      = nullptr;  // [n_slots] I32
+    ggml_tensor * kv_seq_lens      = nullptr;  // [n_slots] I32 (SWA/logical)
+    ggml_tensor * full_kv_seq_lens = nullptr;  // [n_slots] I32 (compact resident under KVFlash; else alias of kv_seq_lens)
 
     // Contiguous per-slot DFlash2 feature ring + tree scratch tail + dead row.
     ggml_tensor * target_feat_all = nullptr;
@@ -279,6 +283,10 @@ public:
 
     void print_ready_banner() const override;
     BatchEngine * batch_engine() override;
+    KvFlashStatus kvflash_status() const override;
+    bool supports_coop_kvflash_scores() const override {
+        return kvflash_active() && kvflash_prefill_reselect_ == 5;
+    }
 
     bool supports_images() const override { return image_input_; }
     std::string image_placeholder() const override;
@@ -420,6 +428,26 @@ private:
     bool                  pflash_drafter_loaded_ = false;
     std::mutex            pflash_drafter_mu_;
     void free_pflash_drafter_locked();
+
+    // KVFlash 2.0 bounded residency (13 full-attention NoPE layers, Mode 5 cross-tok recall)
+    struct KvFlashChatState;
+    int                   kvflash_tokens_ = 0;
+    int                   kvflash_prefill_reselect_ = 0;
+    int                   kvflash_recall_blocks_ = 0;
+    int                   kvflash_select_unit_ = 10;
+    int                   kvflash_preamble_reserve_ = 0;
+    std::string           kvflash_drafter_path_;
+    std::atomic<bool>     kvflash_drafter_failed_{false};
+    std::unique_ptr<KvFlashChatState> kvflash_chat_;
+    bool kvflash_active() const { return kvflash_tokens_ > 0; }
+    int  kvflash_drafter_gpu() const;
+    bool kvflash_load_drafter_locked();
+    bool kvflash_load_drafter();
+    bool kvflash_score_pflash2(const std::vector<int32_t> & ids, int chunk_tokens,
+                               std::vector<float> & out, double & ms_out, int & segs_out);
+    void kvflash_find_chat_bounds(const std::vector<int32_t> & prompt,
+                                  int & preamble_end, int & last_user_r,
+                                  int * terminal_cut = nullptr) const;
 
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};

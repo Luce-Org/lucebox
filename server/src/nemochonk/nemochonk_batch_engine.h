@@ -41,9 +41,10 @@ public:
     // Flushes any deferred checkpoints and clears live L1 residency state on
     // all slots (e.g. around park()/unpark() or cache zeroing).
     void invalidate_live_slots();
-    bool flush_deferred_slot(int slot);
+    bool flush_deferred_slot(int slot, bool drop_on_fail = true);
     void flush_all_deferred_slots();
     void clear_deferred_checkpoint_ref(int cp_idx);
+    void drain_invalidated_prefix_slots(std::vector<int> & out_slots) override;
     bool has_cache1() const { return cache1_ready_ && cache1_.buf != nullptr; }
     bool has_active_slots() const;
     size_t cache1_bytes() const;
@@ -123,6 +124,16 @@ private:
         bool last_had_images = false;
         bool live_dirty = false;
         int deferred_checkpoint = -1;
+        int last_checkpoint_idx = -1;
+        uint64_t last_checkpoint_gen = 0;
+        // Two-pass DSA recall tail state (active only when cache.kvflash != nullptr)
+        bool tail_saved = false;
+        bool tail_pass_done = false;
+        int  tail_pos = -1;
+        NemochonkGdnStateSave tail_gdn_save;
+        std::vector<float> tail_pending_h;
+        bool tail_mtp_ok = false;
+        int  tail_mtp_cur_pos = 0;
     };
 
     // Prefix-store payloads live directly in owner_.snapshots_[0..63] (with
@@ -139,7 +150,13 @@ private:
     NemochonkCache prefix_layout_cache_;
     Slot slots_[kSlots];
     uint64_t use_seq_ = 0;
+    uint64_t snapshot_gen_ = 0;
+    std::vector<int> invalidated_prefix_slots_;
     PinnedTransfer transfer_;
+
+    void record_invalidated_prefix_slot(int cp_idx);
+    void clear_invalidated_prefix_slot(int cp_idx);
+    void rollback_captured_checkpoint(int cp_idx);
 
     NemochonkCache & cache_of(int slot);
     const NemochonkCache & cache_of(int slot) const;

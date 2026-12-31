@@ -5,6 +5,7 @@
 #include "common/gguf_mmap.h"
 #include "common/gpu_runtime_compat.h"
 #include "common/parallel_upload.h"
+#include "nemochonk_cache.h"
 #include "nemochonk_graph.h"
 #include "nemochonk_hot.h"
 #include "ggml-cuda.h"
@@ -680,7 +681,8 @@ bool load_nemochonk_model(const std::string & path,
                           int num_slots,
                           size_t target_pflash_reserve_bytes,
                           size_t expert_pflash_reserve_bytes,
-                          NemoChonkPlacementPlan * plan) {
+                          NemoChonkPlacementPlan * plan,
+                          int * kvflash_pool_tokens) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     const int target_device = backend && ggml_backend_is_cuda(backend)
         ? ggml_backend_cuda_get_device_id(backend) : -1;
@@ -1454,37 +1456,6 @@ bool load_nemochonk_model(const std::string & path,
     }
     const int max_ctx_used = max_ctx > 0 ? max_ctx : 8192;
     const size_t ctx_pad = (size_t) (((max_ctx_used + 255) / 256) * 256);
-    const size_t ssm_channels = (size_t) ssm_grp * (ssm_state + 3 * (ssm_state + ssm_inner / ssm_grp));
-    const size_t mtp_cache_tokens = out.mtp.present
-        ? (size_t) std::min<uint32_t>((uint32_t) (((max_ctx_used + 255) / 256) * 256),
-                                      (uint32_t) NEMOCHONK_MTP_CACHE_TOKENS)
-        : 0;
-    const size_t rollback_bytes_one = out.mtp.present
-        ? (size_t) n_recr_layers *
-              ((size_t) (ssm_conv - 1) * ssm_channels * NEMOCHONK_MTP_MAX_VERIFY * sizeof(float) +
-               (size_t) ((3 * ssm_state + 2) * ssm_grp) * NEMOCHONK_MTP_MAX_VERIFY * 3 * sizeof(float))
-        : 0;
-    const size_t cache_bytes_one =
-        (size_t) n_attn_layers *
-            ((size_t) (2 * (int) head_k + (int) idx_dim) * ctx_pad * 2) +
-        (size_t) n_recr_layers *
-            ((size_t) ssm_state * ssm_state * ssm_grp * sizeof(float) +
-             (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float)) +
-        (out.mtp.present
-            ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
-            : 0) +
-        rollback_bytes_one;
-    const int slots = std::clamp(num_slots, 1, 2);
-    // Each concurrent serving slot owns a cache. When reloading during
-    // unpark(), those caches are already allocated on `backend` so target_free
-    // already reflects them.
-    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * (size_t) slots;
-    // Placement knobs (defaults are the fast/safe automatic config):
-    //   NEMOCHONK_TARGET_EXPERT_LAYERS=N  place the first N MoE layers' routed
-    //                                    expert stacks on the target (0 = none)
-    //   NEMOCHONK_TARGET_RESERVE_MB=N    target memory kept free for caches +
-    //                                    graph workspace when auto-sizing
-    //                                    (default: the device's headroom)
     size_t reserve_bytes = nemochonk_device_headroom_bytes(target_device);
     if (const char * r = std::getenv("NEMOCHONK_TARGET_RESERVE_MB")) {
         if (r[0]) {
@@ -1498,6 +1469,61 @@ bool load_nemochonk_model(const std::string & path,
     if (ggml_backend_dev_t target_dev = ggml_backend_get_device(backend)) {
         ggml_backend_dev_memory(target_dev, &target_free, &target_total);
     }
+    const int slots = std::clamp(num_slots, 1, 2);
+    const size_t ssm_channels = (size_t) ssm_grp * (ssm_state + 3 * (ssm_state + ssm_inner / ssm_grp));
+    const size_t mtp_cache_tokens = out.mtp.present
+        ? (size_t) std::min<uint32_t>((uint32_t) (((max_ctx_used + 255) / 256) * 256),
+                                      (uint32_t) NEMOCHONK_MTP_CACHE_TOKENS)
+        : 0;
+    const size_t rollback_bytes_one = out.mtp.present
+        ? (size_t) n_recr_layers *
+              ((size_t) (ssm_conv - 1) * ssm_channels * NEMOCHONK_MTP_MAX_VERIFY * sizeof(float) +
+               (size_t) ((3 * ssm_state + 2) * ssm_grp) * NEMOCHONK_MTP_MAX_VERIFY * 3 * sizeof(float))
+        : 0;
+    int req_pool = kvflash_pool_tokens ? *kvflash_pool_tokens : 0;
+    if (req_pool < 0) {
+        const size_t fixed_non_kv_one =
+            (size_t) n_attn_layers * ((size_t) idx_dim * ctx_pad * 2) +
+            (size_t) n_recr_layers *
+                ((size_t) ssm_state * ssm_state * ssm_grp * sizeof(float) +
+                 (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float)) +
+            (out.mtp.present
+                ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
+                : 0) +
+            rollback_bytes_one;
+        const size_t fixed_weights =
+            dense_bytes_est + (expert_backend ? 0 : total_expert_bytes);
+        const size_t fixed_total =
+            fixed_weights +
+            (caches_already_allocated ? 0 : fixed_non_kv_one * (size_t) slots) +
+            reserve_bytes;
+        const size_t kv_bpt =
+            (size_t) n_attn_layers * ((size_t) (2 * (int) head_k) * 2) * (size_t) slots;
+        KvFlashAutoBudget kvf_budget;
+        kvf_budget.free_bytes = (int64_t) target_free;
+        kvf_budget.reserve_bytes = (int64_t) fixed_total;
+        kvf_budget.bytes_per_token = (int64_t) kv_bpt;
+        req_pool = nemochonk_effective_kvflash_pool(max_ctx_used, -1, kvf_budget);
+        if (kvflash_pool_tokens) *kvflash_pool_tokens = req_pool;
+    }
+    const size_t kv_pad = (req_pool > 0 && req_pool < max_ctx_used)
+        ? (size_t) (((req_pool + 255) / 256) * 256)
+        : ctx_pad;
+    const size_t cache_bytes_one =
+        (size_t) n_attn_layers *
+            ((size_t) (2 * (int) head_k) * kv_pad * 2 +
+             (size_t) idx_dim * ctx_pad * 2) +
+        (size_t) n_recr_layers *
+            ((size_t) ssm_state * ssm_state * ssm_grp * sizeof(float) +
+             (size_t) (ssm_conv - 1) * ssm_channels * sizeof(float)) +
+        (out.mtp.present
+            ? (size_t) (2 * (int) head_k + (int) idx_dim) * mtp_cache_tokens * 2
+            : 0) +
+        rollback_bytes_one;
+    // Each concurrent serving slot owns a cache. When reloading during
+    // unpark(), those caches are already allocated on `backend` so target_free
+    // already reflects them.
+    const size_t cache_bytes = caches_already_allocated ? 0 : cache_bytes_one * (size_t) slots;
     // Optional Q4_0 shadow copy of Q8_0 output.weight for speculative MTP
     // drafting when MTP (including grouped-column rollback) is enabled and
     // target VRAM reports comfortable headroom.

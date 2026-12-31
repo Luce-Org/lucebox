@@ -274,6 +274,14 @@ public:
     // Optional prefix-checkpoint admission. Unsupported engines remain on
     // cold admission and never receive a plan from the scheduler.
     virtual bool supports_prefix_store() const { return false; }
+    // True when the engine consumes cooperative KVFlash/PFlash score fields
+    // in PrefixStorePlan (skip_mode5_drafter / pflash_chunk_scores) even if
+    // prefix-cache checkpoints are disabled.
+    virtual bool supports_coop_kvflash_scores() const { return false; }
+    // Drain cache-slot indices whose backing checkpoints were asynchronously
+    // dropped by the engine (e.g. a deferred L1 checkpoint that could not be
+    // materialized when its live slot was overwritten or invalidated).
+    virtual void drain_invalidated_prefix_slots(std::vector<int> & /*out_slots*/) {}
     // True when the engine accepts image-aware cache_key() token sequences in
     // scheduler prefix planning/capture/restore (RAM-only, no disk persistence)
     // instead of capping image requests at first_image_begin().
