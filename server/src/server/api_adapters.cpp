@@ -379,6 +379,15 @@ TokenDelivery classify_generated_token(
     const std::string & raw = tokenizer.raw_token(token);
     // Decode once and reuse below; the Muse block needs the piece too.
     const std::string piece = tokenizer.token_text(token);
+    const bool ends_turn = token == tokenizer.eos_id() || token == tokenizer.eos_chat_id();
+
+    // The grammar admits a token in the JSON for its text, also one that would
+    // open a call or the thinking elsewhere. Control tokens are not text.
+    if (emitter.in_json_answer()) {
+        if (ends_turn || tokenizer.is_control_token(token)) return TokenDelivery::kSkip;
+        text = piece;
+        return TokenDelivery::kText;
+    }
 
     // Muse Glimmer turn envelope (only with the muse-glimmer codec).
     // Match on raw_token: token_text() decodes BPE/SentencePiece and can
@@ -392,9 +401,7 @@ TokenDelivery classify_generated_token(
         if (muse == 3) return TokenDelivery::kThinkTag;
     }
 
-    if (token == tokenizer.eos_id() || token == tokenizer.eos_chat_id()) {
-        return TokenDelivery::kSkip;
-    }
+    if (ends_turn) return TokenDelivery::kSkip;
 
     if (emitter.suppress_undeclared_tool_protocol_token(raw)) {
         return TokenDelivery::kSkip;

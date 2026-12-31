@@ -3629,13 +3629,16 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
         return false;
     }
     if (is_custom && !header.empty()) {
-        // The client's grammar describes the answer's text, unless it admits
-        // what every header of the model starts with: then it has its own.
-        const std::string other = chat_codec_->call_header({});
-        const auto shared = std::mismatch(header.begin(), header.end(), other.begin(), other.end());
-        gbnf::Matcher whole(*matcher);
-        whole.accept_bytes(std::string(header.begin(), shared.first));
-        if (whole.dead()) {
+        // The client's grammar describes the answer's text, unless it admits a
+        // header of the model: the answer's, a thought's or a call's.
+        std::vector<std::string> headers{header, http_detail::default_thinking_open(config_.arch)};
+        for (const auto & tool : req.tools) headers.push_back(chat_codec_->call_header(tool_definition_name(tool)));
+        const bool has_own = std::any_of(headers.begin(), headers.end(), [&](const std::string & own) {
+            gbnf::Matcher start(*matcher);
+            start.accept_bytes(own);
+            return !own.empty() && !start.dead();
+        });
+        if (!has_own) {
             std::string root = "message";
             while (grammar.find(root) != std::string::npos) root += "-x";
             auto with_header = gbnf::Matcher::compile(
