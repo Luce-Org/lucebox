@@ -867,9 +867,29 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_rejects_unsupported_constraint
              R"({"$defs":{"Obj":{"type":"object"}},"$ref":"#/$defs/Obj","minProperties":1})",
              R"({"allOf":[{"properties":{"a":{"type":"integer"}},"minProperties":1},{"properties":{"b":{"type":"integer"}}}]})",
              R"({"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}},"minProperties":1}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","minProperties":1},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","multipleOf":5},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","uniqueItems":true},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","contains":{"const":1}},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
          }) {
         CHECK_THROW(std::runtime_error, json_schema_to_grammar(parse(text)));
     }
+    expect_rejected(R"({"type":"object","minProperties":1.0})", "Unsupported JSON schema keyword 'minProperties'");
+    expect_rejected(R"({"type":"object","minProperties":-1.0})", "minProperties must be non-negative");
+    expect_rejected(R"({"type":"object","minProperties":1.5})", "minProperties must be a non-negative integer");
+    expect_rejected(R"({"type":"object","minProperties":null})", "minProperties must be a non-negative integer");
+    expect_rejected(R"({"type":"object","minProperties":false})", "minProperties must be a non-negative integer");
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(
+        nlohmann::ordered_json{{"type", "object"}, {"minProperties", std::numeric_limits<double>::quiet_NaN()}}));
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(
+        nlohmann::ordered_json{{"type", "object"}, {"minProperties", std::numeric_limits<double>::infinity()}}));
+    expect_rejected(
+        R"({"allOf":[{"$ref":"#/$defs/A","minProperties":1},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+        "minProperties");
+    // Normal allOf with $ref continues to work without regression.
+    const auto allof_ref_ok = json_schema_to_grammar(parse(
+        R"({"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})"));
+    CHECK(matches(allof_ref_ok, R"({"a":1,"b":2})"));
     CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(
         parse(R"({"type":"array","items":{"type":"integer"},"uniqueItems":true})"), {}));
 
@@ -899,6 +919,16 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_rejects_unsupported_constraint
         R"({"type":"object","properties":{"a":{"type":"integer"}},"minProperties":0})"));
     CHECK(matches(zero_min_props_typed, "{}"));
     CHECK(matches(zero_min_props_typed, R"({"a":1})"));
+
+    const auto zero_float_min_props = json_schema_to_grammar(parse(
+        R"({"type":"object","minProperties":0.0})"));
+    CHECK(matches(zero_float_min_props, "{}"));
+    CHECK(matches(zero_float_min_props, R"({"a":1})"));
+
+    const auto neg_zero_float_min_props = json_schema_to_grammar(parse(
+        R"({"type":"object","minProperties":-0.0})"));
+    CHECK(matches(neg_zero_float_min_props, "{}"));
+    CHECK(matches(neg_zero_float_min_props, R"({"a":1})"));
 
     // Property names matching those keywords are ordinary keys, not constraints.
     const auto keyword_prop_names = json_schema_to_grammar(parse(R"({

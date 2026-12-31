@@ -1389,12 +1389,28 @@ public:
         }
         if (schema.contains("minProperties")) {
             const json & val = schema["minProperties"];
-            if (!val.is_number_integer()) {
+            if (val.is_number_unsigned()) {
+                if (val.get<uint64_t>() > 0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else if (val.is_number_integer()) {
+                const int64_t s = val.get<int64_t>();
+                if (s < 0) {
+                    _errors.push_back("minProperties must be non-negative: " + schema.dump());
+                } else if (s > 0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else if (val.is_number_float()) {
+                const double d = val.get<double>();
+                if (!std::isfinite(d) || std::trunc(d) != d) {
+                    _errors.push_back("minProperties must be a non-negative integer: " + schema.dump());
+                } else if (d < 0.0) {
+                    _errors.push_back("minProperties must be non-negative: " + schema.dump());
+                } else if (d > 0.0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else {
                 _errors.push_back("minProperties must be a non-negative integer: " + schema.dump());
-            } else if (!val.is_number_unsigned() && val.get<int64_t>() < 0) {
-                _errors.push_back("minProperties must be non-negative: " + schema.dump());
-            } else if ((val.is_number_unsigned() ? val.get<uint64_t>() : static_cast<uint64_t>(val.get<int64_t>())) > 0) {
-                _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
             }
         }
         if (schema.contains("contains")) {
@@ -1499,6 +1515,9 @@ public:
             std::string hybrid_name = name;
             std::unordered_set<std::string> ref_chain;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
+                if (comp_schema.is_object() && !_check_unsupported_constraints(comp_schema)) {
+                    return;
+                }
                 if (comp_schema.contains("$ref")) {
                     if (!comp_schema["$ref"].is_string()) {
                         _errors.push_back("Invalid $ref in allOf");
@@ -1516,9 +1535,6 @@ public:
                     add_component(_refs[ref], is_required);
                     ref_chain.erase(ref);
                 } else {
-                    if (comp_schema.is_object() && !_check_unsupported_constraints(comp_schema)) {
-                        return;
-                    }
                     if (schema_type.is_string()) {
                         if (comp_schema.contains("type") && comp_schema["type"].is_string() &&
                             comp_schema["type"] != schema_type) {

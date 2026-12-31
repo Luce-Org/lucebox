@@ -34,7 +34,7 @@ Pydantic commonly emits `uniqueItems: true` for `set[int]` and `multipleOf` for 
 
 ## 3. What Structured Output Means
 
-When a client sends an LLM request with `response_format`, `output_format`, or `text.format`, the server forces the model's token generation to conform to a schema (constrained decoding). At each decode step, any token that cannot legally continue the output according to the compiled grammar is masked out (`-INFINITY`) before sampling.
+When a client sends an LLM request with `response_format`, `output_format`, or `text.format`, the server forces the model's token generation to conform to a schema (constrained decoding). At each decode step, `sample_logits()` first draws a token via `sample_logits_chain()` and checks whether the grammar allows it; only if the token is rejected does it mask the logits to allowed tokens (`-INFINITY` for disallowed tokens, trying `content_only=true` first with a fallback to the full mask) and redraw.
 
 ---
 
@@ -50,20 +50,21 @@ The end-to-end execution path in Lucebox is:
 
 ```text
 HTTP Request (response_format / output_format / text.format)
-  -> http_detail::request_output_format()      (server/src/server/http_server.cpp:3268)
+  -> http_detail::request_output_format()      (server/src/server/http_server.cpp:3273)
      Parses into nlohmann::ordered_json to preserve property order.
-  -> http_detail::output_format_schema()       (server/src/server/http_server.cpp:3294)
+  -> http_detail::output_format_schema()       (server/src/server/http_server.cpp:3300)
      Normalizes json_object / json_schema / grammar request formats.
-  -> HttpServer::attach_output_constraint()    (server/src/server/http_server.cpp:3554)
+  -> HttpServer::attach_output_constraint()    (server/src/server/http_server.cpp:3557)
      Calls output_constraint_grammar(schema, openers) (http_server.cpp:3373).
      Catches std::exception and returns HTTP 400 "response_format: ...".
-  -> build_grammar() / json_schema_to_grammar() (server/src/server/json_schema_grammar.cpp:1399)
+  -> json_schema_to_grammar() / build_grammar() (server/src/server/json_schema_grammar.cpp:1691, 1699)
      Creates SchemaConverter, calls resolve_refs(), visits schema tree,
      calls converter.check_errors(), and emits GBNF rules.
-  -> gbnf::Matcher::compile()                  (server/src/common/gbnf.h:90)
+  -> gbnf::Matcher::compile()                  (server/src/common/gbnf.h:93)
      Parses GBNF text into pushdown rules; rejects bad syntax, missing root, left recursion.
   -> OutputConstraint                          (server/src/common/output_constraint.h:46)
-     Used by sample_logits() (server/src/common/sampler.cpp:498) to mask disallowed tokens.
+     Used by sample_logits() (server/src/common/sampler.cpp:491-517) for rejection sampling:
+     draws first, then masks disallowed tokens and redraws only if the token is rejected.
 ```
 
 ---
@@ -72,12 +73,12 @@ HTTP Request (response_format / output_format / text.format)
 
 `SchemaConverter::visit()` (`server/src/server/json_schema_grammar.cpp`) uses an `if / else if` chain matching known keywords and falls back to primitive rules (`integer`, `object`, `array`, etc.) without checking whether unrecognized constraint keywords remain on the schema object:
 
-1. **`multipleOf`** — `{"type":"integer","multipleOf":5}` fell through to the `else` branch (line ~1367), returning `_add_primitive("root", PRIMITIVE_RULES.at("integer"))`.
-2. **`uniqueItems`** — `{"type":"array","items":{"type":"integer"},"uniqueItems":true}` matched the `items` branch (line ~1307), which only called `_read_array_bounds()` (`minItems`/`maxItems`) and ignored `uniqueItems`.
-3. **`minProperties`** — `{"type":"object","minProperties":1}` skipped the `properties`/`additionalProperties` branch and matched `else if (schema_type == "object")` (line ~1360), returning the generic `object` primitive rule.
-4. **`contains`** — `{"type":"array","items":{"type":"integer"},"contains":{"const":1}}` matched the `items` branch (line ~1307) and ignored `contains`.
+1. **`multipleOf`** — `{"type":"integer","multipleOf":5}` fell through to the `else` branch (line ~1662–1668), returning `_add_primitive("root", PRIMITIVE_RULES.at("integer"))`.
+2. **`uniqueItems`** — `{"type":"array","items":{"type":"integer"},"uniqueItems":true}` matched the `items` branch (line ~1606), which only called `_read_array_bounds()` (`minItems`/`maxItems`) and ignored `uniqueItems`.
+3. **`minProperties`** — `{"type":"object","minProperties":1}` skipped the `properties`/`additionalProperties` branch and matched `else if (schema_type == "object")` (line ~1660–1661), returning the generic `object` primitive rule.
+4. **`contains`** — `{"type":"array","items":{"type":"integer"},"contains":{"const":1}}` matched the `items` branch (line ~1606) and ignored `contains`.
 
-Additionally, `_warnings` (`json_schema_grammar.cpp:1375`) is an unused leftover from upstream `llama.cpp` b6500: `check_errors()` prints `_warnings` to `stderr`, but nothing in the file ever appends to `_warnings`. Moreover, `stderr` warnings are invisible to HTTP clients, and warning-only behavior would still produce grammars that accept invalid outputs.
+Additionally, `_warnings` (`json_schema_grammar.cpp:725`, checked in `check_errors()` at lines 1675–1677) is an unused leftover from upstream `llama.cpp` b6500: `check_errors()` prints `_warnings` to `stderr`, but nothing in the file ever appends to `_warnings`. Moreover, `stderr` warnings are invisible to HTTP clients, and warning-only behavior would still produce grammars that accept invalid outputs.
 
 ### Why These Cannot Simply Be "Turned On" in GBNF
 
@@ -110,16 +111,16 @@ Added `SchemaConverter::_check_unsupported_constraints(const json & schema)` in 
 
 - **`multipleOf`**: Rejects any occurrence. Validates whether the value is a positive finite number (safely distinguishing `is_number_unsigned()`, `is_number_integer()`, and `is_number_float()`) to emit an accurate error message (`Unsupported JSON schema keyword 'multipleOf'` vs `multipleOf must be a positive finite number`).
 - **`uniqueItems`**: Allows `false` (no-op). Rejects `true` as unsupported and non-booleans as invalid.
-- **`minProperties`**: Allows integer `0` (no-op, handling unsigned vs signed safely). Rejects negative integers, non-integers, and integers `> 0`.
+- **`minProperties`**: Allows integer `0` and floating-point `0.0` / `-0.0` (no-op, handling unsigned, signed, and finite float representations safely). Rejects negative values, non-integral/non-finite floats, non-numbers, and positive values (`> 0`).
 - **`contains`**: Rejects any occurrence (even `contains: true` is non-trivial because it requires at least one array element).
 - Accumulates all errors found on a schema node before returning `false`.
-- Called at the top of `SchemaConverter::visit()` (when `schema.is_object()`) — covering every branch including `$ref` siblings, `type` arrays, `properties`, `items`, `prefixItems`, and `minItems`/`maxItems` — and inside `add_component()` for multi-item `allOf` merges.
+- Called at the top of `SchemaConverter::visit()` (when `schema.is_object()`) — covering every branch including `$ref` siblings, `type` arrays, `properties`, `items`, `prefixItems`, and `minItems`/`maxItems` — and at the top of `add_component()` (before the `$ref` branch) for multi-item `allOf` merges.
 - Does **not** inspect keys inside `properties`, `const`, or `enum`, so object property names like `"contains"` or `"multipleOf"` remain ordinary valid keys.
 
 ### Classification of the Four Keywords
 
-- **Fully implemented constraints:** None (only trivial no-ops `uniqueItems: false` and `minProperties: 0` pass through unchanged).
-- **Explicitly rejected constraints:** `multipleOf` (all values), `uniqueItems` (`true` or non-boolean), `minProperties` (`>= 1`, negative, or non-integer), `contains` (all values).
+- **Fully implemented constraints:** None (only trivial no-ops `uniqueItems: false` and `minProperties: 0` / `0.0` / `-0.0` pass through unchanged).
+- **Explicitly rejected constraints:** `multipleOf` (all values), `uniqueItems` (`true` or non-boolean), `minProperties` (`> 0`, negative, non-integral, or non-numeric), `contains` (all values).
 - **Warning-only constraints:** None.
 - **Unresolved / future work:** Grammar-level enforcement of simple exact cases (e.g., `minProperties: 1`, small integer `multipleOf` with bounds intersection) or post-generation JSON validation if maintainers want them supported.
 
@@ -129,9 +130,9 @@ Added `SchemaConverter::_check_unsupported_constraints(const json & schema)` in 
 
 | File | Change |
 | --- | --- |
-| `server/src/server/json_schema_grammar.cpp` | Added `_check_unsupported_constraints()` (+47 lines) and called it in `visit()` and `allOf`'s `add_component()` (+3 lines). |
-| `server/test/unit/test_output_constraint.cpp` | Added `TEST_CASE(OutputConstraintFixture, schema_grammar_rejects_unsupported_constraints)` (+95 lines). |
-| `docs/contributions/issue-1371-investigation-report.md` | This report (untracked documentation). |
+| `server/src/server/json_schema_grammar.cpp` | Added `_check_unsupported_constraints()` (accepting `minProperties: 0` / `0.0` / `-0.0`) and called it at the top of `visit()` and `allOf`'s `add_component()` (before the `$ref` branch). |
+| `server/test/unit/test_output_constraint.cpp` | Added `TEST_CASE(OutputConstraintFixture, schema_grammar_rejects_unsupported_constraints)` including `minProperties: 0.0` / `-0.0` / `1.0` / `-1.0` / `NaN` / `Inf` and `allOf` `$ref` sibling regressions. |
+| `docs/contributions/issue-1371-investigation-report.md` | This report (added in this PR). |
 
 ---
 
