@@ -114,6 +114,8 @@ struct KvAdmitQuery {
     // tool results. It continues a generated turn, which the next request
     // continues the same way.
     bool agent_step = false;
+    // True for X-Lucebox-Background: 1 requests (evicted ahead of foreground).
+    bool background = false;
 };
 
 using PrefixCaptureTxn = BasicPrefixCaptureTxn<PrefixCache::InlineReservation, BatchEngine>;
@@ -241,12 +243,14 @@ public:
                   const std::function<std::string()> & aux,
                   bool trim = true);
     PrefixCaptureTxn plan_followup_capture(const std::vector<int32_t> & prompt,
-                                           int committed_tokens, int committed_slot);
+                                           int committed_tokens, int committed_slot,
+                                           bool background = false);
     // Post-decode capture at retire: snapshot committed prompt+generated tokens
     // while keeping `keep_slot` (the prompt checkpoint) as fallback if the next
     // request strips <think> or diverges inside the generated turn.
     PrefixCaptureTxn plan_post_decode_capture(const std::vector<int32_t> & full_tokens,
-                                              int prompt_len, int keep_slot);
+                                              int prompt_len, int keep_slot,
+                                              bool background = false);
     // Partial prefill capture on client disconnect so cancelled long prefills
     // do not throw away completed KV progress.
     PrefixCaptureTxn plan_partial_prefill_capture(const std::vector<int32_t> & prompt,

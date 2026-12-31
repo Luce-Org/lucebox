@@ -4963,13 +4963,6 @@ bool HttpServer::inner_chat_completion(const json & request, RoutingAdmission * 
                                             break;
                                         }
                                     }
-                                } else if (saw_connected) {
-                                    if (stream_sink->outer_disconnected) {
-                                        stream_sink->outer_disconnected->store(
-                                            true, std::memory_order_release);
-                                    }
-                                    ::shutdown(in, SHUT_RDWR);
-                                    break;
                                 }
                             } else if (!stream_sink && saw_connected) {
                                 ::shutdown(in, SHUT_RDWR);
@@ -7895,6 +7888,7 @@ KvLease HttpServer::prepare_generation_cache(
     admit.learned_cut = learned_cut;
     admit.keep_checkpoints = !req.tool_checks_note;
     admit.agent_step = !req.tool_checks_pass && req.ends_with_tool_result;
+    admit.background = req.background;
     kv_cache_.admit(cache, effective_prompt, client_key, admit, generate_request);
 
     if (cache.using_restore && disk_cache_digest_enabled()) {
@@ -8560,7 +8554,8 @@ bool HttpServer::save_generated_turn(
         const std::vector<int32_t> & prompt,
         const std::vector<int32_t> & generated,
         const std::vector<int32_t> & canonical,
-        const KvLease & cache) {
+        const KvLease & cache,
+        bool background) {
     // The live state after generation holds the prompt and the generated
     // tokens (the last one sampled may not be decoded yet). It is reusable
     // up to where those tokens stop matching the turn the next request
@@ -8589,7 +8584,10 @@ bool HttpServer::save_generated_turn(
         canonical, prompt_len, false, matched, keep_slot,
         [this](int target_cut) {
             return checkpoints_.estimate_bytes(target_cut);
-        });
+        },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, /*restore_kv_slot=*/-1,
+        /*boundaries=*/nullptr, /*credit_superseded=*/true, background);
     if (!reservation.active() || reservation.target_cut() != matched) {
         const auto stats = prefix_cache_.stats();
         std::fprintf(stderr,
@@ -8795,7 +8793,7 @@ void HttpServer::remember_agent_turn(
         }
     }
     if (save_generated_turn(prepared.tokens, result.tokens, canonical_tokens,
-                            cache)) {
+                            cache, req.background)) {
         return;
     }
     if (!config_.agent_turn_cache || has_pending_jobs()) return;
@@ -8837,7 +8835,10 @@ void HttpServer::remember_agent_turn(
         canonical_tokens, source_pos, false, canonical_end, source_slot,
         [this](int target_cut) {
             return checkpoints_.estimate_bytes(target_cut);
-        });
+        },
+        /*reachable_from=*/0, /*restore_point_spacing=*/0,
+        /*forced_cut_learned=*/false, /*restore_kv_slot=*/-1,
+        /*boundaries=*/nullptr, /*credit_superseded=*/true, req.background);
     // No safe victim (only the restore source and/or protected pins remain)
     // or no useful boundary: nothing to replay into.
     if (!reservation.active() ||

@@ -947,15 +947,6 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
             log_no_slot("no evictable entry");
             return {};
         }
-        // Bounded aging: decrement grace on any earlier foreground leaf spared
-        // by this eviction decision so abandoned large entries eventually leave.
-        for (int gi = 0; gi < victim; ++gi) {
-            if (!entries_[(size_t)gi].protect &&
-                !entries_[(size_t)gi].background &&
-                entries_[(size_t)gi].evict_grace > 0) {
-                --entries_[(size_t)gi].evict_grace;
-            }
-        }
         victim_key = entries_[(size_t)victim].hash;
         has_victim = true;
         slot = entries_[(size_t)victim].slot;
@@ -1257,6 +1248,16 @@ bool PrefixCache::commit_inline_reservation(
     if (reservation.has_victim_) {
         const int victim = find_entry(reservation.victim_);
         if (victim >= 0) {
+            // Bounded aging on commit: decrement grace on earlier foreground
+            // entries spared by this eviction so abandoned large entries
+            // eventually age out, without mutating grace on cancelled reserves.
+            for (int gi = 0; gi < victim; ++gi) {
+                if (!entries_[(size_t)gi].protect &&
+                    !entries_[(size_t)gi].background &&
+                    entries_[(size_t)gi].evict_grace > 0) {
+                    --entries_[(size_t)gi].evict_grace;
+                }
+            }
             record_eviction(victim);
             erase_inline_entry(victim);
         }

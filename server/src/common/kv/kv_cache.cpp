@@ -255,7 +255,8 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
                 return checkpoints_.estimate_bytes(target_cut);
             },
             reachable_from, checkpoints_.restore_point_spacing(), query.learned_cut,
-            lease.using_restore ? lease.restore_kv.cache_slot() : -1);
+            lease.using_restore ? lease.restore_kv.cache_slot() : -1,
+            /*boundaries=*/nullptr, /*credit_superseded=*/true, query.background);
         lease.snap = Checkpoint::of_cache_slot(lease.snap_reservation.slot());
         lease.snap_cut = lease.snap_reservation.target_cut();
     };
@@ -729,7 +730,8 @@ void KvCache::restored(const KvPlan & plan, const PrefixStoreAdmission & prefix,
 }
 
 PrefixCaptureTxn KvCache::plan_followup_capture(
-        const std::vector<int32_t> & prompt, int committed_tokens, int committed_slot) {
+        const std::vector<int32_t> & prompt, int committed_tokens,
+        int committed_slot, bool background) {
     if (!engine_ || !engine_->supported() || committed_tokens <= 0 ||
         committed_tokens >= (int)prompt.size() - 1) {
         return {};
@@ -740,7 +742,8 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
         committed_slot,
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, checkpoints_.restore_point_spacing(),
-        /*learned_cut=*/false, committed_slot, nullptr);
+        /*learned_cut=*/false, committed_slot, nullptr,
+        /*credit_superseded=*/true, background);
     if (!capture.active() || capture.slot() == committed_slot ||
         capture.target_cut() <= committed_tokens) {
         capture.cancel();
@@ -755,7 +758,8 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
 }
 
 PrefixCaptureTxn KvCache::plan_post_decode_capture(
-        const std::vector<int32_t> & full_tokens, int prompt_len, int keep_slot) {
+        const std::vector<int32_t> & full_tokens, int prompt_len,
+        int keep_slot, bool background) {
     if (!engine_ || !engine_->supported() || prompt_len <= 0 ||
         (int)full_tokens.size() <= prompt_len) {
         return {};
@@ -769,7 +773,7 @@ PrefixCaptureTxn KvCache::plan_post_decode_capture(
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, /*restore_point_spacing=*/0,
         /*learned_cut=*/false, keep_slot, &bounds,
-        /*credit_superseded=*/false);
+        /*credit_superseded=*/false, background);
     if (!capture.active() || capture.slot() == keep_slot ||
         capture.target_cut() != target) {
         capture.cancel();

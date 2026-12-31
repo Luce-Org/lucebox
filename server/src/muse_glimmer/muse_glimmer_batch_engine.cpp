@@ -1158,7 +1158,9 @@ bool MuseGlimmerBatchEngine::slot_committed_history(
 int MuseGlimmerBatchEngine::slot_prefilled_tokens(int slot) const {
     if (!slots_.is_active(slot)) return 0;
     const BatchSlot & s = slots_.slot(slot);
-    if (s.parked() || s.cur_pos <= 0 || s.cur_pos >= s.prompt_len) return 0;
+    if (s.parked() || !s.staged_tokens.empty() ||
+        s.cur_pos <= 0 || s.cur_pos >= s.prompt_len ||
+        s.cur_pos > static_cast<int>(s.sample_history.size())) return 0;
     if (slot_has_images_[(size_t)slot]) {
         const auto * p = dynamic_cast<const MuseGlimmerImagePrompt *>(
             slot_images_[(size_t)slot].payload.get());

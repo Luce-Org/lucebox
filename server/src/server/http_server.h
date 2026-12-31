@@ -1089,7 +1089,8 @@ private:
         const std::vector<int32_t> & prompt,
         const std::vector<int32_t> & generated,
         const std::vector<int32_t> & canonical,
-        const KvLease & cache);
+        const KvLease & cache,
+        bool background = false);
     // Without a chat codec: remember a tool-call turn in tool memory as the
     // text of its generated `tokens`, with the text the generation prompt
     // opened it with, so the next stateless request renders the turn as it was

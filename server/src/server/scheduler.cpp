@@ -976,7 +976,7 @@ private:
                                full_tokens.end(), s.gen_tokens.begin());
                 if (suffix_ok) {
                     auto post = server_.kv_cache_.plan_post_decode_capture(
-                        full_tokens, (int)prompt_len, s.keep_prefix_slot);
+                        full_tokens, (int)prompt_len, s.keep_prefix_slot, req.background);
                     if (post.active()) {
                         // The reply goes out first: the capture is ~70 ms at 32K
                         // and nothing the client reads depends on it. This thread
@@ -2230,7 +2230,7 @@ private:
                         EngineCheckpoints::of(out.prefix_store.ticket.checkpoint)
                             .cache_slot();
                     auto followup = server_.kv_cache_.plan_followup_capture(
-                        key_tokens, committed_tok, committed_slot);
+                        key_tokens, committed_tok, committed_slot, captured_req.background);
                     if (followup.active() &&
                         engine_.arm_followup_capture(
                             out.slot, followup.ticket(), committed_tok)) {
