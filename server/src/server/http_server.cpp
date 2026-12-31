@@ -3651,6 +3651,11 @@ bool HttpServer::parse_common_request_fields(
     if (!req.ordered_tools.is_null()) {
         req.ordered_tools = sanitize_tool_definitions(req.ordered_tools);
     }
+    req.tool_namespaces = ToolNamespaces(
+        chat_codec_ ? chat_codec_->tool_namespace_separator() : nullptr);
+    req.tools = req.tool_namespaces.declare(req.tools);
+    req.ordered_tools = req.tool_namespaces.declare(req.ordered_tools);
+    if (req.format == ApiFormat::RESPONSES) req.tool_namespaces.join_call_names(req.messages);
     // Tool choice constraint for hint generation.
     if (body.contains("tool_choice")) req.tool_choice = body["tool_choice"];
 
@@ -4016,6 +4021,7 @@ static bool render_with_codec(
     ChatCodecInput input;
     input.messages = &chat_messages;
     input.tools = &tools;
+    input.namespaces = &req.tool_namespaces;
     input.add_generation_prompt = add_generation_prompt;
     input.enable_thinking = req.thinking_enabled;
     input.reasoning_effort = req.reasoning_effort;
@@ -9006,6 +9012,7 @@ std::unique_ptr<SseEmitter> HttpServer::make_sse_emitter(
         req.started_in_thinking,
         tool_checks::tool_calls_allowed(req.tool_choice, req.tool_checks_pass));
     emitter->set_chat_codec(chat_codec_.get());
+    emitter->set_tool_namespaces(req.tool_namespaces);
     if (config_.arch == "nemochonk") {
         // Mistral/NemoChonk reasoning boundaries are control tokens, not
         // the generic </think> text.

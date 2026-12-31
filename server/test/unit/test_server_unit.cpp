@@ -12811,7 +12811,15 @@ struct ChatGoldenTokenizer {
         }
         std::string bytes;
         for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
-        fixture = write_pflash_bpe_tokenizer_fixture(words, bytes, control, user_defined);
+        // Each of `words` is one token, merged byte by byte.
+        std::vector<std::string> pieces, merges;
+        for (const std::string & word : words) {
+            for (size_t n = 1; n < word.size(); ++n) {
+                pieces.push_back(word.substr(0, n + 1));
+                merges.push_back(test_gpt2_encode(word.substr(0, n)) + " " + test_gpt2_encode(word.substr(n, 1)));
+            }
+        }
+        fixture = write_pflash_bpe_tokenizer_fixture(pieces, bytes, control, user_defined, "qwen35", merges);
         TEST_ASSERT(tokenizer.load_from_gguf(fixture.c_str()));
     }
     ~ChatGoldenTokenizer() {
@@ -13340,6 +13348,216 @@ TEST_CASE(ServerUnitFixture, test_gemma_reply_tool_tokens) {
             TEST_ASSERT_MSG(emitter.dropped_tool_call() == row.lost, name);
         }
     }
+}
+
+// The functions of a namespace are declared one by one: under one name each, that no other tool
+// has, with the namespace's description where the template has no place for it.
+TEST_CASE(ServerUnitFixture, test_tool_namespaces_names) {
+    const auto tools = nlohmann::ordered_json::parse(R"([
+        {"type": "function", "name": "a__b"},
+        {"type": "namespace", "name": "a", "description": "About a.", "tools": [
+            {"type": "function", "name": "b", "description": "Does b."},
+            {"type": "function", "function": {"name": "_c"}},
+            {"type": "namespace", "name": "inner", "tools": [{"type": "function", "name": "d"}]},
+            {"type": "function"}]},
+        {"type": "namespace", "name": "a__", "description": "More.", "tools": [{"type": "function", "name": "c"}]},
+        {"type": "namespace", "name": "empty"}])");
+    const auto declared = [&](ToolNamespaces & namespaces) {
+        json shown = json::array();
+        for (const auto & tool : namespaces.declare(tools)) {
+            const auto & function = *tool_function_object(tool);
+            const auto * found = namespaces.find(function["name"]);
+            shown.push_back({function["name"], function.value("description", ""),
+                             found ? found->ns + "|" + found->name : ""});
+        }
+        TEST_ASSERT(namespaces.declare(json(tools)) == json(namespaces.declare(tools)));
+        return shown;
+    };
+    ToolNamespaces joined;
+    TEST_ASSERT_MSG(declared(joined) == json::parse(R"([
+        ["a__b", "", ""],
+        ["a__b_2", "About all a tools: About a.\n\nDoes b.", "a|b"],
+        ["a__c", "", "a|_c"],
+        ["a__c_2", "About all a__ tools: More.", "a__|c"]])"), declared(joined).dump());
+    ToolNamespaces native(".");
+    TEST_ASSERT_MSG(declared(native) == json::parse(R"([
+        ["a__b", "", ""], ["a.b", "Does b.", "a|b"], ["a._c", "", "a|_c"], ["a__.c", "", "a__|c"]])"),
+        declared(native).dump());
+
+    const json output = responses_output_items("msg_1", "", {{"call_1", "a__b_2", "{}"}, {"call_2", "a__b", "{}"}},
+                                               "", "", joined);
+    TEST_ASSERT(output[1]["name"] == "b" && output[1]["namespace"] == "a");
+    TEST_ASSERT(output[2]["name"] == "a__b" && !output[2].contains("namespace"));
+
+    // A call in the history has the name that the function is declared with, or would be.
+    json history = json::parse(R"([
+        {"type": "function_call", "namespace": "a", "name": "b"},
+        {"type": "function_call", "namespace": "a__", "name": "c"},
+        {"type": "function_call", "namespace": "gone", "name": "x"},
+        {"type": "function_call", "name": "a__b"},
+        {"role": "user", "content": "Hi"}, "junk"])");
+    joined.join_call_names(history);
+    TEST_ASSERT_MSG(history == json::parse(R"([
+        {"type": "function_call", "name": "a__b_2"}, {"type": "function_call", "name": "a__c_2"},
+        {"type": "function_call", "name": "gone__x"}, {"type": "function_call", "name": "a__b"},
+        {"role": "user", "content": "Hi"}, "junk"])"), history.dump());
+}
+
+// Codex declares the tools of an MCP server in a namespace, and those for its sub-agents, and runs a
+// call only by the namespace and the name it declared. A conversation on each model: the prompt
+// has the functions in a form the model can call, the call reaches Codex, and the next prompt goes
+// on from the turn as it was generated. Codex keeps the two names within 128 bytes.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
+TEST_CASE(ServerUnitFixture, test_responses_namespace_tools_reach_client) {
+    struct Model {
+        const char * arch, * codec, * gguf;
+        std::vector<std::string> control, user_defined;
+        std::string call;  // of NAME
+        std::vector<std::string> words = {};
+    };
+    const std::string qwen = "<tool_call>\n<function=NAME>\n<parameter=number>\n7\n</parameter>\n</function>\n</tool_call>";
+    const std::vector<std::string> deepseek_control = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"};
+    const std::vector<std::string> deepseek_user_defined = {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"};
+    const Model models[] = {
+        {"qwen35", "qwen3.6", "LUCE_CHAT_GOLDEN_QWEN36_GGUF", kQwenControlTokens, kQwenUserDefinedTokens, qwen},
+        {"qwen35", "qwen3.8", "LUCE_CHAT_GOLDEN_QWEN38_GGUF", kQwenControlTokens, kQwenUserDefinedTokens, qwen},
+        {"qwen4exp", "qwen4", "LUCE_CHAT_GOLDEN_QWEN4_GGUF", kQwenControlTokens, kQwenUserDefinedTokens,
+         "</think>" + qwen},
+        {"deepseek4", "deepseek4", "LUCE_CHAT_GOLDEN_DEEPSEEK4_GGUF", deepseek_control, deepseek_user_defined,
+         "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"NAME\">\n<｜DSML｜parameter name=\"number\" string=\"false\">7"
+         "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"},
+        {"deepseek41", "deepseek4.1", "LUCE_CHAT_GOLDEN_DEEPSEEK41_GGUF", deepseek_control, deepseek_user_defined,
+         "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"NAME\">\n<｜DSML｜ parameter name=\"number\" string=\"false\">7"
+         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"},
+        {"nemochonk", "nemochonk", "LUCE_CHAT_GOLDEN_NEMOCHONK_GGUF",
+         {"<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+          "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+          "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]", "[/THINK]"}, {},
+         "[TOOL_CALLS]NAME[ARGS]{\"number\": 7}"},
+        {"inkling2", "inkling2", "LUCE_CHAT_GOLDEN_INKLING2_GGUF",
+         {"<|begin_of_text|>", "<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>",
+          "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+          "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|content_xml|>"}, {},
+         "<|message_model|>NAME<|content_invoke_tool_json|>{\"name\":\"NAME\",\"args\":{\"number\":7}}<|end_message|>"},
+        {"muse_glimmer", "muse-glimmer", "LUCE_CHAT_GOLDEN_MUSE_GGUF",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"}, {},
+         " to=NAME<|message|><atem:function_calls>\n<atem:invoke name=\"NAME\">\n"
+         "<atem:parameter name=\"number\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+         {" to", "assistant"}},
+        {"laguna", "", "LUCE_CHAT_GOLDEN_LAGUNA_GGUF",
+         {"<pad>", "</assistant>", "<assistant>", "<user>", "</user>", "<system>", "</system>"},
+         {"<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"},
+         "<tool_call>NAME\n<arg_key>number</arg_key>\n<arg_value>7</arg_value>\n</tool_call>"},
+        {"gemma4", "", "LUCE_CHAT_GOLDEN_GEMMA4_GGUF", kGemmaControlTokens, kGemmaUserDefinedTokens,
+         "<|tool_call>call:NAME{number:7}<tool_call|><|tool_response>"},
+    };
+    struct Function { std::string ns, name; };
+    const Function functions[] = {
+        {"mcp__tickets", "lookup"}, {std::string(60, 'n'), std::string(66, 'f')}, {"", "bash"}};
+    json tools = json::array();
+    for (const Function & f : functions) {
+        json tool = {{"type", "function"}, {"name", f.name}, {"description", "Does it."}, {"parameters", {
+            {"type", "object"}, {"properties", {{"number", {{"type", "integer"}}}}}}}};
+        if (!f.ns.empty()) {
+            tool = {{"type", "namespace"}, {"name", f.ns}, {"description", "Numbers start at 1."},
+                    {"tools", json::array({tool})}};
+        }
+        tools.push_back(tool);
+    }
+
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok(m.gguf, m.control, m.user_defined, m.words);
+        const bool muse = std::string(m.codec) == "muse-glimmer";
+        for (const bool stream : {false, true}) {
+            auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+            ScriptedReplyBackend & backend = *backend_owner;
+            LuceEngine engine(std::move(backend_owner));
+            ServerConfig config;
+            config.arch = m.arch;
+            config.chat_codec = m.codec;
+            config.max_ctx = 16384;
+            config.prefix_cache_cap = 0;
+            HttpServer server(engine, tok.tokenizer, config);
+            if (const auto format = chat_format_for_arch(m.arch)) server.set_chat_format(*format);
+            TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+            json input = json::array({{{"role", "user"}, {"content", "What is ticket 7 about?"}}});
+            std::vector<int32_t> before, generated;
+            for (const Function & f : functions) {
+                const std::string name = f.ns.empty() ? f.name : f.ns + (muse ? "." : "__") + f.name;
+                const std::string row = std::string(m.arch) + " " + m.codec + (stream ? ", stream, " : ", ") + name + ": ";
+                std::string call = m.call;
+                for (size_t at; (at = call.find("NAME")) != std::string::npos;) call.replace(at, 4, name);
+                backend.reply = tok.tokenizer.encode(call);
+                if (std::string(m.arch) != "gemma4") backend.reply.push_back(tok.tokenizer.eos_chat_id());
+
+                int sockets[2] = {-1, -1};
+                TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+                std::string wire;
+                std::thread reader([&] {
+                    char buf[4096];
+                    for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+                });
+                TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/responses", {
+                    {"model", "test"}, {"input", input}, {"tools", tools}, {"stream", stream}}));
+                close(sockets[0]);
+                reader.join();
+                close(sockets[1]);
+
+                const std::string prompt = tok.tokenizer.decode(backend.prompts.back());
+                std::vector<std::string> parts = {name};
+                if (muse && !f.ns.empty()) {
+                    parts.push_back("{\"name\": \"" + f.ns + "\", \"description\": \"Numbers start at 1.\"}");
+                    parts.push_back("\"" + f.ns + ".*\"");
+                } else if (!f.ns.empty()) {
+                    parts.push_back("About all " + f.ns + " tools: Numbers start at 1.");
+                }
+                for (const std::string & part : parts) {
+                    if (prompt.find(part) == std::string::npos) failures += row + "no " + part + " in the prompt\n";
+                }
+                if (prompt.find("\"namespace\"") != std::string::npos) failures += row + "a namespace in the prompt\n";
+                if (!before.empty()) {
+                    const std::string gap = generated_turn_gap(tok.tokenizer, before, generated, backend.prompts.back());
+                    if (!gap.empty()) failures += row + gap + "\n";
+                }
+                before = backend.prompts.back();
+                generated.assign(backend.reply.begin(), backend.reply.end() - 1);
+
+                // The item in the response, and in each event that has one.
+                std::vector<json> calls;
+                json output;
+                const auto take = [&](const json & item) {
+                    if (item.value("type", "") == "function_call") calls.push_back(item);
+                };
+                if (stream) {
+                    for (size_t at = wire.find("data: "); at != std::string::npos; at = wire.find("data: ", at)) {
+                        at += 6;
+                        const json event = json::parse(wire.substr(at, wire.find('\n', at) - at));
+                        if (event.contains("item")) take(event["item"]);
+                        if (event.value("type", "") == "response.completed") output = event["response"]["output"];
+                    }
+                } else {
+                    output = json::parse(wire.substr(wire.find("\r\n\r\n") + 4))["output"];
+                }
+                for (const json & item : output) take(item);
+                if (calls.size() != (stream ? 3u : 1u)) failures += row + std::to_string(calls.size()) + " calls: " + wire + "\n";
+                for (const json & item : calls) {
+                    if (item["name"] != f.name || item.value("namespace", "") != f.ns ||
+                        item.contains("namespace") == f.ns.empty() ||
+                        (item["status"] == "completed" && json::parse(item["arguments"].get<std::string>()) != json{{"number", 7}})) {
+                        failures += row + item.dump() + "\n";
+                    }
+                }
+                // Codex sends the output back, with the result of the call.
+                for (const json & item : output) input.push_back(item);
+                if (!calls.empty()) {
+                    input.push_back({{"type", "function_call_output"}, {"call_id", calls.back()["call_id"]}, {"output", "ok"}});
+                }
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
 // Tool checks (on by default) serve a request through inner requests; their prompt must still

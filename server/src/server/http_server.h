@@ -669,6 +669,8 @@ struct ParsedRequest {
     json                      tools;
     // The same definitions in the client's key order, for the prompt.
     nlohmann::ordered_json    ordered_tools;
+    // The namespaces that the functions in `tools` were declared in.
+    ToolNamespaces            tool_namespaces;
     // Tool choice constraint (stored for hint generation)
     json                      tool_choice;
     // The reply carried tool-call syntax that produced no callable call, so

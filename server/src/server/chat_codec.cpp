@@ -13,6 +13,7 @@
 #include <cstring>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <string_view>
 
 namespace luce::common {
@@ -1949,7 +1950,8 @@ bool parse_mistral_calls(const std::string & text, size_t start, const nlohmann:
         if (name_end == std::string::npos) return false;
         MistralCall call;
         call.name = python_strip(text.substr(pos, name_end - pos));
-        if (call.name.empty() || call.name.size() > 64) return false;
+        // With its namespace a name from Codex takes up to 128.
+        if (call.name.empty() || call.name.size() > 256) return false;
         for (char c : call.name) {
             if (is_ws(c) || c == '[' || c == ']') return false;
         }
@@ -2547,36 +2549,25 @@ std::string muse_fn_line(const std::string & name, const nlohmann::ordered_json 
     return line;
 }
 
-std::string muse_render_tool_defs(const nlohmann::ordered_json & tools) {
+std::string muse_render_tool_defs(const nlohmann::ordered_json & tools, const ToolNamespaces & namespaces) {
     std::string meta, fns;
-    bool loose = false;
+    std::set<std::string> described;
     for (const auto & tool : openai_tool_definitions(tools)) {
-        const std::string type = tool_json_string(tool, "type");
-        if (type == "namespace") {
-            const std::string ns = tool_json_string(tool, "name");
-            const std::string desc = tool_json_string(tool, "description");
-            meta += "\n{\"name\": " + muse_escape(python_json_dumps(ns)) +
-                    ", \"description\": " + muse_escape(python_json_dumps(desc)) + "}";
-            if (tool.contains("tools") && tool["tools"].is_array()) {
-                for (const auto & member : tool["tools"]) {
-                    const auto * fn = tool_function_object(member);
-                    if (!fn) continue;
-                    fns += muse_fn_line(ns + "." + tool_json_string(*fn, "name"), *fn, false);
-                }
-            }
-            continue;
-        }
         const auto * fn = tool_function_object(tool);
         if (!fn) continue;
-        if (!loose) {
-            meta += "\n{\"name\": \"\", \"description\": \"\"}";
-            loose = true;
+        const std::string name = tool_json_string(*fn, "name");
+        // One line for each namespace, and one without a name for the functions outside of them.
+        const auto * member = namespaces.find(name);
+        const std::string ns = member ? member->ns : "";
+        if (described.insert(ns).second) {
+            meta += "\n{\"name\": " + muse_escape(python_json_dumps(ns)) + ", \"description\": " +
+                    muse_escape(python_json_dumps(member ? member->description : "")) + "}";
         }
         bool deferred = false;
         if (fn->contains("defer_loading") && (*fn)["defer_loading"].is_boolean()) {
             deferred = (*fn)["defer_loading"].get<bool>();
         }
-        fns += muse_fn_line(tool_json_string(*fn, "name"), *fn, deferred);
+        fns += muse_fn_line(name, *fn, deferred);
     }
     return std::string(
         "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
@@ -2603,7 +2594,7 @@ std::string muse_render_tool_defs(const nlohmann::ordered_json & tools) {
         "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
 }
 
-std::string muse_valid_recipients(const nlohmann::ordered_json & tools) {
+std::string muse_valid_recipients(const nlohmann::ordered_json & tools, const ToolNamespaces & namespaces) {
     std::string out =
         "Use the appropriate recipient for each message:\n\n"
         "- \"self\": private reasoning and tool planning.\n"
@@ -2613,14 +2604,12 @@ std::string muse_valid_recipients(const nlohmann::ordered_json & tools) {
     if (has_tools) {
         bool got_plain = false;
         for (const auto & tool : openai_tool_definitions(tools)) {
-            const std::string type = tool_json_string(tool, "type");
-            if (type == "namespace") {
-                names.push_back(tool_json_string(tool, "name") + ".*");
+            const std::string name = tool_definition_name(tool);
+            if (const auto * member = namespaces.find(name)) {
+                names.push_back(member->ns + ".*");
             } else if (!got_plain) {
-                const auto * fn = tool_function_object(tool);
-                if (!fn) continue;
                 got_plain = true;
-                names.push_back(std::string("[func_name] (e.g., ") + tool_json_string(*fn, "name") + ")");
+                names.push_back("[func_name] (e.g., " + name + ")");
             }
         }
         out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
@@ -2662,6 +2651,7 @@ class MuseGlimmerCodec final : public ChatCodec {
 public:
     MuseGlimmerCodec() : id_("muse-glimmer/2") {}
     const std::string & id() const override { return id_; }
+    const char * tool_namespace_separator() const override { return "."; }
 
     std::vector<std::string> tool_call_openers() const override {
         return {"<atem:function_calls>"};
@@ -2727,6 +2717,8 @@ bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out
     const bool has_tools = input.tools && input.tools->is_array() && !input.tools->empty();
     nlohmann::ordered_json tools_value = nlohmann::ordered_json::array();
     if (has_tools) tools_value = *input.tools;
+    static const ToolNamespaces kNoNamespaces;
+    const ToolNamespaces & namespaces = input.namespaces ? *input.namespaces : kNoNamespaces;
 
     bool first_part = true;
     const auto part_sep = [&]() {
@@ -2749,7 +2741,7 @@ bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out
     if (has_tools) {
         part_sep();
         out.tools.begin = w.at();
-        w.text(muse_render_tool_defs(tools_value));
+        w.text(muse_render_tool_defs(tools_value, namespaces));
         out.tools.end = w.at();
     }
 
@@ -2761,7 +2753,7 @@ bool MuseGlimmerCodec::render(const ChatCodecInput & input, RenderedPrompt & out
         w.text("Reasoning strength: " + muse_effort_strength(input) + ".");
     }
     part_sep();
-    w.text(muse_valid_recipients(tools_value));
+    w.text(muse_valid_recipients(tools_value, namespaces));
     w.control("<|eot|>");
     if (has_instructions) out.messages[0].turn.end = w.at();
 
