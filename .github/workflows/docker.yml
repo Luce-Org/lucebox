@@ -93,7 +93,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -253,12 +252,12 @@ jobs:
           GIT_SHA: ${{ steps.identity.outputs.git_sha }}
           IMAGE_TAG: ${{ steps.meta.outputs.version }}
           BUILD_TIME: ${{ steps.identity.outputs.build_time }}
-          # PR builds compile a single arch (sm_86, the RTX 3090 reference) for
-          # fast feedback (~20 min vs ~2 h for the full fat binary) and to stay
-          # under the concurrency group's pre-emption window. Release / main /
-          # dispatch builds keep the full consumer-GPU list so the published
-          # image runs on every supported card.
-          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86-real' || '75-real;80-real;86-real;89-real;90-real;120' }}
+          # PR builds compile a single arch (sm_86-real) with reduced KV-quant
+          # FlashAttention variants for fast smoke feedback. Main / release /
+          # dispatch builds keep the full PTX-compatible arch matrix and full
+          # KV-quant matrix so published images preserve strict compatibility.
+          LUCE_CUDA_ARCHES: ${{ github.event_name == 'pull_request' && '86-real' || '75;80;86;89;90;120' }}
+          LUCE_FA_ALL_QUANTS: ${{ github.event_name == 'pull_request' && 'OFF' || 'ON' }}
           # Same split for HIP: PR builds compile gfx1201 only (the verified
           # R9700); main / release builds widen to consumer
           # RDNA so the published :rocm runs on RX 7900 (gfx1100) and both RDNA4
@@ -291,15 +290,33 @@ jobs:
             ${{ matrix.variant }}.cache-from+=type=registry,ref=${{ steps.identity.outputs.main_cache_ref }}
             ${{ steps.identity.outputs.export_cache_ref != '' && format('{0}.cache-to=type=registry,ref={1},mode=max', matrix.variant, steps.identity.outputs.export_cache_ref) || '' }}
 
-      - name: Prune superseded docker-ccache entries before Post save (main/release)
-        # Keep only the new snapshot about to be uploaded in the Post step so
-        # multi-GB Docker caches never accumulate and evict ci.yml caches out
-        # of the 10 GB repo-wide Actions cache quota.
-        if: github.event_name != 'pull_request' && steps.docker-ccache.outputs.cache-hit != 'true'
+  prune-docker-caches:
+    name: Prune superseded docker-ccache entries (main only)
+    # Runs after `build` completes (so buildkit-cache-dance extraction and
+    # actions/cache Post save have finished) with isolated `actions: write`.
+    # Scoped strictly to refs/heads/main and retains 1 fallback snapshot.
+    needs: [build]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          sparse-checkout: |
+            .github/ci/prune_gha_caches.py
+          sparse-checkout-cone-mode: false
+
+      - name: Prune superseded docker-ccache entries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 .github/ci/prune_gha_caches.py \
-            --prefix "docker-ccache-${{ matrix.variant }}-" \
-            --keep-key "docker-ccache-${{ matrix.variant }}-${{ github.sha }}" \
-            --keep-extra 0
+          for variant in cuda12 rocm; do
+            python3 .github/ci/prune_gha_caches.py \
+              --prefix "docker-ccache-${variant}-" \
+              --ref "refs/heads/main" \
+              --keep-key "docker-ccache-${variant}-${{ github.sha }}" \
+              --keep-extra 1
+          done

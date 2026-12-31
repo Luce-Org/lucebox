@@ -12,19 +12,20 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Fat-binary CUDA arch list, semicolon-separated. Pre-Turing arches (sm_60/61/70)
 # are excluded because luce_server's BF16/WMMA kernels require sm_75+.
-# Use `-real` on older arches so only native SASS is generated for them, while
-# `120` emits both SASS and forward-compatible PTX for future GPUs.
-ARG LUCE_CUDA_ARCHES="75-real;80-real;86-real;89-real;90-real;120"
-# Skip the ~65 asymmetric KV-quant FlashAttention variants by default (matching
-# Dockerfile.rocm and ci.yml; symmetric f16/bf16/q8_0/q4_0/tq3_0 stay enabled).
-ARG LUCE_FA_ALL_QUANTS=OFF
+# All published arches keep PTX compatibility (notably sm_90 PTX for SM 10.x
+# Blackwell datacenter GPUs and sm_120 PTX for consumer Blackwell+).
+ARG LUCE_CUDA_ARCHES="75;80;86;89;90;120"
+# Full KV-cache FlashAttention quantization matrix (including asymmetric pairs
+# and q4_1/q5_0/q5_1) stays ON by default for published images; reduced smoke
+# builds may override with --build-arg LUCE_FA_ALL_QUANTS=OFF.
+ARG LUCE_FA_ALL_QUANTS=ON
 # Parallel nvcc threads per .cu compile; ninja jobs default to floor(nproc / threads)
 # unless LUCE_BUILD_JOBS overrides it. Defaulting threads=1 lets ninja use all
 # host cores across both C++ and split CUDA translation units.
 ARG LUCE_NVCC_THREADS=1
 ARG LUCE_BUILD_JOBS=0
-# Compressed ccache limit; with LUCE_FA_ALL_QUANTS=OFF and -real arches, 3G
-# holds the full multi-arch build without thrashing the 10 GB GHA cache quota.
+# Compressed ccache limit; keep bounded so rolling Docker caches fit comfortably
+# alongside hosted CI caches inside the 10 GB GHA repo cache quota.
 ARG LUCE_CCACHE_MAXSIZE=3G
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

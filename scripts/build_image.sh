@@ -109,10 +109,10 @@ else
     VARIANT="cuda12"
     if [ -z "${LUCE_CUDA_ARCHES:-}" ]; then
         if [ "$ALL_ARCHES" = 1 ]; then
-            LUCE_CUDA_ARCHES="75-real;80-real;86-real;89-real;90-real;120"
+            LUCE_CUDA_ARCHES="75;80;86;89;90;120"
         else
             detected="$(detect_cuda_arches || true)"
-            LUCE_CUDA_ARCHES="${detected:-75-real;80-real;86-real;89-real;90-real;120}"
+            LUCE_CUDA_ARCHES="${detected:-75;80;86;89;90;120}"
         fi
     fi
     export LUCE_CUDA_ARCHES

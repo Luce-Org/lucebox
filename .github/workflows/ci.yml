@@ -138,9 +138,6 @@ jobs:
     # ubuntu-latest is Ubuntu 26.04, whose NVIDIA apt repository has no CUDA 12.8 packages.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write
     env:
       CCACHE_MAXSIZE: 1.5G
       CCACHE_COMPRESS: "1"
@@ -250,16 +247,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache-linux-cuda
           key: ccache-linux-cuda128-sm86-${{ github.sha }}
-
-      - name: Prune superseded ccache entries (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 .github/ci/prune_gha_caches.py \
-            --prefix "ccache-linux-cuda128-sm86-" \
-            --keep-key "ccache-linux-cuda128-sm86-${{ github.sha }}" \
-            --keep-extra 1
 
   build-megakernel:
     name: Build megakernel (uv sync --extra megakernel)
@@ -1011,9 +998,6 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write
     env:
       CCACHE_MAXSIZE: 1.5G
       CCACHE_COMPRESS: "1"
@@ -1132,17 +1116,6 @@ jobs:
           path: ${{ runner.temp }}\ccache-win-cuda
           key: ccache-windows-cuda128-sm75-${{ github.sha }}
 
-      - name: Prune superseded ccache entries (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python .github/ci/prune_gha_caches.py `
-            --prefix "ccache-windows-cuda128-sm75-" `
-            --keep-key "ccache-windows-cuda128-sm75-${{ github.sha }}" `
-            --keep-extra 1
-
   build-windows-hip:
     # The Windows build above compiles CUDA only. This one compiles the HIP backend
     # with AMD's ROCm SDK for Windows (pip wheels), where clang resolves some calls
@@ -1153,9 +1126,6 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write
     env:
       ROCM_VERSION: 10.0.0
       HIP_ARCH: gfx1201
@@ -1302,13 +1272,36 @@ jobs:
           path: ${{ runner.temp }}\ccache-win-hip
           key: ccache-windows-hip10-gfx1201-${{ github.sha }}
 
-      - name: Prune superseded ccache entries (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true'
-        shell: pwsh
+  prune-caches:
+    name: Prune superseded ccache entries (main only)
+    # Runs after hosted build jobs complete so `actions: write` stays isolated
+    # from build steps and pruning only deletes entries whose replacement cache
+    # is already committed on refs/heads/main.
+    needs: [build, build-windows, build-windows-hip]
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          sparse-checkout: |
+            .github/ci/prune_gha_caches.py
+          sparse-checkout-cone-mode: false
+
+      - name: Prune superseded hosted ccache entries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python .github/ci/prune_gha_caches.py `
-            --prefix "ccache-windows-hip10-gfx1201-" `
-            --keep-key "ccache-windows-hip10-gfx1201-${{ github.sha }}" `
-            --keep-extra 1
+          for prefix in \
+            "ccache-linux-cuda128-sm86-" \
+            "ccache-windows-cuda128-sm75-" \
+            "ccache-windows-hip10-gfx1201-"; do
+            python3 .github/ci/prune_gha_caches.py \
+              --prefix "$prefix" \
+              --ref "refs/heads/main" \
+              --keep-key "${prefix}${{ github.sha }}" \
+              --keep-extra 1
+          done
