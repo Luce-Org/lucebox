@@ -103,6 +103,7 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         kcfg.force_halo_mapped = b_.cfg_.kvflash_halo;
         if (b_.cfg_.kvflash_halo) {
             kcfg.archive_format = KvSlotResidency::ArchiveFormat::DCBOX256;
+            kcfg.max_k2_device_bytes = 2ULL << 30;
             const int halo_mixed_cap = std::max(64, (1024 - n_slots) & ~63);
             limits_cfg_.idle_prefill_chunk        = std::min(limits_cfg_.idle_prefill_chunk, 1024);
             limits_cfg_.idle_prefill_tokens       = std::min(limits_cfg_.idle_prefill_tokens, 1024);
@@ -2071,6 +2072,10 @@ void Qwen35BatchEngine::stage_prefill_chunk(
             1, (kvflash_->budget_chunks() - kvflash_->pinned_chunks(slot) -
                 kvflash_->config().tail_window_chunks - 1) * kvflash_->chunk_tokens());
         stage.chunk = std::min(stage.chunk, max_evict_tok);
+        if (kvflash_->halo_mapped_requested()) {
+            const int rem = seq.prompt_len - stage.kv_pos;
+            if (rem > 128) stage.chunk = std::min(stage.chunk, rem - 128);
+        }
     }
     if (stage.chunk <= 0) {
         if (stage.tr_pushed) slots_.pop_prefill_token(slot);

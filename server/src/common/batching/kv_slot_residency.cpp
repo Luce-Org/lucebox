@@ -430,9 +430,9 @@ std::shared_ptr<KvSlotResidency::HostChunkBuf> KvSlotResidency::alloc_host_chunk
         if (cfg_.force_halo_mapped) {
             // Cap KFD-pinned UMA archive bytes so Mix + high-C never exhausts pinned RAM;
             // excess archive chunks gracefully stay pageable for normal PCIe recall.
-            constexpr size_t kMaxHaloMappedBytes = size_t(16) << 30;
+            constexpr size_t kMaxHaloMappedBytes = size_t(48) << 30;
             const size_t mapped_cap = cfg_.max_host_bytes > 0
-                ? std::min(cfg_.max_host_bytes / 2, kMaxHaloMappedBytes)
+                ? std::min((cfg_.max_host_bytes * 3) / 4, kMaxHaloMappedBytes)
                 : kMaxHaloMappedBytes;
             std::shared_ptr<HaloSlabPool::Slab> slab;
             size_t slab_offset = 0;

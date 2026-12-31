@@ -2084,6 +2084,10 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
                    kvflash_->config().tail_window_chunks - partial_chunk);
             const int max_evict_tok = std::max(1, rem_in_cur + max_new_chunks * ct);
             chunk = std::min(chunk, max_evict_tok);
+            if (kvflash_->halo_mapped_requested()) {
+                const int rem = s.prompt_len - s.cur_pos;
+                if (rem > 128) chunk = std::min(chunk, rem - 128);
+            }
         }
         if (chunk <= 0) {
             result.prefills.clear();

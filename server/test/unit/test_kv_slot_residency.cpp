@@ -1669,7 +1669,7 @@ TEST_CASE(KvSlotResidencyFixture, test_halo_slab_pool_freelist_reuse_and_snapsho
     cfg.preamble_reserve_tokens = 64;  // 1 chunk
     cfg.tail_window_chunks = 1;
     cfg.force_halo_mapped = true;
-    cfg.max_host_bytes = 16 * chunk_bytes;  // mapped_cap = 8 * chunk_bytes (exact fit for 8 evicted chunks)
+    cfg.max_host_bytes = 16 * chunk_bytes;  // mapped_cap = (16 * 3 / 4) = 12 * chunk_bytes
 
     auto res = std::make_unique<KvSlotResidency>(pool, be, planes, cfg);
     std::set<const uint8_t *> first_ptrs;
@@ -1699,7 +1699,7 @@ TEST_CASE(KvSlotResidencyFixture, test_halo_slab_pool_freelist_reuse_and_snapsho
 
         if (halo_mapped_supported) {
             TEST_ASSERT(res->count_evicted_halo_chunks(s0) == 8);
-            TEST_ASSERT(res->live_halo_mapped_bytes() == 8 * chunk_bytes);
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 12 * chunk_bytes);
             std::vector<const uint8_t *> ptrs;
             for (int c = 1; c <= 8; ++c) ptrs.push_back(res->host_chunk_data(s0, c));
             TEST_ASSERT(ptrs.size() == 8);
@@ -1734,7 +1734,7 @@ TEST_CASE(KvSlotResidencyFixture, test_halo_slab_pool_freelist_reuse_and_snapsho
         if (!halo_mapped_supported) {
             TEST_ASSERT(res->live_halo_mapped_bytes() == 0);
         } else {
-            TEST_ASSERT(res->live_halo_mapped_bytes() == 8 * chunk_bytes);
+            TEST_ASSERT(res->live_halo_mapped_bytes() == 12 * chunk_bytes);
         }
     }
 
