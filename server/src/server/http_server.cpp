@@ -35,6 +35,7 @@
 #include "json_schema_grammar.h"
 #include "pin_friendly_prompt.h"
 #include "common/kv_rotation.h"
+#include "common/kvflash_pflash_map.h"
 #include "common/lora.h"
 #include "common/sha1.h"
 #include "pflash/pflash_drafter.h"
@@ -385,39 +386,6 @@ PflashInstructionMessagePlan plan_pflash_instruction_messages(
 }
 
 
-namespace {
-
-// Decoded prompt text plus the character offset each token starts at.
-// Tokenizer::decode concatenates per-token text, so the offsets are exact.
-struct DecodedPrompt {
-    std::string text;
-    std::vector<size_t> token_begin;   // size == prompt.size()
-};
-
-DecodedPrompt decode_prompt_with_offsets(
-        const Tokenizer & tokenizer,
-        const std::vector<int32_t> & prompt) {
-    DecodedPrompt out;
-    out.token_begin.reserve(prompt.size());
-    std::vector<int32_t> one(1, 0);
-    for (int32_t id : prompt) {
-        out.token_begin.push_back(out.text.size());
-        one[0] = id;
-        out.text += tokenizer.decode(one);
-    }
-    return out;
-}
-
-// The token containing character offset `at`, clamped into the prompt.
-int token_at_offset(const DecodedPrompt & decoded, size_t at) {
-    const auto upper = std::upper_bound(
-        decoded.token_begin.begin(), decoded.token_begin.end(), at);
-    if (upper == decoded.token_begin.begin()) return 0;
-    return (int) (upper - decoded.token_begin.begin() - 1);
-}
-
-} // namespace
-
 std::vector<PFlashTokenSpan> canonicalize_pflash_token_spans(
         std::vector<PFlashTokenSpan> spans) {
     std::sort(spans.begin(), spans.end(), [] (
@@ -452,266 +420,6 @@ std::string pflash_token_fingerprint(
     std::snprintf(encoded, sizeof(encoded), "%016llx",
                   static_cast<unsigned long long>(hash));
     return encoded;
-}
-
-PflashChatTurnSpan pflash_chat_query_turn(
-        const Tokenizer & marker_tokenizer,
-        const ChatMarkers & markers,
-        const Tokenizer & tokenizer,
-        const std::vector<int32_t> & prompt) {
-    PflashChatTurnSpan chosen;
-    if (prompt.empty()) return chosen;
-
-    // Marker strings, searched in the decoded prompt text so a drafter whose
-    // vocabulary spells the control tokens differently still maps.
-    struct Mark {
-        size_t at = 0;
-        size_t len = 0;
-        bool role = false;
-        std::string text;
-    };
-    const auto seq_text = [&marker_tokenizer](
-            const std::vector<int32_t> & seq) {
-        std::string text;
-        for (const int32_t id : seq) text += marker_tokenizer.token_text(id);
-        return text;
-    };
-    std::vector<std::pair<std::string, bool>> needles;
-    for (const auto & seq : markers.next_role_starts) {
-        std::string text = seq_text(seq);
-        if (!text.empty()) needles.emplace_back(std::move(text), true);
-    }
-    for (const auto & seq : markers.end_msg_seqs) {
-        std::string text = seq_text(seq);
-        if (!text.empty()) needles.emplace_back(std::move(text), false);
-    }
-    if (needles.empty()) return chosen;
-
-    const DecodedPrompt decoded =
-        decode_prompt_with_offsets(tokenizer, prompt);
-    const std::string & text = decoded.text;
-    std::vector<Mark> marks;
-    for (const auto & [needle, role] : needles) {
-        for (size_t at = text.find(needle); at != std::string::npos;
-             at = text.find(needle, at + needle.size())) {
-            marks.push_back({at, needle.size(), role, needle});
-        }
-    }
-    if (marks.empty()) return chosen;
-    std::sort(marks.begin(), marks.end(),
-              [] (const Mark & a, const Mark & b) { return a.at < b.at; });
-
-    // Families whose markers name the role (DeepSeek "<｜User｜>", Laguna
-    // "<user>", Inkling 2 "<|message_user|>", Mistral "[INST]") carry the role
-    // in the marker; generic markers (Qwen "<|im_start|>", Gemma "<|turn>",
-    // Muse "<|start|>") are followed by a role name.
-    const bool marker_carries_role =
-        markers.role_starts_delimit || markers.family == "laguna" ||
-        markers.family == "inkling2" || markers.family == "mistral";
-    const auto role_from_marker = [] (const std::string & marker) {
-        std::string role;
-        for (const char c : marker) {
-            if (std::isalpha((unsigned char) c)) {
-                role += (char) std::tolower((unsigned char) c);
-            }
-        }
-        return role;
-    };
-    const auto is_space = [] (char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    };
-    const auto starts_with = [&text] (size_t at, const char * prefix) {
-        return text.compare(at, std::strlen(prefix), prefix) == 0;
-    };
-
-    struct Turn {
-        size_t role_at = 0;
-        size_t content_at = 0;
-        size_t content_end = 0;
-        size_t close_end = 0;   // past the closing marker, if any
-        std::string role;
-        bool closed = false;
-        bool headerless = false;
-    };
-    std::vector<Turn> turns;
-    for (size_t index = 0; index < marks.size(); ++index) {
-        const Mark & mark = marks[index];
-        if (!mark.role) {
-            // In Mistral 5 (NemochonkCodec), assistant turns have no opening
-            // marker: they sit between a closing [/INST] or [/TOOL_RESULTS]
-            // and the following </s>.
-            if (markers.family == "mistral" &&
-                (mark.text == "[/INST]" || mark.text == "[/TOOL_RESULTS]") &&
-                index + 1 < marks.size() && marks[index + 1].text == "</s>") {
-                const Mark & next = marks[index + 1];
-                size_t content_at = mark.at + mark.len;
-                size_t content_end = next.at;
-                while (content_at < content_end && is_space(text[content_at])) {
-                    ++content_at;
-                }
-                while (content_end > content_at && is_space(text[content_end - 1])) {
-                    --content_end;
-                }
-                if (content_end > content_at) {
-                    Turn turn;
-                    turn.role = "assistant";
-                    turn.role_at = mark.at + mark.len;
-                    turn.content_at = content_at;
-                    turn.content_end = content_end;
-                    turn.close_end = next.at + next.len;
-                    turn.closed = true;
-                    turn.headerless = true;
-                    turns.push_back(std::move(turn));
-                }
-            }
-            continue;
-        }
-        Turn turn;
-        turn.role_at = mark.at;
-        size_t content_at = mark.at + mark.len;
-        if (marker_carries_role) {
-            if (markers.family == "mistral") {
-                if (mark.text == "[INST]") turn.role = "user";
-                else if (mark.text == "[SYSTEM_PROMPT]" ||
-                         mark.text == "[MODEL_SETTINGS]") turn.role = "system";
-                else if (mark.text == "[TOOL_RESULTS]") turn.role = "tool";
-                else if (mark.text == "[AVAILABLE_TOOLS]") turn.role = "tools";
-                else turn.role = role_from_marker(mark.text);
-            } else {
-                turn.role = role_from_marker(mark.text);
-                if (markers.family == "inkling2" &&
-                    turn.role.rfind("message", 0) == 0) {
-                    turn.role.erase(0, 7);
-                }
-            }
-        } else {
-            size_t name_end = content_at;
-            while (name_end < text.size() && name_end - content_at < 16 &&
-                   std::isalpha((unsigned char) text[name_end])) {
-                ++name_end;
-            }
-            turn.role = text.substr(content_at, name_end - content_at);
-            if (name_end < text.size() && text[name_end] == '\n') {
-                content_at = name_end + 1;
-            }
-        }
-        // A turn ends at its end marker, or -- when role markers delimit
-        // (DeepSeek user turns) -- at the next role marker. Nothing after
-        // it leaves the turn open to the prompt end.
-        size_t content_end = text.size();
-        turn.close_end = text.size();
-        if (index + 1 < marks.size()) {
-            const Mark & next = marks[index + 1];
-            content_end = next.at;
-            turn.closed = !next.role || markers.role_starts_delimit;
-            turn.close_end = next.role ? next.at : next.at + next.len;
-        }
-        // Inkling 2 opens every message with
-        // "<|message_<role>|>[<name>]<|content_<kind>|>", so the content tag
-        // terminates the role header before the message body.
-        if (markers.family == "inkling2") {
-            const size_t tag = text.find("<|content_", content_at);
-            if (tag != std::string::npos && tag < content_end &&
-                tag - content_at <= 128 &&
-                text.find('\n', content_at) >= tag) {
-                const size_t tag_end = text.find("|>", tag + 10);
-                if (tag_end != std::string::npos && tag_end + 2 <= content_end) {
-                    content_at = tag_end + 2;
-                }
-            }
-        } else if (markers.family == "muse") {
-            const size_t tag = text.find("<|message|>", content_at);
-            if (tag != std::string::npos && tag < content_end &&
-                tag - content_at <= 128 &&
-                text.find('\n', content_at) >= tag) {
-                content_at = tag + 11;
-            }
-        }
-        // Content ignores the whitespace the template wraps it in.
-        while (content_at < content_end && is_space(text[content_at])) {
-            ++content_at;
-        }
-        while (content_end > content_at && is_space(text[content_end - 1])) {
-            --content_end;
-        }
-        turn.content_at = content_at;
-        turn.content_end = content_end;
-        // Tool output travels in user turns on some templates.
-        if (starts_with(content_at, "<tool_response>") ||
-            starts_with(content_at, "<tool_result>")) {
-            turn.role = "tool";
-        }
-        turns.push_back(std::move(turn));
-    }
-    if (turns.empty()) return chosen;
-
-    // An assistant turn left open at the prompt end is the generation prompt
-    // ("<|im_start|>assistant\n<think>\n"): template machinery, never query.
-    size_t usable = turns.size();
-    const Turn & last = turns.back();
-    if (!last.closed && (last.role == "assistant" || last.role == "model")) {
-        --usable;
-    }
-    // The query comes from the latest user turn; a conversation without one
-    // falls back to its latest turn with content.
-    size_t query_index = turns.size();
-    for (size_t index = usable; index-- > 0;) {
-        const Turn & turn = turns[index];
-        if (turn.content_end <= turn.content_at) continue;
-        if (turn.role == "user") { query_index = index; break; }
-        if (query_index == turns.size()) query_index = index;
-    }
-    if (query_index == turns.size()) return chosen;
-    const Turn * query = &turns[query_index];
-
-    // Content bounds in tokens: the first token starting at-or-after each
-    // character offset, so a token merged across a boundary stays with the
-    // content it ends.
-    const auto token_from = [&decoded] (size_t at) {
-        return (int) (std::lower_bound(
-            decoded.token_begin.begin(), decoded.token_begin.end(), at) -
-            decoded.token_begin.begin());
-    };
-    chosen.role_begin = token_at_offset(decoded, query->role_at);
-    chosen.content_begin = token_from(query->content_at);
-    chosen.content_end = token_from(query->content_end);
-    chosen.turn_end = token_from(query->close_end);
-    chosen.generation_begin = usable < turns.size()
-        ? token_at_offset(decoded, turns.back().role_at)
-        : (int) prompt.size();
-    chosen.generation_byte = usable < turns.size()
-        ? turns.back().role_at
-        : text.size();
-    chosen.later_turns = query_index + 1 < usable;
-    if (chosen.role_begin > chosen.content_begin) {
-        chosen.role_begin = chosen.content_begin;
-    }
-    for (size_t index = 0; index < usable; ++index) {
-        const Turn & turn = turns[index];
-        PflashChatTurn out;
-        out.role_begin = token_at_offset(decoded, turn.role_at);
-        out.content_begin = token_from(turn.content_at);
-        out.content_end = token_from(turn.content_end);
-        out.turn_end = token_from(turn.close_end);
-        out.role_begin = (std::min)(out.role_begin, out.content_begin);
-        out.role = turn.role;
-        out.headerless = turn.headerless;
-        chosen.turns.push_back(std::move(out));
-    }
-    chosen.query_turn = (int) query_index;
-    return chosen;
-}
-
-
-PFlashTokenSpan pflash_char_span_tokens(
-        const std::vector<size_t> & token_begin, size_t text_size, size_t begin, size_t end) {
-    if (end <= begin || begin >= text_size || token_begin.empty()) return {0, 0};
-    // First token whose extent reaches past ``begin`` (the one containing it), and the first token starting at or
-    // after ``end``.
-    const auto upper = std::upper_bound(token_begin.begin(), token_begin.end(), begin);
-    const int first = upper == token_begin.begin() ? 0 : (int) (upper - token_begin.begin() - 1);
-    const int last = (int) (std::lower_bound(token_begin.begin(), token_begin.end(), end) - token_begin.begin());
-    return last > first ? PFlashTokenSpan{first, last} : PFlashTokenSpan{0, 0};
 }
 
 int pflash_kept_tokens(
@@ -1751,6 +1459,19 @@ json build_props_body(const ServerConfig & config,
         }},
     };
     return body;
+}
+
+static void overlay_live_kvflash_props(json & body, const ModelBackend & backend) {
+    const auto ks = backend.kvflash_status();
+    if (!ks.active) return;
+    body["kvflash"] = {
+        {"enabled",         true},
+        {"pool_tokens",     ks.pool_tokens},
+        {"per_slot_tokens", ks.per_slot_tokens},
+        {"mode",            ks.mode_string()},
+        {"think_rewind",    ks.think_rewind},
+        {"scorer_gpu",      ks.scorer_gpu},
+    };
 }
 
 // ─── Disk-cache identity salt ───────────────────────────────────────────
@@ -2901,6 +2622,7 @@ void HttpServer::handle_client(SocketHandle fd) {
                 ? build_props_body(config_, prefix_cache_, tool_memory_)
                 : status_.to_json();
             if (hr.path == "/props") {
+                overlay_live_kvflash_props(body, backend_);
                 body["memory"] = memory_json();
                 body["load"] = load_.to_json();
                 body["shared_prefixes"] = {
@@ -2929,6 +2651,7 @@ void HttpServer::handle_client(SocketHandle fd) {
     // Introspection: server config + cache stats + arch + capabilities.
     if (hr.method == "GET" && hr.path == "/props") {
         json body = build_props_body(config_, prefix_cache_, tool_memory_);
+        overlay_live_kvflash_props(body, backend_);
         body["memory"] = memory_json();
         body["load"] = load_.to_json();
         body["shared_prefixes"] = {
@@ -3251,6 +2974,7 @@ json HttpServer::model_routing_status() {
         HttpServer & server = *model.server;
         json props = build_props_body(
             server.config_, server.prefix_cache_, server.tool_memory_);
+        overlay_live_kvflash_props(props, server.backend_);
         props["memory"] = server.memory_json();
         props["load"] = server.load_.to_json();
         models.push_back({{"id", server.config_.model_name},
@@ -6206,10 +5930,17 @@ std::string HttpServer::apply_unified_view(
         ++pflash_unified_counts_[key];
     };
     // Full prefill of the raw prompt: nothing is paged and no view continues.
+    const bool want_coop_scores = backend_.supports_coop_kvflash_scores();
+    std::vector<PFlashTokenSpan> raw_tgt_spans;
+    std::vector<double> raw_tgt_dens;
     const auto serve_raw = [&] (const std::string & reason) {
         count("raw." + reason);
         stats["decision"] = "raw";
         stats["reason"] = reason;
+        if (want_coop_scores && !raw_tgt_spans.empty()) {
+            prepared.pflash_chunk_scores = luce::common::kvflash_pflash_chunk_scores(
+                raw_tgt_spans, raw_tgt_dens, prompt_tokens, 64);
+        }
         prepared.pflash_stats = {{"unified", stats}};
         std::fprintf(stderr, "[pflash-unified] raw prompt (%d tokens): %s\n", prompt_tokens, reason.c_str());
         std::fflush(stderr);
@@ -6782,6 +6513,32 @@ std::string HttpServer::apply_unified_view(
                 }
                 lifts = result.candidate_lifts;
                 rank_scores = !result.candidate_rank_scores.empty() ? result.candidate_rank_scores : lifts;
+                if (want_coop_scores) {
+                    std::vector<std::pair<PFlashTokenSpan, double>> mapped;
+                    mapped.reserve(rank_scores.size());
+                    const int d_toks = (int) dd.token_begin.size();
+                    for (const auto & entry : rank_scores) {
+                        const int db = (std::max)(0, entry.first.begin);
+                        const int de = (std::min)(d_toks, entry.first.end);
+                        if (de <= db || !std::isfinite(entry.second) || entry.second <= 0.0) continue;
+                        const size_t b_byte = dd.token_begin[(size_t) db];
+                        const size_t e_byte = de < d_toks ? dd.token_begin[(size_t) de] : dd.text.size();
+                        const PFlashTokenSpan tgt = http_detail::pflash_char_span_tokens(
+                            td.token_begin, td.text.size(), b_byte, e_byte);
+                        if (tgt.end <= tgt.begin) continue;
+                        mapped.push_back({tgt, entry.second});
+                    }
+                    std::sort(mapped.begin(), mapped.end(),
+                              [](const auto & a, const auto & b) { return a.first.begin < b.first.begin; });
+                    raw_tgt_spans.clear();
+                    raw_tgt_dens.clear();
+                    raw_tgt_spans.reserve(mapped.size());
+                    raw_tgt_dens.reserve(mapped.size());
+                    for (const auto & m : mapped) {
+                        raw_tgt_spans.push_back(m.first);
+                        raw_tgt_dens.push_back(m.second);
+                    }
+                }
                 scored = true;
             } else {
                 const char * detail = result.ok ? "no candidate scores" : luce_last_error();
@@ -6841,6 +6598,7 @@ std::string HttpServer::apply_unified_view(
             int begin = 0;                   // raw target tokens [begin, end) replaced by ``tokens``
             int end = 0;
             std::vector<int32_t> tokens;
+            std::vector<float> tok_scores;   // parallel to ``tokens`` (for KVFlash chunk scores)
             std::vector<pu::Piece> pieces;   // relative to ``tokens``
         };
         std::vector<Splice> splices;
@@ -7027,9 +6785,11 @@ std::string HttpServer::apply_unified_view(
                 Splice splice;
                 splice.begin = cut_t.front();
                 splice.end = cut_t.back();
-                const auto add = [&] (std::vector<int32_t> tokens, const char * kind) {
+                const auto add = [&] (std::vector<int32_t> tokens, const char * kind, float sc = 0.0f) {
                     const int at = (int) splice.tokens.size();
+                    const size_t nt = tokens.size();
                     splice.tokens.insert(splice.tokens.end(), tokens.begin(), tokens.end());
+                    if (want_coop_scores) splice.tok_scores.insert(splice.tok_scores.end(), nt, sc);
                     splice.pieces.push_back({at, (int) splice.tokens.size(), kind, region_index, -1});
                 };
                 add(tokenizer_.encode(preamble), "preamble");
@@ -7038,9 +6798,19 @@ std::string HttpServer::apply_unified_view(
                     if (admitted.admitted[(size_t) u]) {
                         int b = u;
                         while (b + 1 < units && admitted.admitted[(size_t) b + 1]) ++b;
-                        add(std::vector<int32_t>(raw.begin() + cut_t[(size_t) u], raw.begin() + cut_t[(size_t) b + 1]),
-                            "paged_text");
-                        kept_tokens += cut_t[(size_t) b + 1] - cut_t[(size_t) u];
+                        const int at = (int) splice.tokens.size();
+                        for (int uu = u; uu <= b; ++uu) {
+                            const int tb = cut_t[(size_t) uu];
+                            const int te = cut_t[(size_t) uu + 1];
+                            splice.tokens.insert(splice.tokens.end(), raw.begin() + tb, raw.begin() + te);
+                            if (want_coop_scores) {
+                                const float sc = (std::isfinite(score[(size_t) uu]) && score[(size_t) uu] > 0.0)
+                                    ? (float) score[(size_t) uu] : 0.0f;
+                                splice.tok_scores.insert(splice.tok_scores.end(), (size_t) (te - tb), sc);
+                            }
+                            kept_tokens += te - tb;
+                        }
+                        splice.pieces.push_back({at, (int) splice.tokens.size(), "paged_text", region_index, -1, u, b + 1});
                         u = b + 1;
                         continue;
                     }
@@ -7254,6 +7024,7 @@ std::string HttpServer::apply_unified_view(
             double final_deficit = 0.0;
             int trimmed_units = 0;
             std::vector<int32_t> excerpts;
+            std::vector<float> excerpt_scores;
             std::vector<pu::Piece> excerpt_pieces;
             bool excerpts_trail = true;   // the last excerpt so far ends with a newline
             recall_stats = json::array();
@@ -7273,19 +7044,24 @@ std::string HttpServer::apply_unified_view(
                 const int planned_taken = admitted.taken;
                 // The excerpts as served; over the cap (a tokenisation join), the lowest-ranked unit goes.
                 std::vector<int32_t> tokens;
+                std::vector<float> tok_scores;
                 std::vector<pu::Piece> pieces;
                 bool trail = excerpts_trail;
                 const int region_index = (int) ri;
                 // Excerpts are separated by one blank line: label line, the run's lines, blank line, next label.
                 const auto build = [&] {
                     tokens.clear();
+                    tok_scores.clear();
                     pieces.clear();
                     trail = excerpts_trail;
                     bool first = excerpts.empty();
-                    const auto add = [&] (std::vector<int32_t> part, const char * kind) {
+                    const auto add = [&] (std::vector<int32_t> part, const char * kind, float sc = 0.0f,
+                                          int unit_b = -1, int unit_e = -1) {
                         const int at = (int) tokens.size();
+                        const size_t nt = part.size();
                         tokens.insert(tokens.end(), part.begin(), part.end());
-                        pieces.push_back({at, (int) tokens.size(), kind, region_index, -1});
+                        if (want_coop_scores) tok_scores.insert(tok_scores.end(), nt, sc);
+                        pieces.push_back({at, (int) tokens.size(), kind, region_index, -1, unit_b, unit_e});
                     };
                     for (int u = 0; u < units;) {
                         if (!admitted.admitted[(size_t) u]) {
@@ -7294,6 +7070,16 @@ std::string HttpServer::apply_unified_view(
                         }
                         int b = u;
                         while (b + 1 < units && admitted.admitted[(size_t) b + 1]) ++b;
+                        float run_sc = 0.0f;
+                        if (want_coop_scores) {
+                            for (int uu = u; uu <= b; ++uu) {
+                                if ((size_t) uu < candidates[ri].score.size() &&
+                                    std::isfinite(candidates[ri].score[(size_t) uu]) &&
+                                    candidates[ri].score[(size_t) uu] > run_sc) {
+                                    run_sc = (float) candidates[ri].score[(size_t) uu];
+                                }
+                            }
+                        }
                         const std::string body = run_text(u, b);
                         const bool lead = !body.empty() && body.front() == '\n';
                         if (!first) add(tokenizer_.encode(trail ? "\n" : "\n\n"), "recall_wrapper");
@@ -7302,11 +7088,11 @@ std::string HttpServer::apply_unified_view(
                         // its text: both encode as the codec encodes message text.
                         add(layout.encode_data(tokenizer_, label + (lead ? "" : "\n")), "recall_label");
                         if (region.lines.escaped) {
-                            add(layout.encode_data(tokenizer_, body), "recall_text");
+                            add(layout.encode_data(tokenizer_, body), "recall_text", run_sc, u, b + 1);
                         } else {
                             add(std::vector<int32_t>(raw.begin() + region.unit_tb[(size_t) u],
                                                      raw.begin() + region.unit_te[(size_t) b]),
-                                "recall_text");
+                                "recall_text", run_sc, u, b + 1);
                         }
                         trail = !body.empty() && body.back() == '\n';
                         u = b + 1;
@@ -7341,6 +7127,7 @@ std::string HttpServer::apply_unified_view(
                     excerpt_pieces.push_back(piece);
                 }
                 excerpts.insert(excerpts.end(), tokens.begin(), tokens.end());
+                excerpt_scores.insert(excerpt_scores.end(), tok_scores.begin(), tok_scores.end());
                 recall_stats.push_back({{"region", region_index}, {"units", appended_units},
                                         {"tokens", tokens.size()}, {"cap", region_cap},
                                         {"wrapper", ri == largest ? wrapper : 0},
@@ -7357,6 +7144,7 @@ std::string HttpServer::apply_unified_view(
                 count("recall.fired");
                 const auto open_tokens = tokenizer_.encode(open);
                 block.tokens = open_tokens;
+                if (want_coop_scores) block.tok_scores.assign(open_tokens.size(), 0.0f);
                 block.pieces.push_back({0, (int) open_tokens.size(), "recall_wrapper", -1, -1});
                 for (auto piece : excerpt_pieces) {
                     piece.begin += (int) open_tokens.size();
@@ -7364,9 +7152,11 @@ std::string HttpServer::apply_unified_view(
                     block.pieces.push_back(piece);
                 }
                 block.tokens.insert(block.tokens.end(), excerpts.begin(), excerpts.end());
+                if (want_coop_scores) block.tok_scores.insert(block.tok_scores.end(), excerpt_scores.begin(), excerpt_scores.end());
                 const int close_at = (int) block.tokens.size();
                 const auto close_tokens = tokenizer_.encode(close);
                 block.tokens.insert(block.tokens.end(), close_tokens.begin(), close_tokens.end());
+                if (want_coop_scores) block.tok_scores.insert(block.tok_scores.end(), close_tokens.size(), 0.0f);
                 block.pieces.push_back({close_at, (int) block.tokens.size(), "recall_wrapper", -1, -1});
                 splices.insert(splices.begin(), std::move(block));
             }
@@ -7377,15 +7167,135 @@ std::string HttpServer::apply_unified_view(
         std::stable_sort(splices.begin(), splices.end(),
                          [] (const Splice & a, const Splice & b) { return a.begin < b.begin; });
         std::vector<int32_t> served;
+        std::vector<float> served_chunk_scores;
+        bool coop_scores_complete = want_coop_scores && scored;
         std::vector<pu::Piece> pieces;
+        const auto mark_served_score = [&] (int b, int e, float v) {
+            if (!coop_scores_complete || e <= b || v <= 0.0f || !std::isfinite(v)) return;
+            const int c1 = (e - 1) / 64;
+            if ((int) served_chunk_scores.size() <= c1) served_chunk_scores.resize((size_t) c1 + 1, 0.0f);
+            for (int c = b / 64; c <= c1; ++c) {
+                if (v > served_chunk_scores[(size_t) c]) served_chunk_scores[(size_t) c] = v;
+            }
+        };
+        const auto mark_raw_range = [&] (int dst_at, int from, int to) {
+            if (!coop_scores_complete || raw_tgt_spans.empty() || to <= from) return;
+            for (size_t i = 0; i < raw_tgt_spans.size(); ++i) {
+                if (raw_tgt_spans[i].begin >= to) break;
+                const int lo = (std::max)(from, raw_tgt_spans[i].begin);
+                const int hi = (std::min)(to, raw_tgt_spans[i].end);
+                if (hi > lo) mark_served_score(dst_at + (lo - from), dst_at + (hi - from), (float) raw_tgt_dens[i]);
+            }
+        };
         const int turn_index = (continues ? view.turns : 0) + 1;
         int position = 0;
         if (continues) {
             served.assign(view.view_tokens.begin(), view.view_tokens.begin() + view.view_gen_begin);
+            int raw_pos = 0;
+            std::vector<std::vector<double>> cached_unit_scores;
+            if (coop_scores_complete) cached_unit_scores.resize(held_regions.size());
+            auto invalidate_coop = [&] {
+                coop_scores_complete = false;
+                served_chunk_scores.clear();
+            };
+            const auto region_unit_score = [&] (int ri, int u) -> double {
+                auto & vec = cached_unit_scores[(size_t) ri];
+                const pu::Region & reg = held_regions[(size_t) ri];
+                if (vec.empty()) vec.assign((size_t) reg.layout.units(), -1.0);
+                double & val = vec[(size_t) u];
+                if (val < 0.0) {
+                    const double sc = unit_score(reg.unit_db[(size_t) u], reg.unit_de[(size_t) u]);
+                    val = (std::isfinite(sc) && sc > 0.0) ? sc : 0.0;
+                }
+                return val;
+            };
+            int covered_end = 0;
             for (auto piece : view.pieces) {
                 if (piece.begin >= view.view_gen_begin) continue;
                 piece.end = (std::min)(piece.end, view.view_gen_begin);
+                const int pb = piece.begin;
+                const int pe = piece.end;
+                const int plen = pe - pb;
+                if (coop_scores_complete) {
+                    if (pb != covered_end || pe < pb) {
+                        invalidate_coop();
+                    } else if (plen > 0) {
+                        if (piece.kind == "raw" || piece.kind == "generation") {
+                            if (raw_pos + plen <= view.raw_gen_begin &&
+                                std::equal(view.view_tokens.begin() + pb,
+                                           view.view_tokens.begin() + pe,
+                                           raw.begin() + raw_pos)) {
+                                mark_raw_range(pb, raw_pos, raw_pos + plen);
+                                raw_pos += plen;
+                            } else {
+                                // Unmatched raw span: fall back to backend scorer instead of misaligning scores.
+                                invalidate_coop();
+                            }
+                        } else if (piece.kind == "recall_wrapper" || piece.kind == "recall_label") {
+                            // Synthetic wrapper/label tokens carry no source score.
+                        } else if (piece.region >= 0 && piece.region < (int) held_regions.size()) {
+                            const pu::Region & reg = held_regions[(size_t) piece.region];
+                            if (piece.kind == "paged_text") {
+                                const int n_units = reg.layout.units();
+                                if (piece.unit_begin >= 0 && piece.unit_end > piece.unit_begin &&
+                                    piece.unit_end <= n_units &&
+                                    (int) reg.unit_tb.size() >= piece.unit_end &&
+                                    (int) reg.unit_te.size() >= piece.unit_end) {
+                                    int off = 0;
+                                    bool match = true;
+                                    for (int u = piece.unit_begin; u < piece.unit_end; ++u) {
+                                        const int tb = reg.unit_tb[(size_t) u];
+                                        const int te = reg.unit_te[(size_t) u];
+                                        const int utok = te - tb;
+                                        if (tb < 0 || te < tb || te > (int) raw.size() ||
+                                            off + utok > plen ||
+                                            !std::equal(view.view_tokens.begin() + pb + off,
+                                                        view.view_tokens.begin() + pb + off + utok,
+                                                        raw.begin() + tb)) {
+                                            match = false;
+                                            break;
+                                        }
+                                        const double sc = region_unit_score(piece.region, u);
+                                        if (utok > 0 && sc > 0.0) {
+                                            mark_served_score(pb + off, pb + off + utok, (float) sc);
+                                        }
+                                        off += utok;
+                                    }
+                                    if (!match || off != plen) {
+                                        invalidate_coop();
+                                    } else if (!reg.unit_te.empty()) {
+                                        raw_pos = (std::max)(raw_pos, reg.unit_te.back());
+                                    }
+                                } else {
+                                    invalidate_coop();
+                                }
+                            } else if (piece.kind == "preamble" || piece.kind == "marker") {
+                                if (!reg.unit_te.empty()) raw_pos = (std::max)(raw_pos, reg.unit_te.back());
+                            } else if (piece.kind == "recall_text") {
+                                if (piece.unit_begin >= 0 && piece.unit_end > piece.unit_begin &&
+                                    piece.unit_end <= reg.layout.units()) {
+                                    double best = 0.0;
+                                    for (int u = piece.unit_begin; u < piece.unit_end; ++u) {
+                                        best = (std::max)(best, region_unit_score(piece.region, u));
+                                    }
+                                    if (best > 0.0) mark_served_score(pb, pe, (float) best);
+                                } else {
+                                    // Legacy view lacking excerpt unit provenance: fall back to backend scorer.
+                                    invalidate_coop();
+                                }
+                            } else {
+                                invalidate_coop();
+                            }
+                        } else {
+                            invalidate_coop();
+                        }
+                    }
+                    if (coop_scores_complete) covered_end = pe;
+                }
                 pieces.push_back(piece);
+            }
+            if (coop_scores_complete && covered_end != view.view_gen_begin) {
+                invalidate_coop();
             }
             position = view.raw_gen_begin;
         }
@@ -7393,6 +7303,7 @@ std::string HttpServer::apply_unified_view(
             if (to <= from) return;
             const int at = (int) served.size();
             served.insert(served.end(), raw.begin() + from, raw.begin() + to);
+            mark_raw_range(at, from, to);
             pieces.push_back({at, (int) served.size(), kind, -1, turn_index});
         };
         bool ordered = true;
@@ -7404,6 +7315,18 @@ std::string HttpServer::apply_unified_view(
             add_raw(position, splice.begin, "raw");
             const int at = (int) served.size();
             served.insert(served.end(), splice.tokens.begin(), splice.tokens.end());
+            if (coop_scores_complete) {
+                if (!splice.tokens.empty() && splice.tok_scores.size() != splice.tokens.size()) {
+                    coop_scores_complete = false;
+                    served_chunk_scores.clear();
+                } else {
+                    for (size_t i = 0; i < splice.tok_scores.size(); ++i) {
+                        if (splice.tok_scores[i] > 0.0f) {
+                            mark_served_score(at + (int) i, at + (int) i + 1, splice.tok_scores[i]);
+                        }
+                    }
+                }
+            }
             for (auto piece : splice.pieces) {
                 piece.begin += at;
                 piece.end += at;
@@ -7498,6 +7421,13 @@ std::string HttpServer::apply_unified_view(
         prepared.compressed = served != raw;
         prepared.unified_view = true;
         prepared.snapshot_cut = next.view_gen_begin;
+        if (coop_scores_complete && !served_chunk_scores.empty()) {
+            const size_t n_chunks = (served.size() + 63) / 64;
+            if (served_chunk_scores.size() < n_chunks) {
+                served_chunk_scores.resize(n_chunks, 0.0f);
+            }
+            prepared.pflash_chunk_scores = std::move(served_chunk_scores);
+        }
         prepared.pflash_stats = {
             {"unified", stats},
             {"compress_ms", std::round(compress_ms * 10.0) / 10.0},

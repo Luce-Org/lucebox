@@ -270,10 +270,19 @@ struct ModelBackend {
         int  per_slot_tokens = 0;
         int  pool_tokens = 0;
         int  mode = 0;
+        std::string mode_label;
         int  think_rewind = 0;
         int  scorer_gpu = -1;
+
+        std::string mode_string() const {
+            if (!mode_label.empty()) return mode_label;
+            return mode > 0 ? ("prefill-reselect=" + std::to_string(mode)) : "";
+        }
     };
     virtual KvFlashStatus kvflash_status() const { return {}; }
+    // True when the backend consumes pre-computed PFlash v3 64-token chunk
+    // scores directly inside Mode 5 KVFlash recall.
+    virtual bool supports_coop_kvflash_scores() const { return false; }
 
     // ── Snapshots ────────────────────────────────────────────────────
     // Snapshots are right-sized to cur_pos and live in system RAM on

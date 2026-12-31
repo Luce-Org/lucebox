@@ -719,6 +719,19 @@ bool KvSlotResidency::would_evict(
            st.resident_chunks + new_chunks_needed > budget_chunks_;
 }
 
+int KvSlotResidency::max_no_evict_tokens(
+        int slot, int cur_pos, int max_add) const {
+    if (slot < 0 || slot >= (int)slots_.size() || max_add <= 0) return 0;
+    const SlotState & st = slots_[(size_t)slot];
+    if (!st.active) return max_add;
+    const int ct = cfg_.chunk_tokens;
+    const int cur_chunks = (cur_pos + ct - 1) / ct;
+    const int rem_in_cur = cur_chunks * ct - cur_pos;
+    const int free_chunks = std::max(0, budget_chunks_ - st.resident_chunks);
+    const int safe = rem_in_cur + free_chunks * ct;
+    return std::min(max_add, std::max(0, safe));
+}
+
 bool KvSlotResidency::ensure_capacity(
         int slot, int cur_pos, int add_tokens, std::string & error,
         int decode_start_pos, int protected_chunk) {
@@ -1151,7 +1164,7 @@ bool KvSlotResidency::build_active_block_table(
     return true;
 }
 
-bool KvSlotResidency::truncate(int slot, int new_pos) {
+bool KvSlotResidency::truncate(int slot, int new_pos, bool truncate_pool) {
     if (slot < 0 || slot >= (int)slots_.size() || new_pos < 0) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active) return false;
@@ -1163,7 +1176,8 @@ bool KvSlotResidency::truncate(int slot, int new_pos) {
             return false;
         }
     }
-    if (pool_.truncate_logical_blocks(st.handle, (uint32_t)new_pos) != PagedKvStatus::Ok) {
+    if (truncate_pool &&
+        pool_.truncate_logical_blocks(st.handle, (uint32_t)new_pos) != PagedKvStatus::Ok) {
         return false;
     }
     const int keep_chunks = (new_pos + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens;

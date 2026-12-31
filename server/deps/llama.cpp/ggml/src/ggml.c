@@ -10499,6 +10499,19 @@ struct ggml_tensor * ggml_ds4_indexer_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_ds4_indexer_mask_pool(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * base_mask,
+        struct ggml_tensor  * selected,
+        struct ggml_tensor  * slot_map) {
+    GGML_ASSERT(slot_map != NULL);
+    GGML_ASSERT(slot_map->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_vector(slot_map) && ggml_is_contiguous(slot_map));
+    struct ggml_tensor * result = ggml_ds4_indexer_mask(ctx, base_mask, selected, 0);
+    result->src[2] = slot_map;
+    return result;
+}
+
 struct ggml_tensor * ggml_ds4_moe_fused_combine_shared(
         struct ggml_context * ctx,
         struct ggml_tensor  * down_e,

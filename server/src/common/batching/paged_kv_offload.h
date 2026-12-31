@@ -28,6 +28,10 @@ std::optional<size_t> available_kv_offload_memory(
 size_t auto_kv_offload_budget(size_t pool_bytes, size_t available_bytes,
                               size_t explicit_bytes, size_t auto_models);
 
+// Resolve LUCE_KVFLASH_MAX_HOST_MB against available RAM, warning on malformed
+// values with `tag` so every backend shares one host-cap policy.
+size_t kvflash_resolve_host_cap_bytes(const char * tag = "[kvflash]");
+
 // One physical-page plane, e.g. one Qwen KV head or one DS4 compressed
 // tensor. The engine defines the layout; no model-specific state moves here.
 struct PagedKvTensor {

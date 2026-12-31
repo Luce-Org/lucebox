@@ -252,6 +252,8 @@ struct Piece {
                                          // recall_text, chat_view, generation
     int region = -1;
     int turn = -1;
+    int unit_begin = -1;                 // recall_text source unit range [unit_begin, unit_end)
+    int unit_end = -1;
 };
 
 struct View {

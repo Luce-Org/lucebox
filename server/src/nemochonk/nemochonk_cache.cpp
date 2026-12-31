@@ -1,6 +1,9 @@
 // Hybrid cache + snapshots for NemoChonk.
 #include "nemochonk_cache.h"
 #include "common/anticone_vocab.h"
+#include "common/batching/paged_kv_offload.h"
+#include "common/platform_env.h"
+#include "qwen4exp/qwen4exp_recall.h"
 
 #include "common/parallel_upload.h"
 #include "common/pinned_transfer.h"
@@ -11,6 +14,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,8 +66,9 @@ bool parse_layer_name(const char * name, const char * prefix, int & il) {
 
 size_t snapshot_tensor_count(const NemochonkCache & cache) {
     size_t n = 2;  // snap_logits + snap_meta
+    const size_t attn_t = cache.kvflash ? 1u : 3u;
     for (int il = 0; il < cache.n_layer; ++il) {
-        if (il < (int) cache.k.size() && cache.k[il]) n += 3;
+        if (il < (int) cache.k.size() && cache.k[il]) n += attn_t;
         else if (il < (int) cache.state.size() && cache.state[il]) n += 2;
     }
     if (cache.mtp_k) n += 4;
@@ -101,17 +106,20 @@ bool declare_snapshot_tensors(ggml_context * ctx,
             if (!cache.v[il] || !cache.indexer_k[il] || cache.state[il] || cache.conv[il]) {
                 return false;
             }
-            out.k[il] = ggml_new_tensor_3d(ctx, cache.k[il]->type,
-                                           cache.k[il]->ne[0], kv_alloc, cache.k[il]->ne[2]);
-            out.v[il] = ggml_new_tensor_3d(ctx, cache.v[il]->type,
-                                           cache.v[il]->ne[0], kv_alloc, cache.v[il]->ne[2]);
+            if (!cache.kvflash) {
+                out.k[il] = ggml_new_tensor_3d(ctx, cache.k[il]->type,
+                                               cache.k[il]->ne[0], kv_alloc, cache.k[il]->ne[2]);
+                out.v[il] = ggml_new_tensor_3d(ctx, cache.v[il]->type,
+                                               cache.v[il]->ne[0], kv_alloc, cache.v[il]->ne[2]);
+                if (!out.k[il] || !out.v[il]) return false;
+                std::snprintf(name, sizeof(name), "snap_k_%03d", il);
+                ggml_set_name(out.k[il], name);
+                std::snprintf(name, sizeof(name), "snap_v_%03d", il);
+                ggml_set_name(out.v[il], name);
+            }
             out.indexer_k[il] = ggml_new_tensor_2d(ctx, cache.indexer_k[il]->type,
                                                    cache.indexer_k[il]->ne[0], kv_alloc);
-            if (!out.k[il] || !out.v[il] || !out.indexer_k[il]) return false;
-            std::snprintf(name, sizeof(name), "snap_k_%03d", il);
-            ggml_set_name(out.k[il], name);
-            std::snprintf(name, sizeof(name), "snap_v_%03d", il);
-            ggml_set_name(out.v[il], name);
+            if (!out.indexer_k[il]) return false;
             std::snprintf(name, sizeof(name), "snap_idx_%03d", il);
             ggml_set_name(out.indexer_k[il], name);
         } else if (cache.state[il]) {
@@ -217,22 +225,37 @@ bool validate_kv_matches_cache(const NemochonkCache & cache,
     }
     for (int il = 0; il < n_layer; ++il) {
         if (!cache.k[il]) continue;
-        if (!src.k[il] || !src.v[il] || !src.indexer_k[il]) {
-            if (why) *why = "missing attention tensors";
-            return false;
-        }
-        if (!same_row_layout(src.k[il], cache.k[il]) ||
-            !same_row_layout(src.v[il], cache.v[il]) ||
-            !same_row_layout(src.indexer_k[il], cache.indexer_k[il])) {
-            if (why) *why = "attention tensor type/shape";
-            return false;
-        }
-        if (src.k[il]->ne[1] < rows || src.v[il]->ne[1] < rows ||
-            src.indexer_k[il]->ne[1] < rows ||
-            cache.k[il]->ne[1] < rows || cache.v[il]->ne[1] < rows ||
-            cache.indexer_k[il]->ne[1] < rows) {
-            if (why) *why = "attention tensor row count";
-            return false;
+        if (cache.kvflash) {
+            if (src.k[il] || src.v[il] || !src.indexer_k[il]) {
+                if (why) *why = "pooled snapshot attention tensor mismatch";
+                return false;
+            }
+            if (!same_row_layout(src.indexer_k[il], cache.indexer_k[il])) {
+                if (why) *why = "indexer tensor type/shape";
+                return false;
+            }
+            if (src.indexer_k[il]->ne[1] < rows || cache.indexer_k[il]->ne[1] < rows) {
+                if (why) *why = "indexer tensor row count";
+                return false;
+            }
+        } else {
+            if (!src.k[il] || !src.v[il] || !src.indexer_k[il]) {
+                if (why) *why = "missing attention tensors";
+                return false;
+            }
+            if (!same_row_layout(src.k[il], cache.k[il]) ||
+                !same_row_layout(src.v[il], cache.v[il]) ||
+                !same_row_layout(src.indexer_k[il], cache.indexer_k[il])) {
+                if (why) *why = "attention tensor type/shape";
+                return false;
+            }
+            if (src.k[il]->ne[1] < rows || src.v[il]->ne[1] < rows ||
+                src.indexer_k[il]->ne[1] < rows ||
+                cache.k[il]->ne[1] < rows || cache.v[il]->ne[1] < rows ||
+                cache.indexer_k[il]->ne[1] < rows) {
+                if (why) *why = "attention tensor row count";
+                return false;
+            }
         }
     }
     return true;
@@ -343,7 +366,8 @@ void copy_full_h2d(const ggml_tensor * src,
 }  // namespace
 
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
-                            int max_ctx, NemochonkCache & out) {
+                            int max_ctx, NemochonkCache & out, int pool_tokens,
+                            std::shared_ptr<KvFlashHostBudget> host_budget) {
     // The graph and cache layout are fixed to head_dim 256 / indexer 128;
     // reject other variants before allocating mismatched tensors.
     if (w.n_embd_head_k != 256 || w.n_embd_head_v != 256 || w.indexer_head_size != 128) {
@@ -355,6 +379,8 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     }
     if (max_ctx <= 0) max_ctx = 8192;
     const int pad = ((max_ctx + 255) / 256) * 256;
+    const int eff_pool = nemochonk_effective_kvflash_pool(max_ctx, pool_tokens);
+    const int pool_pad = eff_pool > 0 ? ((eff_pool + 255) / 256) * 256 : pad;
     const int n_layer = w.n_layer;
     int count_attn = 0, count_recr = 0;
     for (const NemoChonkLayer & L : w.layers) {
@@ -386,8 +412,8 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     for (int il = 0; il < n_layer; ++il) {
         const NemoChonkLayer & L = w.layers[il];
         if (L.attn_kind == NemoChonkAttnKind::Attn) {
-            out.k[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, pad, 1);
-            out.v[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, pad, 1);
+            out.k[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, pool_pad, 1);
+            out.v[il] = ggml_new_tensor_3d(out.ctx, GGML_TYPE_F16, head_dim, pool_pad, 1);
             out.indexer_k[il] = ggml_new_tensor_2d(out.ctx, GGML_TYPE_F16, idx_dim, pad);
             char name[64];
             std::snprintf(name, sizeof(name), "cache_k_%03d", il);
@@ -474,6 +500,9 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.backend = backend;
     out.max_ctx = max_ctx;
     out.max_ctx_pad = pad;
+    out.pool_tokens = eff_pool;
+    out.pool_pad = eff_pool > 0 ? pool_pad : 0;
+    out.indexer_top_k = w.indexer_top_k;
     out.cur_pos = 0;
     out.mtp_cur_pos = 0;
     out.last_tok = -1;
@@ -482,6 +511,203 @@ bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
     out.n_recr = count_recr;
     out.n_vocab = w.n_vocab;
     out.n_embd = w.n_embd;
+    if (eff_pool > 0) {
+        std::vector<ggml_tensor *> attn_k, attn_v;
+        attn_k.reserve((size_t) count_attn);
+        attn_v.reserve((size_t) count_attn);
+        for (int il = 0; il < n_layer; ++il) {
+            if (out.k[il]) {
+                attn_k.push_back(out.k[il]);
+                attn_v.push_back(out.v[il]);
+            }
+        }
+        KvFlashConfig pcfg;
+        pcfg.chunk_tokens = 64;
+        pcfg.pool_tokens = eff_pool;
+        pcfg.sink_chunks = 1;
+        pcfg.tail_window_chunks = 4;
+        auto pager = std::make_unique<KvFlashPager>();
+        if (!pager->attach(pcfg, attn_k, attn_v)) {
+            std::fprintf(stderr, "[nemochonk] kvflash pager attach failed (pool=%d)\n", eff_pool);
+            free_nemochonk_cache(out);
+            return false;
+        }
+        if (host_budget) pager->set_host_budget(std::move(host_budget));
+        if (ggml_backend_is_cuda(backend)) {
+            pager->set_compute_stream(ggml_backend_cuda_get_stream(backend));
+        }
+        out.kvflash = std::move(pager);
+    }
+    return true;
+}
+
+std::shared_ptr<KvFlashHostBudget> nemochonk_make_kvflash_host_budget() {
+    auto budget = std::make_shared<KvFlashHostBudget>();
+    budget->max_bytes = kvflash_resolve_host_cap_bytes("[nemochonk][kvflash]");
+    return budget;
+}
+
+int nemochonk_recall_tail_pos(const NemochonkCache & cache, int begin, int total) {
+    if (!nemochonk_kvflash_recall_enabled(cache) || total <= cache.pool_tokens) return 0;
+    const int raw_tail = q4_recall_tail_pos(begin, total, kQ4RecallTailDefault, cache.pool_tokens);
+    if (raw_tail <= 0) return 0;
+    const int tp = (raw_tail <= begin) ? begin : std::max(begin, (raw_tail / 64) * 64);
+    return (tp >= begin && tp > cache.pool_tokens && tp < total) ? tp : 0;
+}
+
+int nemochonk_resolve_kvflash_pool_request(int max_ctx) {
+    const char * env = std::getenv("LUCE_KVFLASH");
+    if (!kvflash_pool_requested(env) || max_ctx <= 0) return 0;
+    if (std::strcmp(env, "auto") == 0) return -1;
+    return nemochonk_effective_kvflash_pool(max_ctx, std::atoi(env));
+}
+
+int nemochonk_resolve_kvflash_pool(int max_ctx) {
+    const int req = nemochonk_resolve_kvflash_pool_request(max_ctx);
+    return nemochonk_effective_kvflash_pool(max_ctx, req);
+}
+
+void nemochonk_sync_kvflash_scores(NemochonkCache & cache) {
+    if (!cache.kvflash || cache.recall_live_scores.empty()) return;
+    const int lim = std::min((int) cache.recall_live_scores.size(), cache.kvflash->n_chunks());
+    for (int c = 0; c < lim; ++c) {
+        cache.kvflash->set_chunk_score(c, cache.recall_live_scores[(size_t) c]);
+    }
+}
+
+void nemochonk_restore_kvflash_scores(NemochonkCache & cache, int nc) {
+    if (!cache.kvflash) return;
+    cache.recall_live_scores.clear();
+    cache.recall_prompt_chunks = 0;
+    cache.decode_recall_accum = 0;
+    cache.kvflash->set_decode_start(-1);
+    bool any_scored = false;
+    for (int c = 0; c < nc; ++c) {
+        if (std::isfinite(cache.kvflash->chunk_score(c))) {
+            any_scored = true;
+            break;
+        }
+    }
+    if (any_scored) {
+        cache.recall_live_scores.assign((size_t) nc, 0.0f);
+        for (int c = 0; c < nc; ++c) {
+            const float sc = cache.kvflash->chunk_score(c);
+            if (std::isfinite(sc)) cache.recall_live_scores[(size_t) c] = sc;
+        }
+        cache.recall_prompt_chunks = nc;
+    }
+}
+
+void nemochonk_init_recall_state(NemochonkCache & cache, int prompt_len) {
+    if (!cache.kvflash || prompt_len <= 0) return;
+    if (cache.kvflash->decode_start() < 0) {
+        cache.kvflash->set_decode_start(prompt_len);
+    }
+    if (!nemochonk_kvflash_recall_enabled(cache)) return;
+    const int ct = cache.kvflash->chunk_tokens();
+    const int n_chunks = (prompt_len + ct - 1) / ct;
+    if (cache.recall_prompt_chunks < n_chunks) {
+        cache.recall_prompt_chunks = n_chunks;
+    }
+    if ((int) cache.recall_live_scores.size() < cache.recall_prompt_chunks) {
+        cache.recall_live_scores.resize((size_t) cache.recall_prompt_chunks, 0.0f);
+    }
+    nemochonk_sync_kvflash_scores(cache);
+    cache.kvflash->score_hook = [&cache](int c) {
+        return (c >= 0 && c < (int) cache.recall_live_scores.size())
+            ? cache.recall_live_scores[(size_t) c]
+            : 0.0f;
+    };
+}
+
+int nemochonk_dsa_recall_prompt(NemochonkCache & cache,
+                                const std::vector<int32_t> & topk_ids,
+                                int n_queries, int top_k, int prompt_len) {
+    if (!nemochonk_kvflash_recall_enabled(cache) || topk_ids.empty() ||
+        n_queries <= 0 || top_k <= 0 || prompt_len <= 0) {
+        return 0;
+    }
+    const int ct = cache.kvflash->chunk_tokens();
+    const int n_chunks = (prompt_len + ct - 1) / ct;
+    std::vector<int> visible((size_t) n_queries);
+    const int q0 = prompt_len - n_queries;
+    for (int q = 0; q < n_queries; ++q) {
+        visible[(size_t) q] = std::max(0, q0 + q + 1);
+    }
+    const std::vector<float> votes = q4_recall_chunk_votes(
+        topk_ids, cache.n_attn, n_queries, top_k, ct, n_chunks, &visible, /*blend_mean=*/true);
+    const std::vector<float> scores = q4_recall_chunk_scores(votes);
+    cache.recall_live_scores = scores;
+    cache.recall_prompt_chunks = n_chunks;
+    nemochonk_init_recall_state(cache, prompt_len);
+    const int64_t page_ins_before = cache.kvflash->stats().page_ins;
+    (void) cache.kvflash->reselect();
+    cache.kvflash->synchronize_paging();
+    return (int) (cache.kvflash->stats().page_ins - page_ins_before);
+}
+
+int nemochonk_dsa_recall_mid_decode(NemochonkCache & cache,
+                                    const std::vector<int32_t> & topk_ids,
+                                    int top_k) {
+    if (!nemochonk_kvflash_recall_enabled(cache) || topk_ids.empty() || top_k <= 0) {
+        return 0;
+    }
+    if (cache.recall_prompt_chunks <= 0) {
+        nemochonk_init_recall_state(cache, std::max(cache.cur_pos, 1));
+    }
+    if (cache.recall_prompt_chunks <= 0) return 0;
+    const int ct = cache.kvflash->chunk_tokens();
+    const int n_chunks = std::max(cache.recall_prompt_chunks, cache.kvflash->n_chunks());
+    std::vector<int> visible = { std::max(0, cache.cur_pos + 1) };
+    const std::vector<float> fresh = q4_recall_chunk_votes(
+        topk_ids, cache.n_attn, 1, top_k, ct, n_chunks, &visible, /*blend_mean=*/false);
+    const std::vector<int> picks = q4_mid_decode_picks(
+        cache.recall_live_scores, fresh, cache.recall_prompt_chunks,
+        cache.kvflash->sink_chunks(), /*max_page_ins=*/8, /*decay=*/0.85f, /*min_votes=*/32.0f,
+        [&](int c) { return cache.kvflash->is_resident(c); },
+        [&](int c) { return cache.kvflash->is_evictable(c); });
+    nemochonk_sync_kvflash_scores(cache);
+    int paged_in = 0;
+    for (int c : picks) {
+        if (cache.kvflash->page_in(c)) ++paged_in;
+    }
+    if (paged_in > 0) cache.kvflash->synchronize_paging();
+    return paged_in;
+}
+
+bool save_nemochonk_gdn_state(const NemochonkCache & cache, NemochonkGdnStateSave & out) {
+    out = NemochonkGdnStateSave{};
+    if (!cache.ctx || cache.n_layer <= 0) return false;
+    out.state.resize((size_t) cache.n_layer);
+    out.conv.resize((size_t) cache.n_layer);
+    if (cache.backend) ggml_backend_synchronize(cache.backend);
+    for (int il = 0; il < cache.n_layer; ++il) {
+        if (!cache.state[il] || !cache.conv[il]) continue;
+        out.state[(size_t) il].resize(ggml_nbytes(cache.state[il]));
+        out.conv[(size_t) il].resize(ggml_nbytes(cache.conv[il]));
+        ggml_backend_tensor_get(cache.state[il], out.state[(size_t) il].data(), 0,
+                                out.state[(size_t) il].size());
+        ggml_backend_tensor_get(cache.conv[il], out.conv[(size_t) il].data(), 0,
+                                out.conv[(size_t) il].size());
+    }
+    out.valid = true;
+    return true;
+}
+
+bool restore_nemochonk_gdn_state(NemochonkCache & cache, const NemochonkGdnStateSave & saved) {
+    if (!saved.valid || (int) saved.state.size() != cache.n_layer ||
+        (int) saved.conv.size() != cache.n_layer) return false;
+    if (cache.backend) ggml_backend_synchronize(cache.backend);
+    for (int il = 0; il < cache.n_layer; ++il) {
+        if (!cache.state[il] || !cache.conv[il]) continue;
+        if (saved.state[(size_t) il].size() != ggml_nbytes(cache.state[il]) ||
+            saved.conv[(size_t) il].size() != ggml_nbytes(cache.conv[il])) return false;
+        ggml_backend_tensor_set(cache.state[il], saved.state[(size_t) il].data(), 0,
+                                saved.state[(size_t) il].size());
+        ggml_backend_tensor_set(cache.conv[il], saved.conv[(size_t) il].data(), 0,
+                                saved.conv[(size_t) il].size());
+    }
+    if (cache.backend) ggml_backend_synchronize(cache.backend);
     return true;
 }
 
@@ -522,6 +748,12 @@ void clear_nemochonk_stable_graphs(NemochonkCache & c,
 
 void free_nemochonk_cache(NemochonkCache & c, ggml_backend_t expert_backend) {
     clear_nemochonk_stable_graphs(c, c.backend, expert_backend);
+    c.kvflash.reset();
+    c.pool_tokens = 0;
+    c.pool_pad = 0;
+    c.recall_live_scores.clear();
+    c.recall_prompt_chunks = 0;
+    c.decode_recall_accum = 0;
     c.io_stage.release();
     c.io_stage_kv.release();
     c.io_stage_expert.release();
@@ -915,12 +1147,14 @@ void nemochonk_draft_shortlist_observe(NemochonkCache & cache,
 size_t nemochonk_snapshot_actual_bytes(const NemochonkSnapshot & s) {
     return (s.buf ? ggml_backend_buffer_get_size(s.buf) : 0) +
            (s.logits.capacity() + s.pending_h.capacity()) * sizeof(float) +
-           s.tokens.capacity() * sizeof(int32_t);
+           s.tokens.capacity() * sizeof(int32_t) +
+           s.kvflash_snap.host_bytes();
 }
 
 size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int tokens,
                                          bool state_only) {
     if (tokens < 0 || cache.max_ctx <= 0 || cache.n_layer <= 0 || !cache.ctx) return 0;
+    if (cache.kvflash && state_only) return 0;
     const int clamped_tokens = std::min(tokens, cache.max_ctx);
     const int kv_rows = state_only ? 0 : clamped_tokens;
     const int mtp_rows = (cache.mtp_k && !state_only)
@@ -942,6 +1176,11 @@ size_t nemochonk_snapshot_bytes_estimate(const NemochonkCache & cache, int token
     }
     ggml_free(ctx);
     if (bytes == 0) return 0;
+    if (cache.kvflash && clamped_tokens > 0) {
+        const int ct = cache.kvflash->chunk_tokens();
+        const int n_chunks = (clamped_tokens + ct - 1) / ct;
+        bytes += cache.kvflash->serialized_bytes_estimate(n_chunks);
+    }
     bytes += (logits_elems + pending_h_elems) * sizeof(float) +
              (size_t) clamped_tokens * sizeof(int32_t);
     return bytes;
@@ -959,6 +1198,7 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
                              bool capture_mtp,
                              bool state_only) {
     if (!snap_backend || !cache.ctx || !cache.buf || cache.n_layer <= 0) return false;
+    if (cache.kvflash && state_only) return false;
     const int cur_pos = cache.cur_pos;
     if (cur_pos < 0 || cur_pos > cache.max_ctx) return false;
     if (n_vocab < 0) return false;
@@ -987,13 +1227,14 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
 
     const int n_layer = cache.n_layer;
     // Validate all layer and MTP row bounds before allocating tmp.buf or
-    // starting async PinnedTransfer D2H copies.
+    // starting async PinnedTransfer D2H copies. When KVFlash is active,
+    // attention K/V tensors are sized to physical pool_pad while indexer_k
+    // spans the logical context length.
     for (int il = 0; il < n_layer; ++il) {
         if (cache.k[il] && kv_rows > 0) {
             if (!cache.v[il] || !cache.indexer_k[il] ||
-                kv_rows > cache.k[il]->ne[1] ||
-                kv_rows > cache.v[il]->ne[1] ||
-                kv_rows > cache.indexer_k[il]->ne[1]) {
+                kv_rows > cache.indexer_k[il]->ne[1] ||
+                (!cache.kvflash && (kv_rows > cache.k[il]->ne[1] || kv_rows > cache.v[il]->ne[1]))) {
                 return false;
             }
         }
@@ -1007,6 +1248,11 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
     }
     const size_t n_tensors = snapshot_tensor_count(cache);
     NemochonkSnapshot tmp;
+    struct SnapGuard {
+        NemochonkSnapshot & s;
+        bool armed = true;
+        ~SnapGuard() { if (armed) free_nemochonk_snapshot(s); }
+    } guard{tmp};
     ggml_init_params ip{};
     ip.mem_size = ggml_tensor_overhead() * (n_tensors + 8) + 4096;
     ip.no_alloc = true;
@@ -1028,9 +1274,11 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
     const bool dst_is_host = ggml_backend_buffer_is_host(tmp.buf);
     const bool base_valid =
         !state_only &&
+        !cache.kvflash &&
         base_snap != nullptr &&
         base_snap != &out &&
         !base_snap->state_only &&
+        !base_snap->kvflash_snap.valid() &&
         base_snap->ctx != nullptr &&
         base_snap->buf != nullptr &&
         ggml_backend_buffer_is_host(base_snap->buf) &&
@@ -1068,10 +1316,12 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
                     const ggml_tensor * bk = base_valid ? base_snap->k[il] : nullptr;
                     const ggml_tensor * bv = base_valid ? base_snap->v[il] : nullptr;
                     const ggml_tensor * bi = base_valid ? base_snap->indexer_k[il] : nullptr;
-                    copy_rows_d2h(cache.k[il], tmp.k[il], kv_rows, bk, base_rows,
-                                  dst_is_host, xfer, scratch);
-                    copy_rows_d2h(cache.v[il], tmp.v[il], kv_rows, bv, base_rows,
-                                  dst_is_host, xfer, scratch);
+                    if (!cache.kvflash) {
+                        copy_rows_d2h(cache.k[il], tmp.k[il], kv_rows, bk, base_rows,
+                                      dst_is_host, xfer, scratch);
+                        copy_rows_d2h(cache.v[il], tmp.v[il], kv_rows, bv, base_rows,
+                                      dst_is_host, xfer, scratch);
+                    }
                     copy_rows_d2h(cache.indexer_k[il], tmp.indexer_k[il], kv_rows, bi, base_rows,
                                   dst_is_host, xfer, scratch);
                 }
@@ -1116,6 +1366,15 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
     };
     ggml_backend_tensor_set(tmp.meta_snap, meta, 0, sizeof(meta));
 
+    if (cache.kvflash && cur_pos > 0) {
+        nemochonk_sync_kvflash_scores(const_cast<NemochonkCache &>(cache));
+        const int nc = (cur_pos + cache.kvflash->chunk_tokens() - 1) / cache.kvflash->chunk_tokens();
+        tmp.kvflash_snap = cache.kvflash->export_cow_snapshot(
+            nc, nemochonk_snapshot_host_reserve_bytes(cache));
+        if (!tmp.kvflash_snap.valid()) {
+            return false;
+        }
+    }
     tmp.cur_pos = cur_pos;
     tmp.last_tok = last_tok;
     tmp.mtp_tokens = mtp_tokens;
@@ -1126,6 +1385,7 @@ bool save_nemochonk_snapshot(const NemochonkCache & cache,
     tmp.live_slot = -1;
     tmp.stored_bytes = nemochonk_snapshot_actual_bytes(tmp);
 
+    guard.armed = false;
     free_nemochonk_snapshot(out);
     std::swap(out, tmp);
     return true;
@@ -1147,10 +1407,30 @@ bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
     }
 
     const int rows = snap.cur_pos;
+    if (cache.kvflash) {
+        if (skip_kv || snap.state_only || kv_source != nullptr) {
+            std::fprintf(stderr,
+                         "[nemochonk] snapshot restore rejected: pooled KVFlash requires full archive\n");
+            return false;
+        }
+        if (rows > 0) {
+            const int nc = (rows + cache.kvflash->chunk_tokens() - 1) / cache.kvflash->chunk_tokens();
+            if (!snap.kvflash_snap.valid() || (int) snap.kvflash_snap.chunks.size() != nc ||
+                !cache.kvflash->validate_cow_snapshot(snap.kvflash_snap)) {
+                std::fprintf(stderr, "[nemochonk] snapshot restore rejected: invalid kvflash archive\n");
+                return false;
+            }
+        }
+    } else if (snap.kvflash_snap.valid()) {
+        std::fprintf(stderr, "[nemochonk] snapshot restore rejected: pooled snapshot on dense cache\n");
+        return false;
+    }
+
     const bool valid_kv_override =
         kv_source != nullptr &&
         kv_source != &snap &&
         !kv_source->state_only &&
+        !kv_source->kvflash_snap.valid() &&
         kv_source->ctx != nullptr &&
         kv_source->buf != nullptr &&
         kv_source->cur_pos >= rows;
@@ -1232,10 +1512,12 @@ bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
         for (int il = 0; il < n_layer; ++il) {
             if (cache.k[il]) {
                 if (!skip_kv && rows > 0) {
-                    copy_rows_h2d(kv_src->k[il], cache.k[il], rows, kv_is_host,
-                                  kv_is_host ? xfer : nullptr, scratch);
-                    copy_rows_h2d(kv_src->v[il], cache.v[il], rows, kv_is_host,
-                                  kv_is_host ? xfer : nullptr, scratch);
+                    if (!cache.kvflash) {
+                        copy_rows_h2d(kv_src->k[il], cache.k[il], rows, kv_is_host,
+                                      kv_is_host ? xfer : nullptr, scratch);
+                        copy_rows_h2d(kv_src->v[il], cache.v[il], rows, kv_is_host,
+                                      kv_is_host ? xfer : nullptr, scratch);
+                    }
                     copy_rows_h2d(kv_src->indexer_k[il], cache.indexer_k[il], rows, kv_is_host,
                                   kv_is_host ? xfer : nullptr, scratch);
                 }
@@ -1259,6 +1541,21 @@ bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
     }
     if (cache.backend && !used_xfer) ggml_backend_synchronize(cache.backend);
 
+    if (cache.kvflash) {
+        if (rows == 0) {
+            cache.recall_live_scores.clear();
+            cache.recall_prompt_chunks = 0;
+            cache.decode_recall_accum = 0;
+            cache.kvflash->reset();
+        } else {
+            const int nc = (rows + cache.kvflash->chunk_tokens() - 1) / cache.kvflash->chunk_tokens();
+            if (!cache.kvflash->import_cow_snapshot(snap.kvflash_snap)) {
+                return false;
+            }
+            nemochonk_restore_kvflash_scores(cache, nc);
+        }
+    }
+
     if (cache_has_mtp) {
         if (restore_mtp) {
             cache.mtp_cur_pos = rows;
@@ -1281,7 +1578,8 @@ bool restore_nemochonk_snapshot(const NemochonkSnapshot & snap,
 }
 
 bool drop_nemochonk_snapshot_rows(NemochonkSnapshot & snap) {
-    if (!snap.ctx || !snap.buf || snap.state_only || !snap.meta_snap || !snap.logits_snap) {
+    if (!snap.ctx || !snap.buf || snap.state_only || snap.kvflash_snap.valid() ||
+        !snap.meta_snap || !snap.logits_snap) {
         return false;
     }
     const size_t n_layer = snap.k.size();
@@ -1422,6 +1720,7 @@ void free_nemochonk_snapshot(NemochonkSnapshot & s) {
     if (s.buf) { ggml_backend_buffer_free(s.buf); s.buf = nullptr; }
     if (s.ctx) { ggml_free(s.ctx); s.ctx = nullptr; }
     s.k.clear(); s.v.clear(); s.indexer_k.clear();
+    s.kvflash_snap = KvFlashCowSnapshot{};
     s.state.clear(); s.conv.clear();
     s.mtp_k_snap = nullptr;
     s.mtp_v_snap = nullptr;
@@ -1459,6 +1758,11 @@ bool adopt_nemochonk_snapshot(const NemochonkCache & ref_cache,
         std::fprintf(stderr,
                      "[nemochonk] snapshot adopt rejected: position %d out of range (max_ctx=%d)\n",
                      cur_pos, ref_cache.max_ctx);
+        return false;
+    }
+    if (ref_cache.kvflash != nullptr) {
+        std::fprintf(stderr,
+                     "[nemochonk] snapshot adopt rejected: on-disk snapshot adopt unsupported with KVFlash paging\n");
         return false;
     }
     const int n_layer = ref_cache.n_layer;

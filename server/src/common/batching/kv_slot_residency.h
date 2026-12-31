@@ -3,6 +3,7 @@
 #include "common/batching/paged_kv_offload.h"
 #include "common/batching/paged_kv_pool.h"
 #include "common/kvflash_fused_mass_cuda.h"
+#include "common/kvflash_pager.h"
 #include "common/kvflash_prefill_reselect.h"
 #include "common/pinned_transfer.h"
 #include "ggml-backend.h"
@@ -24,21 +25,7 @@ namespace luce::common {
 // pinned preamble + sink + tail protection, host-RAM paged archive with
 // clean-chunk D2H skip & #1079 pinned-shared zero-copy preservation, and a
 // dense O(budget) active block-table builder requiring zero kernel changes.
-// Host-RAM cap for the KVFlash archive. A valid LUCE_KVFLASH_MAX_HOST_MB (a positive
-// integer) wins; unset, empty, zero or unparsable falls back to min(3/4 of the available
-// memory, 64 GiB), because 0 would otherwise mean "unlimited". *malformed is set for a
-// non-empty value that was rejected so the caller can warn. avail 0 = unknown = unlimited.
-inline size_t kvflash_host_cap_bytes(const char * env_mb, size_t avail, bool * malformed = nullptr) {
-    if (malformed) *malformed = false;
-    if (env_mb && *env_mb) {
-        char * end = nullptr;
-        const long long mb = std::strtoll(env_mb, &end, 10);
-        if (end && *end == '\0' && mb > 0) return static_cast<size_t>(mb) << 20;
-        if (malformed) *malformed = true;
-    }
-    if (avail == 0) return 0;
-    return std::min<size_t>((avail * 3) / 4, 64ULL << 30);
-}
+// (kvflash_host_cap_bytes lives in common/kvflash_pager.h.)
 
 class KvSlotResidency {
 public:
@@ -114,6 +101,7 @@ public:
     void on_tokens_written(int slot, int old_pos, int new_pos);
 
     bool would_evict(int slot, int cur_pos, int add_tokens) const;
+    int  max_no_evict_tokens(int slot, int cur_pos, int max_add) const;
 
     bool ensure_capacity(int slot, int cur_pos, int add_tokens,
                          std::string & error, int decode_start_pos = -1,
@@ -159,7 +147,7 @@ public:
                           const std::vector<uint32_t> & block_table,
                           std::string & error);
 
-    bool truncate(int slot, int new_pos);
+    bool truncate(int slot, int new_pos, bool truncate_pool = true);
     void clear(int slot);
     // Detach bound device tensors after draining the K2 workspace. Returns false
     // if K2 drain fails and the workspace remains poisoned, so callers must not

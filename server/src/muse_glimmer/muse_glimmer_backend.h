@@ -23,7 +23,11 @@
 #include "common/suffix_match.h"
 #include "common/pinned_transfer.h"
 #include "common/pinned_stage.h"
+#include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_pager.h"
+#include "common/paged_attention_config.h"
 #include "pflash/pflash_drafter.h"
+#include "pflash/pflash_scoring_resume.h"
 #include <list>
 #include <memory>
 #include <mutex>
@@ -53,10 +57,207 @@ struct MuseGlimmerBackendConfig {
     int             max_concurrency = 1;
     int64_t         kv_pool_tokens = 0;
     size_t          kv_pool_reserve_bytes = 0;
+    int             kvflash_drafter_gpu = -1;
     std::string     mmproj_path;
     int             mmproj_gpu = -1;
     size_t          max_request_images = MAX_REQUEST_IMAGES;
 };
+
+// Allow 25% cross-tokenizer expansion slack when Qwen3.5 tokenizes longer than Muse.
+inline int muse_pflash_engine_max_ctx(int max_ctx) {
+    return max_ctx > 0 ? max_ctx + max_ctx / 4 : 0;
+}
+
+inline int64_t muse_kvflash_scorer_reserve_bytes(long long drafter_weight_bytes, int max_ctx) {
+    return std::max<int64_t>(
+        2048ll << 20,
+        (int64_t) luce::pflash::pflash_concurrent_reserve_bytes(
+            drafter_weight_bytes, muse_pflash_engine_max_ctx(max_ctx)));
+}
+
+inline bool muse_kvflash_pool_may_support_mode5(
+        int requested_pool_tokens, int max_ctx,
+        int recall_blocks, int select_unit,
+        int64_t kv_pool_tokens = 0, int max_concurrency = 1,
+        int chunk_tokens = KvFlashConfig{}.chunk_tokens,
+        int auto_speed_cap = -1) {
+    if (chunk_tokens <= 0 || max_ctx <= 0) return false;
+    const int n_slots = std::max(1, max_concurrency);
+    // Upper bound on the effective per-slot KVFlash pool before VRAM sizing:
+    // a live pool must be strictly below max_ctx, and may be clamped down by
+    // an explicit --kv-pool-tokens ceiling, LUCE_KVFLASH_MAX_POOL, or VRAM.
+    int max_possible = max_ctx - 1;
+    bool explicit_full_pool = false;
+    if (kv_pool_tokens > 0) {
+        const int64_t aligned_pool = (kv_pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
+        if (aligned_pool < (int64_t) n_slots * 512) return false;
+        if (aligned_pool < (int64_t) n_slots * max_ctx) {
+            max_possible = std::min(
+                max_possible, (int) ((aligned_pool / n_slots / 64) * 64));
+        } else {
+            explicit_full_pool = true;
+        }
+    }
+    if (requested_pool_tokens > 0) {
+        const int64_t rounded = kvflash_round_up_256(requested_pool_tokens);
+        if (rounded < 512) return false;
+        if (explicit_full_pool && rounded >= max_ctx) return false;
+        if (rounded < max_possible) max_possible = (int) rounded;
+    } else {
+        const int speed_cap = auto_speed_cap >= 0
+            ? auto_speed_cap
+            : kvflash_auto_speed_cap_tokens();
+        if (speed_cap > 0) {
+            max_possible = std::min(max_possible, (int) kvflash_round_up_256(speed_cap));
+        }
+    }
+    if (max_possible < 512) return false;
+    return muse_kvflash_recall_chunks(
+               max_possible, recall_blocks, chunk_tokens, kKvFlashRecallUnit) >=
+           std::max(1, select_unit);
+}
+
+struct MusePagedKvPlanInput {
+    int     max_ctx = 0;
+    int     n_slots = 1;
+    int64_t free_bytes = 0;
+    int64_t fixed_cache_bytes = 0;
+    int64_t base_reserve_bytes = 2048ll << 20;
+    int64_t pflash_reserve_bytes = 0;      // mandatory concurrent PFlash reserve
+    int64_t standalone_scorer_reserve = 0; // optional Mode 5 scorer reserve
+    int64_t bytes_per_token = 1;
+    int64_t requested_kv_pool_tokens = 0;  // <= 0 = auto
+    int     requested_kvflash_tokens = 0;  // 0 = off, < 0 = auto, > 0 = explicit
+    int     prefill_reselect_mode = 0;
+    int     recall_blocks = 0;
+    int     select_unit = kKvFlashRecallUnit;
+};
+
+struct MusePagedKvPlanResult {
+    bool        ok = false;
+    int64_t     pool_tokens = 0;
+    int         kvflash_tokens = 0;
+    bool        dropped_mode5 = false;
+    bool        explicit_reserve_exceeded = false;
+    int64_t     explicit_fit_tokens = 0;
+    int64_t     effective_reserve_bytes = 0;
+    std::string drop_reason;
+    std::string error;
+};
+
+inline MusePagedKvPlanResult muse_plan_paged_kv(const MusePagedKvPlanInput & in) {
+    const int n_slots = std::max(1, in.n_slots);
+    const int64_t bpt = std::max<int64_t>(1, in.bytes_per_token);
+    const bool kvf_requested = in.requested_kvflash_tokens != 0;
+
+    int64_t scorer_reserve = in.pflash_reserve_bytes == 0
+        ? std::max<int64_t>(0, in.standalone_scorer_reserve)
+        : 0;
+    int reselect_mode = in.prefill_reselect_mode;
+    bool dropped_mode5 = false;
+    std::string drop_reason;
+    auto drop_scorer = [&](std::string why) {
+        scorer_reserve = 0;
+        reselect_mode = 0;
+        dropped_mode5 = true;
+        drop_reason = std::move(why);
+    };
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int64_t pool_tokens = 0;
+        int kvflash_tokens = 0;
+        const int64_t eff_drafter_reserve = in.pflash_reserve_bytes + scorer_reserve;
+        const int64_t reserve_bytes = in.base_reserve_bytes + eff_drafter_reserve;
+        PagedKvAutoBudget budget{in.free_bytes, in.fixed_cache_bytes, reserve_bytes, bpt};
+
+        if (in.requested_kv_pool_tokens <= 0) {
+            pool_tokens = paged_kv_auto_pool_tokens(in.max_ctx, n_slots, budget);
+            if (scorer_reserve > 0 && attempt == 0 &&
+                (pool_tokens < PAGED_BLOCK_SIZE ||
+                 (kvf_requested && pool_tokens < (int64_t) n_slots * 512))) {
+                drop_scorer("insufficient VRAM for scorer reserve");
+                continue;
+            }
+            if (pool_tokens < PAGED_BLOCK_SIZE) {
+                return {false, pool_tokens, 0, dropped_mode5, false, 0,
+                        reserve_bytes, drop_reason, "insufficient VRAM for paged KV pool"};
+            }
+        } else {
+            pool_tokens = (in.requested_kv_pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
+            if (pool_tokens < PAGED_BLOCK_SIZE) {
+                return {false, pool_tokens, 0, dropped_mode5, false, 0,
+                        reserve_bytes, drop_reason, "insufficient VRAM for paged KV pool"};
+            }
+        }
+
+        if (kvf_requested) {
+            KvFlashAutoBudget kvf_budget;
+            kvf_budget.free_bytes = in.free_bytes;
+            kvf_budget.reserve_bytes = in.fixed_cache_bytes + reserve_bytes;
+            kvf_budget.bytes_per_token = bpt * n_slots;
+            if (pool_tokens > 0 && pool_tokens < (int64_t) n_slots * in.max_ctx) {
+                kvf_budget.max_pool_tokens = (int) std::max<int64_t>(
+                    1, std::min<int64_t>(in.max_ctx, (pool_tokens / n_slots / 64) * 64));
+            }
+            int per_slot = muse_effective_kvflash_pool(
+                in.max_ctx, in.requested_kvflash_tokens, kvf_budget);
+            if (per_slot > 0) {
+                if (pool_tokens < (int64_t) n_slots * per_slot) {
+                    const int64_t fit_per_slot = ((pool_tokens / n_slots) / 64) * 64;
+                    if (fit_per_slot < 512) {
+                        return {false, pool_tokens, 0, dropped_mode5, false, 0,
+                                reserve_bytes, drop_reason,
+                                "KVFlash pool too small for requested concurrency"};
+                    }
+                    per_slot = (int) fit_per_slot;
+                }
+                if (per_slot >= 512 && per_slot < in.max_ctx) {
+                    kvflash_tokens = per_slot;
+                    pool_tokens = std::min<int64_t>(pool_tokens, (int64_t) n_slots * kvflash_tokens);
+                    pool_tokens = (pool_tokens / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE;
+                    const int eff_recall_chunks = muse_kvflash_recall_chunks(
+                        kvflash_tokens, in.recall_blocks,
+                        KvFlashConfig{}.chunk_tokens, kKvFlashRecallUnit);
+                    if (reselect_mode == 5 && eff_recall_chunks < in.select_unit) {
+                        std::string reason =
+                            "pool=" + std::to_string(kvflash_tokens) +
+                            " tok leaves " + std::to_string(eff_recall_chunks) +
+                            " recall chunks < unit=" + std::to_string(in.select_unit);
+                        if (scorer_reserve > 0 && attempt == 0) {
+                            drop_scorer(std::move(reason));
+                            continue;
+                        }
+                        reselect_mode = 0;
+                        dropped_mode5 = true;
+                        drop_reason = std::move(reason);
+                    }
+                }
+            }
+        }
+
+        if (in.requested_kv_pool_tokens > 0 && eff_drafter_reserve > 0 &&
+            in.free_bytes > 0 && bpt > 0) {
+            const int64_t fit = std::max<int64_t>(
+                0, budget.free_bytes - budget.fixed_cache_bytes - budget.reserve_bytes) / bpt;
+            if (pool_tokens > fit) {
+                if (scorer_reserve > 0 && attempt == 0) {
+                    drop_scorer("insufficient VRAM for scorer reserve");
+                    continue;
+                }
+                return {false, pool_tokens, kvflash_tokens, dropped_mode5, true,
+                        (fit / PAGED_BLOCK_SIZE) * PAGED_BLOCK_SIZE,
+                        reserve_bytes, drop_reason, ""};
+            }
+        }
+
+        return {true, pool_tokens, kvflash_tokens, dropped_mode5, false, 0,
+                reserve_bytes, drop_reason, ""};
+    }
+
+    return {false, 0, 0, dropped_mode5, false, 0,
+            in.base_reserve_bytes + in.pflash_reserve_bytes,
+            drop_reason, "insufficient VRAM for paged KV pool"};
+}
 
 // Persistent KV cache for incremental decode.
 struct MuseGlimmerCache {
@@ -121,6 +322,7 @@ struct MuseGlimmerSnapshot {
     std::vector<int32_t>  tokens;
     std::vector<float>    last_logits;
     int32_t               last_tok = -1;
+    KvSlotResidency::Snapshot kvflash_snap;
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
 };
@@ -166,7 +368,8 @@ struct MuseGlimmerPagedCache {
     std::vector<ggml_tensor *> v;
     ggml_tensor * full_block_table = nullptr;  // [max_blocks_per_seq, n_slots] I32
     ggml_tensor * swa_block_table  = nullptr;  // [swa_ring_blocks, n_slots] I32
-    ggml_tensor * kv_seq_lens      = nullptr;  // [n_slots] I32
+    ggml_tensor * kv_seq_lens      = nullptr;  // [n_slots] I32 (SWA/logical)
+    ggml_tensor * full_kv_seq_lens = nullptr;  // [n_slots] I32 (compact resident under KVFlash; else alias of kv_seq_lens)
 
     // Contiguous per-slot DFlash2 feature ring + tree scratch tail + dead row.
     ggml_tensor * target_feat_all = nullptr;
@@ -279,6 +482,10 @@ public:
 
     void print_ready_banner() const override;
     BatchEngine * batch_engine() override;
+    KvFlashStatus kvflash_status() const override;
+    bool supports_coop_kvflash_scores() const override {
+        return kvflash_active() && kvflash_prefill_reselect_ == 5;
+    }
 
     bool supports_images() const override { return image_input_; }
     std::string image_placeholder() const override;
@@ -420,6 +627,26 @@ private:
     bool                  pflash_drafter_loaded_ = false;
     std::mutex            pflash_drafter_mu_;
     void free_pflash_drafter_locked();
+
+    // KVFlash 2.0 bounded residency (13 full-attention NoPE layers, Mode 5 cross-tok recall)
+    struct KvFlashChatState;
+    int                   kvflash_tokens_ = 0;
+    int                   kvflash_prefill_reselect_ = 0;
+    int                   kvflash_recall_blocks_ = 0;
+    int                   kvflash_select_unit_ = 10;
+    int                   kvflash_preamble_reserve_ = 0;
+    std::string           kvflash_drafter_path_;
+    std::atomic<bool>     kvflash_drafter_failed_{false};
+    std::unique_ptr<KvFlashChatState> kvflash_chat_;
+    bool kvflash_active() const { return kvflash_tokens_ > 0; }
+    int  kvflash_drafter_gpu() const;
+    bool kvflash_load_drafter_locked();
+    bool kvflash_load_drafter();
+    bool kvflash_score_pflash2(const std::vector<int32_t> & ids, int chunk_tokens,
+                               std::vector<float> & out, double & ms_out, int & segs_out);
+    void kvflash_find_chat_bounds(const std::vector<int32_t> & prompt,
+                                  int & preamble_end, int & last_user_r,
+                                  int * terminal_cut = nullptr) const;
 
     SamplerCfg            sampler_;
     std::mt19937_64       sampler_rng_{std::random_device{}()};

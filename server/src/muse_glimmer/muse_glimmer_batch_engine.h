@@ -7,6 +7,9 @@
 #include "common/batching/batch_step_common.h"
 #include "common/batching/chain_spec_shapes.h"
 #include "common/batching/dense_batch_policy.h"
+#include "common/batching/kvflash_async_scorer.h"
+#include "common/batching/kv_slot_residency.h"
+#include "common/kvflash_prefill_reselect.h"
 #include "common/batching/paged_kv_offload.h"
 #include "common/batching/paged_kv_pool.h"
 #include "common/dflash/dflash2_head.h"
@@ -27,6 +30,42 @@
 
 namespace luce::common {
 
+inline bool muse_kvflash_midtail_capture_excluded(
+        int checkpoint_tokens, int r_pos, int terminal_cut) {
+    return r_pos > 0 && checkpoint_tokens > r_pos && checkpoint_tokens < terminal_cut;
+}
+
+struct MuseMode5ArmDecision {
+    int r_pos = -1;
+    bool enqueue_scorer = false;
+};
+
+inline MuseMode5ArmDecision muse_plan_mode5_arm(
+        int prefill_reselect_mode, bool have_coop_scores, bool have_drafter_path,
+        bool async_scorer_enabled, int prompt_len, int min_r_pos, int r_raw,
+        int chunk_tokens, int budget_chunks, int pin_reserve_chunks, int recall_chunks) {
+    MuseMode5ArmDecision out;
+    if (prefill_reselect_mode != 5 || (!have_coop_scores && !have_drafter_path) ||
+        recall_chunks <= 0 || prompt_len <= min_r_pos) {
+        return out;
+    }
+    const int max_turn = kvflash_max_turn_tokens(
+        chunk_tokens, budget_chunks, pin_reserve_chunks, recall_chunks);
+    int r_pos = r_raw >= 0 ? r_raw : 0;
+    if (max_turn > 0 && prompt_len - r_pos > max_turn) r_pos = prompt_len - max_turn;
+    if (r_pos > 0 && r_pos < prompt_len) {
+        r_pos = std::max(r_pos, min_r_pos);
+        out.r_pos = r_pos;
+        const KvFlashRecallGate gate = kvflash_recall_gate(
+            /*turn_found=*/true, r_pos, prompt_len, chunk_tokens,
+            budget_chunks, pin_reserve_chunks, recall_chunks);
+        out.enqueue_scorer = !have_coop_scores &&
+                             gate.skip == KvFlashRecallSkip::None &&
+                             async_scorer_enabled;
+    }
+    return out;
+}
+
 class MuseGlimmerBackend;
 struct MuseGlimmerResidencyTestAccess;
 struct MuseGlimmerSnapshot;
@@ -35,7 +74,8 @@ class MuseGlimmerBatchEngine final : public BatchEngine {
     friend struct MuseGlimmerResidencyTestAccess;
 public:
     MuseGlimmerBatchEngine(MuseGlimmerBackend & backend, PagedKvPool & pool, int max_ctx,
-                           std::vector<PagedKvTensor> offload_tensors, bool target_is_uma = false);
+                           std::vector<PagedKvTensor> offload_tensors, bool target_is_uma = false,
+                           int kvflash_per_slot_tokens = 0);
     ~MuseGlimmerBatchEngine() override;
 
     MuseGlimmerBatchEngine(const MuseGlimmerBatchEngine &) = delete;
@@ -55,9 +95,22 @@ public:
         bool host = true;
     };
     void append_prefix_snapshot_reports(std::vector<PrefixSnapshotReport> & out) const;
-    void detach_offload_tensors() { offload_.detach_tensors(); }
+    void stop_kvflash_scorer() { kvflash_stop_scorer_thread(); }
+    bool detach_offload_tensors() {
+        if (kvflash_ && !kvflash_->detach_tensors()) return false;
+        offload_.detach_tensors();
+        return true;
+    }
     void rebind_offload_tensors(ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
+        if (kvflash_) kvflash_->rebind_tensors(backend, tensors);
         offload_.rebind_tensors(backend, std::move(tensors));
+        if (kvflash_) {
+            std::fill(kvflash_uploaded_epoch_.begin(), kvflash_uploaded_epoch_.end(), 0);
+            std::fill(kvflash_res_tokens_.begin(), kvflash_res_tokens_.end(), 0);
+            std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
+            std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
+            for (auto & sc : kvflash_precomputed_scores_) sc.clear();
+        }
     }
 
     int slot_count() const override { return slots_.slot_count(); }
@@ -73,6 +126,7 @@ public:
 
     // Unified L1 (GPU block pins) + L2 (host snapshots) + L3 (disk via snapshot slots).
     bool supports_prefix_store() const override;
+    bool supports_coop_kvflash_scores() const override { return kvflash_ != nullptr; }
     bool supports_image_prefix_keys() const override { return true; }
     bool prefix_store_in_backend_snapshots() const override { return true; }
     size_t estimate_prefix_store_bytes(int tokens) const override;
@@ -92,12 +146,13 @@ public:
     StepResult step(const StepPlan & plan) override;
     bool reserve_decode(const StepPlan & plan) override;
 
-    size_t kv_offload_capacity() const override { return offload_.capacity(); }
+    size_t kv_offload_capacity() const override { return kvflash_ ? 0 : offload_.capacity(); }
     KvOffloadState kv_offload_state(int slot) const override { return offload_.state(slot); }
     uint64_t offload_host_bytes() const {
         uint64_t total = offload_.pinned_transfer_bytes();
         const int n = slots_.slot_count();
         for (int s = 0; s < n; ++s) total += offload_.state(s).bytes;
+        if (kvflash_) total += (uint64_t)kvflash_->host_bytes_used() + kvflash_->pinned_transfer_bytes();
         return total;
     }
     KvOffloadFootprint kv_offload_footprint(int slot) const override {
@@ -175,6 +230,21 @@ private:
     bool run_solo_tree_step(const StepInput & in, StepResult & result);
     bool run_batched_chain_step(const StepPlan & plan, StepResult & result);
 
+    void kvflash_start_scorer_thread();
+    void kvflash_stop_scorer_thread();
+    void kvflash_enqueue_score(int slot, const std::vector<int32_t> & prompt);
+    bool kvflash_score_pending(int slot);
+    bool kvflash_take_score(int slot, std::vector<float> & out_scores,
+                            double & out_ms, int & out_segs);
+    void kvflash_arm_mode5_slot(int slot, const std::vector<int32_t> & prompt,
+                                int res_tokens, int min_r_pos,
+                                const std::vector<float> * pflash_scores = nullptr);
+    void kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
+                           int shared_tokens,
+                           const std::vector<float> * pflash_scores = nullptr);
+    bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
+                                 int & out_res_tokens, int & out_prefix_res_tokens);
+
     MuseGlimmerBackend & b_;
     PagedKvPool & pool_;
     BatchSlotManager slots_;
@@ -182,8 +252,19 @@ private:
     DenseStepLimitsConfig limits_cfg_;
     StepPlanScratch step_scratch_;
 
+    // KVFlash 2.0 per-slot residency (null when disabled)
+    std::unique_ptr<KvSlotResidency> kvflash_;
+    std::vector<uint64_t> kvflash_uploaded_epoch_;
+    std::vector<int> kvflash_res_tokens_;
+    std::vector<int> kvflash_slot_r_;
+    std::vector<int> kvflash_terminal_cut_;
+    std::vector<uint8_t> kvflash_recalled_;
+    std::vector<std::vector<float>> kvflash_precomputed_scores_;
+    std::vector<int32_t> kvflash_active_blocks_;
+    KvFlashAsyncScorer kvflash_scorer_;
+
     int max_blocks_per_seq_ = 0;
-    std::vector<int32_t> host_full_bt_, host_kv_lens_;
+    std::vector<int32_t> host_full_bt_, host_kv_lens_, host_full_kv_lens_;
     std::vector<SlotImages> slot_images_;
     std::vector<uint8_t> slot_has_images_;
     std::vector<SuffixMatchIndex> slot_suffix_;
@@ -211,7 +292,7 @@ private:
     size_t full_plane_rb_ = 0, swa_plane_rb_ = 0;
 
     std::vector<float> step_embeds_, step_logits_;
-    std::vector<int32_t> step_positions_, step_active_slots_, step_query_positions_, step_gather_rows_, step_argmax_;
+    std::vector<int32_t> step_positions_, step_active_slots_, step_query_positions_, step_full_query_positions_, step_gather_rows_, step_argmax_;
     std::vector<int64_t> step_full_write_rows_, step_swa_write_rows_, step_feat_write_rows_, prefill_rows_scratch_;
     std::vector<int32_t> prefill_blocks_scratch_;
     std::vector<int> staged_decode_scratch_;

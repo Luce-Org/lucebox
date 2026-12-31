@@ -5,6 +5,10 @@
 #include "common/batching/batch_slot_manager.h"
 #include "common/kvflash_pager.h"
 #include "common/kvflash_think_rewind.h"
+#include "muse_glimmer/muse_glimmer_backend.h"
+#include "muse_glimmer/muse_glimmer_batch_engine.h"
+#include "placement/device_select.h"
+#include "scoped_env.h"
 #include "ggml-cpu.h"
 #ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
 #include "ggml-cuda.h"
@@ -1404,4 +1408,517 @@ TEST_CASE(KvSlotResidencyFixture, test_host_cap_env_zero_or_garbage_falls_back_t
         TEST_ASSERT(bad);
     }
     TEST_ASSERT(kvflash_host_cap_bytes(nullptr, 0, &bad) == 0);                          // unknown memory: unlimited as before
+}
+
+#ifdef LUCE_HAVE_KVFLASH_FUSED_MASS
+TEST_CASE(KvSlotResidencyFixture, test_muse_glimmer_geometry_residency_and_q8_exact_mass_gpu) {
+    // Muse Glimmer full-attention geometry: L=13, Hq=32, Hk=2, D=128, Q8_0.
+    constexpr int L = 13, Hq = 32, Hk = 2, D = 128, B = 16;
+    constexpr int n_blocks = 128;  // 2048 tokens pool
+    constexpr int per_slot = 1024; // 16 chunks of 64
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) SKIP("no CUDA/HIP device");
+
+    ggml_init_params ip{};
+    ip.mem_size = (size_t)(L * 2 + 8) * ggml_tensor_overhead() + 4096;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    std::vector<ggml_tensor *> ks(L), vs(L);
+    for (int l = 0; l < L; ++l) {
+        ks[l] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, n_blocks * B, Hk);
+        vs[l] = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, D, n_blocks * B, Hk);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    TEST_ASSERT(buf != nullptr);
+    ggml_backend_buffer_clear(buf, 0);
+
+    std::vector<PagedKvTensor> planes;
+    planes.reserve((size_t)L * 2 * Hk);
+    for (int l = 0; l < L; ++l)
+        for (int h = 0; h < Hk; ++h)
+            planes.push_back({ks[l], (size_t)h * ks[l]->nb[2], (size_t)B * ks[l]->nb[1]});
+    for (int l = 0; l < L; ++l)
+        for (int h = 0; h < Hk; ++h)
+            planes.push_back({vs[l], (size_t)h * vs[l]->nb[2], (size_t)B * vs[l]->nb[1]});
+
+    PagedKvPool pool(n_blocks, 2, B);
+    BatchSlotManager sm(pool, 4096);
+    sm.set_max_resident_tokens(per_slot);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = per_slot;
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 128;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    cfg.max_k2_device_bytes = 64ULL << 20;
+    KvSlotResidency res(pool, be, planes, cfg);
+    res.configure_k2(L, Hk, D);
+
+    std::vector<int32_t> prompt(1536, 11);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, 128);
+    std::string err;
+    for (int pos = 0; pos < 1408;) {
+        const int step = std::min(256, 1408 - pos);
+        TEST_ASSERT(res.ensure_capacity(s0, pos, step, err));
+        auto ch = sm.append_prefill(s0, step);
+        TEST_ASSERT(ch.ok);
+        res.on_tokens_written(s0, pos, pos + step);
+        pos += step;
+    }
+    TEST_ASSERT(res.stats(s0).evictions >= 6);
+    std::vector<float> q((size_t)L * Hq * D, 0.25f);
+    std::vector<float> top_scores;
+    TEST_ASSERT(res.score_exact_mass_gpu(s0, 22, L, Hq, Hk, D, {q.data()}, top_scores, nullptr, &err));
+    TEST_ASSERT(top_scores.size() == 22);
+    for (float sc : top_scores) TEST_ASSERT(std::isfinite(sc));
+
+    res.clear(s0);
+    sm.retire(s0);
+    TEST_ASSERT(res.detach_tensors());
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(be);
+}
+#endif
+
+TEST_CASE(KvSlotResidencyFixture, test_truncate_without_pool_and_sink_partial_chunk_bound) {
+    // Reproduce the Codex Astra review regressions purely on CPU:
+    // 1) KvSlotResidency::truncate(slot, pos, false) + StagedAppends rolls back pool ONCE.
+    // 2) At --kvflash 512 with pos=449 (partial chunk 7), safe append cap protects sink + tail.
+    PagedKvPool pool(/*physical_block_count=*/64, /*max_sequences=*/2, /*block_size=*/16);
+    BatchSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(512);
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;
+    cfg.chunk_tokens = 64;
+    cfg.tail_window_chunks = 4;
+    cfg.preamble_reserve_tokens = 0;
+    KvSlotResidency res(pool, nullptr, {}, cfg);
+
+    std::vector<int32_t> prompt(1024, 7);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, 0);
+
+    std::string err;
+    TEST_ASSERT(res.ensure_capacity(s0, 0, 449, err));
+    TEST_ASSERT(sm.append_prefill(s0, 449).ok);
+    res.on_tokens_written(s0, 0, 449);
+
+    const int ct = res.chunk_tokens();
+    const int prot_prefix = std::max(1, res.pinned_chunks(s0));
+    const int partial_chunk = (449 % ct != 0) ? 1 : 0;
+    const int rem_in_cur = partial_chunk ? (ct - (449 % ct)) : 0;
+    const int max_new_chunks = std::max(
+        0, res.budget_chunks() - prot_prefix - cfg.tail_window_chunks - partial_chunk);
+    const int max_evict_tok = std::max(1, rem_in_cur + max_new_chunks * ct);
+    // 449 -> 512 (63 in cur chunk) + 2 new chunks (128) = 191 max safe append tokens.
+    TEST_ASSERT(max_evict_tok == 191);
+    TEST_ASSERT(res.ensure_capacity(s0, 449, max_evict_tok, err));
+
+    {
+        BatchSlotManager::StagedAppends staged(sm, 0, 1);
+        TEST_ASSERT(sm.append_prefill(s0, 100).ok);
+        staged.prefill(s0, 100);
+        res.on_tokens_written(s0, 449, 549);
+        // Simulate step failure after on_tokens_written: metadata-only truncate
+        // lets ~StagedAppends() truncate the pool exactly once.
+        TEST_ASSERT(res.truncate(s0, 449, /*truncate_pool=*/false));
+    }
+    PagedKvSequenceSnapshot seq;
+    TEST_ASSERT(pool.sequence(sm.slot(s0).handle, seq) == PagedKvStatus::Ok);
+    TEST_ASSERT((int)seq.kv_seq_len == 449);
+    TEST_ASSERT(sm.slot(s0).cur_pos == 449);
+    res.clear(s0);
+    sm.retire(s0);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_muse_mode5_terminal_boundary_capture_allowed) {
+    // Terminal chat boundary (e.g. prompt_len - 1 before Muse's fixed "assistant"
+    // generation token) spans the full turn and must remain eligible for follow-up capture.
+    TEST_ASSERT(!muse_kvflash_midtail_capture_excluded(77120, 77056, 77120));
+    TEST_ASSERT(!muse_kvflash_midtail_capture_excluded(77121, 77056, 77120));
+    // Prefix before r_pos is causal and remains eligible.
+    TEST_ASSERT(!muse_kvflash_midtail_capture_excluded(915, 77056, 77120));
+    // Mid-tail checkpoint strictly between r_pos and terminal_cut remains excluded.
+    TEST_ASSERT(muse_kvflash_midtail_capture_excluded(77090, 77056, 77120));
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_recall_reclaims_pin_only_blocks) {
+    // Two slots share 32 pinned blocks (chunks 0..7 = 512 tokens). After slot 0
+    // retires, slot 1 fills chunks 8..9 (640 tokens), evicting pinned chunks 1..2
+    // and consuming the last 8 free blocks (0 free remain). apply_recall() then
+    // evicts pinned chunks 3..7 (still pin-only -> 0 free!) and fails private
+    // page-in for chunk 1 until the pin-only blocks are reclaimed.
+    const uint32_t kBlockSize = 16;
+    const uint32_t kTotalBlocks = 40;  // 10 chunks x 4 blocks/chunk = 640 tokens
+    PagedKvPool pool(kTotalBlocks, /*max_sequences=*/2, kBlockSize);
+    BatchSlotManager sm(pool, /*max_ctx=*/2048);
+    sm.set_max_resident_tokens(512);
+
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 512;     // 8 chunks of 64 tokens (32 blocks)
+    cfg.chunk_tokens = 64;         // 4 blocks/chunk
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 2;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, /*backend=*/nullptr, /*tensors=*/{}, cfg);
+
+    // Slot 0 fills chunks 0..7 (512 tokens, 32 blocks), pins them, and retires
+    // so the pin keeps those 32 blocks alive while freeing slot 0's headroom.
+    std::vector<int32_t> prefix512(512, 9);
+    std::vector<int32_t> prompt(640, 9);
+    auto a0 = sm.admit(1, prefix512, SamplerCfg{});
+    TEST_ASSERT(a0.status == BatchEngine::AdmitResult::Status::admitted);
+    TEST_ASSERT(sm.append_prefill(a0.slot, 512).ok);
+    std::vector<uint32_t> pinned_blocks;
+    TEST_ASSERT(pool.pin_prefix_blocks(sm.slot(a0.slot).handle, 32, pinned_blocks) == PagedKvStatus::Ok);
+    sm.retire(a0.slot);
+
+    // Slot 1 shares those 32 pinned blocks (leaving 8 free blocks for chunks 8..9).
+    auto a1 = sm.admit(2, prompt, SamplerCfg{}, /*pre_shared_blocks=*/32);
+    TEST_ASSERT(a1.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s1 = a1.slot;
+    TEST_ASSERT(sm.seed_shared_prefix(s1, pinned_blocks.data(), 32, 512).ok);
+    res.init_slot(s1, sm.slot(s1).handle, /*preamble_tokens=*/64, /*shared_tokens=*/512);
+
+    // Fill chunks 8..9: evicts pinned chunks 1 and 2 (8 pin-only) and consumes
+    // the last 8 free blocks.
+    std::string err;
+    for (int pos = 512; pos < 640; pos += 64) {
+        TEST_ASSERT(res.ensure_capacity(s1, pos, 64, err));
+        TEST_ASSERT(sm.append_prefill(s1, 64).ok);
+        res.on_tokens_written(s1, pos, pos + 64);
+    }
+    TEST_ASSERT(pool.pinned_only_block_count() == 8);
+
+    // Recall chunks {1, 2} while keeping sink {0} and tail {8}: evicts pinned
+    // chunks {3..7} (28 pinned-only blocks, 0 free), so restoring chunk 1 fails
+    // until unpin_prefix_blocks() reclaims them.
+    std::vector<float> scores(10, 0.0f);
+    scores[1] = 10.0f;
+    scores[2] = 10.0f;
+    std::vector<int> picked;
+    TEST_ASSERT(!res.apply_recall(s1, /*r_pos=*/576, /*prompt_end=*/640, scores, /*unit=*/1, &picked, err));
+    TEST_ASSERT(pool.pinned_only_block_count() == 28);
+    TEST_ASSERT(pool.reclaimable_on_unpin(pinned_blocks) == 28);
+    TEST_ASSERT(pool.unpin_prefix_blocks(pinned_blocks) == PagedKvStatus::Ok);
+    TEST_ASSERT(pool.pinned_only_block_count() == 0);
+
+    // Retry succeeds now that the pin-only blocks were reclaimed.
+    size_t restored_chunks = 0;
+    TEST_ASSERT(res.apply_recall(s1, /*r_pos=*/576, /*prompt_end=*/640, scores, /*unit=*/1,
+                                 &picked, err, /*forced_units=*/nullptr, &restored_chunks));
+    TEST_ASSERT(picked.size() == 2);
+    TEST_ASSERT(restored_chunks >= 1);
+    res.clear(s1);
+    sm.retire(s1);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_muse_kvflash_warm_recall_hysteresis) {
+    // Exercise the actual Mode 5 arming planner used by kvflash_arm_mode5_slot.
+    // Short 200-token follow-up turns after an over-budget restore must still
+    // arm recall and enqueue the async scorer when no cooperative scores exist.
+    const MuseMode5ArmDecision short_no_coop = muse_plan_mode5_arm(
+        /*prefill_reselect_mode=*/5, /*have_coop_scores=*/false,
+        /*have_drafter_path=*/true, /*async_scorer_enabled=*/true,
+        /*prompt_len=*/77320, /*min_r_pos=*/77120, /*r_raw=*/77120,
+        /*chunk_tokens=*/64, /*budget_chunks=*/256,
+        /*pin_reserve_chunks=*/2, /*recall_chunks=*/80);
+    TEST_ASSERT(short_no_coop.r_pos == 77120);
+    TEST_ASSERT(short_no_coop.enqueue_scorer);
+
+    const MuseMode5ArmDecision short_coop = muse_plan_mode5_arm(
+        /*prefill_reselect_mode=*/5, /*have_coop_scores=*/true,
+        /*have_drafter_path=*/true, /*async_scorer_enabled=*/true,
+        /*prompt_len=*/77320, /*min_r_pos=*/77120, /*r_raw=*/77120,
+        /*chunk_tokens=*/64, /*budget_chunks=*/256,
+        /*pin_reserve_chunks=*/2, /*recall_chunks=*/80);
+    TEST_ASSERT(short_coop.r_pos == 77120);
+    TEST_ASSERT(!short_coop.enqueue_scorer);
+
+    const MuseMode5ArmDecision no_new_tokens = muse_plan_mode5_arm(
+        /*prefill_reselect_mode=*/5, /*have_coop_scores=*/false,
+        /*have_drafter_path=*/true, /*async_scorer_enabled=*/true,
+        /*prompt_len=*/77120, /*min_r_pos=*/77120, /*r_raw=*/77120,
+        /*chunk_tokens=*/64, /*budget_chunks=*/256,
+        /*pin_reserve_chunks=*/2, /*recall_chunks=*/80);
+    TEST_ASSERT(no_new_tokens.r_pos == -1 && !no_new_tokens.enqueue_scorer);
+
+    const MuseMode5ArmDecision mode_off = muse_plan_mode5_arm(
+        /*prefill_reselect_mode=*/0, /*have_coop_scores=*/false,
+        /*have_drafter_path=*/true, /*async_scorer_enabled=*/true,
+        /*prompt_len=*/77320, /*min_r_pos=*/77120, /*r_raw=*/77120,
+        /*chunk_tokens=*/64, /*budget_chunks=*/256,
+        /*pin_reserve_chunks=*/2, /*recall_chunks=*/80);
+    TEST_ASSERT(mode_off.r_pos == -1 && !mode_off.enqueue_scorer);
+
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(512, 131072, 0, kKvFlashRecallUnit));
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(16384, 131072, 0, kKvFlashRecallUnit));
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(
+        0, 131072, 0, kKvFlashRecallUnit, 0, 1, 64, KvFlashAutoBudget{}.speed_cap_tokens));
+    // Explicit full-context pool with explicit pool >= max_ctx cannot enable Mode 5.
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(131072, 131072, 0, kKvFlashRecallUnit, 131072, 1));
+    // Rounding up to 256: 640 -> 768 (12 chunks -> 2 recall chunks).
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(640, 8192, 0, 2));
+    // Shared physical ceiling: kv_pool_tokens=4096 across 2 slots caps per_slot to 2048 (< 8192).
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(8192, 8192, 0, kKvFlashRecallUnit, 4096, 2));
+    // Capped below recall support: kv_pool_tokens=1024 across 2 slots caps per_slot to 512 (0 recall chunks).
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(4096, 8192, 0, kKvFlashRecallUnit, 1024, 2));
+    // Round 6 regressions: VRAM-limited 8128 stays deferred (true), auto under 1024/2=512 is false.
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(8128, 8192, 0, kKvFlashRecallUnit, 0, 2));
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(
+        0, 8192, 0, kKvFlashRecallUnit, 1024, 2, 64, KvFlashAutoBudget{}.speed_cap_tokens));
+    // Round 7 regression: LUCE_KVFLASH_MAX_POOL=512 caps auto below recall support.
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(0, 8192, 0, kKvFlashRecallUnit, 4096, 2, 64, 512));
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(0, 8192, 0, kKvFlashRecallUnit, 4096, 2, 64, 2048));
+    // Round 8 regression: default 16,384-token auto ceiling bounds max recall chunks (max_pool_recall = 124).
+    TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(
+        0, 131072, 15, 130, 0, 1, 64, KvFlashAutoBudget{}.speed_cap_tokens));
+    TEST_ASSERT(muse_kvflash_pool_may_support_mode5(
+        0, 131072, 15, 124, 0, 1, 64, KvFlashAutoBudget{}.speed_cap_tokens));
+    // Round 9 regression: exercise the production no-argument auto_speed_cap lookup path.
+    {
+        luce_test::ScopedEnvVar unset_max_pool("LUCE_KVFLASH_MAX_POOL", nullptr);
+        TEST_ASSERT(!muse_kvflash_pool_may_support_mode5(0, 131072, 15, 130));
+        TEST_ASSERT(muse_kvflash_pool_may_support_mode5(0, 131072, 15, 124));
+    }
+    TEST_ASSERT(muse_kvflash_scorer_reserve_bytes(0, 131072) >= (2048ll << 20));
+    TEST_ASSERT(muse_kvflash_scorer_reserve_bytes(1500ll << 20, 131072) >
+                muse_kvflash_scorer_reserve_bytes(1500ll << 20, 65536));
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_muse_standalone_scorer_reserve_fallback) {
+    constexpr int64_t MiB = 1024ll << 10;
+    constexpr int64_t GiB = 1024ll << 20;
+    constexpr int64_t bpt = 13312;
+
+    MusePagedKvPlanInput base;
+    base.max_ctx = 65536;
+    base.n_slots = 2;
+    base.base_reserve_bytes = 2 * GiB;
+    base.fixed_cache_bytes = 0;
+    base.free_bytes = base.base_reserve_bytes + 2560 * MiB;
+    base.standalone_scorer_reserve = 5 * GiB;
+    base.bytes_per_token = bpt;
+    base.requested_kvflash_tokens = 2048;
+    base.prefill_reselect_mode = 5;
+
+    // 1. Auto physical sizing drops standalone scorer and recovers 4096 total / 2048 per slot.
+    {
+        auto res = muse_plan_paged_kv(base);
+        TEST_ASSERT(res.ok && res.dropped_mode5);
+        TEST_ASSERT(res.pool_tokens == 4096 && res.kvflash_tokens == 2048);
+    }
+
+    // 2. Explicit --kv-pool-tokens 4096 drops standalone scorer instead of rejecting startup.
+    {
+        MusePagedKvPlanInput in = base;
+        in.requested_kv_pool_tokens = 4096;
+        auto res = muse_plan_paged_kv(in);
+        TEST_ASSERT(res.ok && res.dropped_mode5);
+        TEST_ASSERT(res.pool_tokens == 4096 && res.kvflash_tokens == 2048);
+    }
+
+    // 3. Explicit --kv-pool-tokens 4096 + --kvflash auto drops standalone scorer and recovers 2048/slot.
+    {
+        luce_test::ScopedEnvVar guard("LUCE_KVFLASH_MAX_POOL", nullptr);
+        MusePagedKvPlanInput in = base;
+        in.requested_kv_pool_tokens = 4096;
+        in.requested_kvflash_tokens = -1;
+        auto res = muse_plan_paged_kv(in);
+        TEST_ASSERT(res.ok && res.dropped_mode5);
+        TEST_ASSERT(res.pool_tokens == 4096 && res.kvflash_tokens == 2048);
+    }
+
+    // 4. Mandatory concurrent PFlash still refuses explicit pool when reserve does not fit.
+    {
+        MusePagedKvPlanInput in = base;
+        in.pflash_reserve_bytes = 5 * GiB;
+        in.standalone_scorer_reserve = 0;
+        in.requested_kv_pool_tokens = 4096;
+        auto res = muse_plan_paged_kv(in);
+        TEST_ASSERT(!res.ok && res.explicit_reserve_exceeded && !res.dropped_mode5);
+    }
+
+    // 5. Explicit --kv-pool-tokens 32768 clamped to 4096 by --kvflash 2048 keeps Mode 5 when 4096 fits.
+    {
+        MusePagedKvPlanInput in = base;
+        in.free_bytes = base.base_reserve_bytes + base.standalone_scorer_reserve + 100 * MiB;
+        in.requested_kv_pool_tokens = 32768;
+        auto res = muse_plan_paged_kv(in);
+        TEST_ASSERT(res.ok && !res.dropped_mode5);
+        TEST_ASSERT(res.pool_tokens == 4096 && res.kvflash_tokens == 2048);
+    }
+
+    // 6. Auto sizing leaving 1536 tok (768/slot -> 2 recall chunks < unit 10) drops Mode 5 and retries.
+    {
+        MusePagedKvPlanInput in = base;
+        in.free_bytes = base.base_reserve_bytes + base.standalone_scorer_reserve + 1536 * bpt;
+        auto res = muse_plan_paged_kv(in);
+        TEST_ASSERT(res.ok && res.dropped_mode5);
+        TEST_ASSERT(res.pool_tokens == 4096 && res.kvflash_tokens == 2048);
+    }
+
+    // 7-10. --target-device auto optional standalone scorer fallback vs mandatory PFlash.
+    const uint64_t u_gib = 1024ull << 20;
+    const uint64_t base_kv = 52ull << 20;
+    const uint64_t scorer_res = 5ull * u_gib;
+    GpuDeviceInfo d0;
+    d0.index = 0;
+    d0.name = "Discrete24G";
+    d0.integrated = false;
+    d0.total_bytes = 24ull * u_gib;
+    d0.free_bytes = 24ull * u_gib;
+    AutoPlacementRequest req;
+    req.model_bytes = 19ull * u_gib;
+    req.kv_bytes = base_kv;
+
+    // 7. Single GPU fits recency only, unpinned standalone reserve -> retries without reserve.
+    {
+        uint64_t eff_kv = 0;
+        bool dropped = false;
+        AutoPlacement p = choose_auto_placement_with_reserve(
+            {d0}, req, scorer_res, -1, /*reserve_optional=*/true, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.size() == 1 && p.gpus[0] == 0);
+        TEST_ASSERT(dropped && eff_kv == base_kv);
+    }
+
+    // 8. Single GPU fits recency only, explicit GPU pinned standalone reserve -> retries without reserve.
+    {
+        uint64_t eff_kv = 0;
+        bool dropped = false;
+        AutoPlacement p = choose_auto_placement_with_reserve(
+            {d0}, req, scorer_res, /*reserve_explicit_gpu=*/0,
+            /*reserve_optional=*/true, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.size() == 1 && p.gpus[0] == 0);
+        TEST_ASSERT(dropped && eff_kv == base_kv);
+    }
+
+    // 9. Mandatory PFlash reserve still rejects when GPU cannot fit it.
+    {
+        uint64_t eff_kv = 0;
+        bool dropped = false;
+        AutoPlacement p = choose_auto_placement_with_reserve(
+            {d0}, req, scorer_res, -1, /*reserve_optional=*/false, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.empty() && !dropped);
+    }
+
+    // 10. Two GPUs where GPU 1 fits standalone scorer reserve -> preserves Mode 5 without dropping.
+    {
+        GpuDeviceInfo d1;
+        d1.index = 1;
+        d1.name = "Integrated64G";
+        d1.integrated = true;
+        d1.total_bytes = 64ull * u_gib;
+        d1.free_bytes = 64ull * u_gib;
+        uint64_t eff_kv = 0;
+        bool dropped = false;
+        AutoPlacement p = choose_auto_placement_with_reserve(
+            {d0, d1}, req, scorer_res, -1, /*reserve_optional=*/true, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.size() == 1 && p.gpus[0] == 1);
+        TEST_ASSERT(!dropped && eff_kv == base_kv + scorer_res);
+    }
+
+    // 11. Round 9 regression: concurrent local DFlash2 pinned to GPU 0 must keep auto placement
+    // on GPU 0 and drop optional standalone scorer reserve instead of redirecting to GPU 1.
+    {
+        BackendArgs args;
+        args.paged_attention = true;
+        args.max_concurrency = 2;
+        args.draft_path = "dflash2.gguf";
+        args.fa_window = 0;
+        args.draft_device.backend = compiled_placement_backend();
+        args.draft_device.gpu = 0;
+        TEST_ASSERT(auto_required_target_gpu("muse_glimmer", args, /*draft_device_set=*/true) == 0);
+        TEST_ASSERT(auto_required_target_gpu("muse_glimmer", args, /*draft_device_set=*/false) == -1);
+        args.draft_path.reset();
+        TEST_ASSERT(auto_required_target_gpu("muse_glimmer", args, /*draft_device_set=*/true) == -1);
+
+        GpuDeviceInfo d1;
+        d1.index = 1;
+        d1.name = "Integrated64G";
+        d1.integrated = true;
+        d1.total_bytes = 64ull * u_gib;
+        d1.free_bytes = 64ull * u_gib;
+        AutoPlacementRequest pinned_req = req;
+        pinned_req.required_gpu = 0;
+
+        uint64_t eff_kv = 0;
+        bool dropped = false;
+        AutoPlacement p = choose_auto_placement_with_reserve(
+            {d0, d1}, pinned_req, scorer_res, /*reserve_explicit_gpu=*/0,
+            /*reserve_optional=*/true, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.size() == 1 && p.gpus[0] == 0);
+        TEST_ASSERT(dropped && eff_kv == base_kv);
+
+        p = choose_auto_placement_with_reserve(
+            {d0, d1}, pinned_req, scorer_res, /*reserve_explicit_gpu=*/-1,
+            /*reserve_optional=*/true, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.size() == 1 && p.gpus[0] == 0);
+        TEST_ASSERT(dropped && eff_kv == base_kv);
+
+        p = choose_auto_placement_with_reserve(
+            {d0, d1}, pinned_req, scorer_res, /*reserve_explicit_gpu=*/0,
+            /*reserve_optional=*/false, &eff_kv, &dropped);
+        TEST_ASSERT(p.gpus.empty() && !dropped);
+    }
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_dflash_clamps_to_eviction_boundary) {
+    // Verify DFlash2 speculative width clamps strictly to the next eviction
+    // boundary (matching AR eviction points with zero speculative pre-eviction).
+    PagedKvPool pool(/*physical_block_count=*/64, /*max_sequences=*/1, /*block_size=*/16);
+    BatchSlotManager sm(pool, /*max_ctx=*/4096);
+    sm.set_max_resident_tokens(1024);
+    KvSlotResidency::Config cfg;
+    cfg.per_slot_tokens = 1024;    // 16 chunks of 64 tokens
+    cfg.chunk_tokens = 64;
+    cfg.preamble_reserve_tokens = 64;
+    cfg.recall_chunks = 4;
+    cfg.tail_window_chunks = 2;
+    KvSlotResidency res(pool, nullptr, {}, cfg);
+
+    std::vector<int32_t> prompt(1536, 7);
+    auto ar = sm.admit(1, prompt, SamplerCfg{});
+    TEST_ASSERT(ar.status == BatchEngine::AdmitResult::Status::admitted);
+    const int s0 = ar.slot;
+    res.init_slot(s0, sm.slot(s0).handle, 64);
+
+    std::string err;
+    for (int pos = 0; pos < 512; pos += 64) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 64, err));
+        TEST_ASSERT(sm.append_prefill(s0, 64).ok);
+        res.on_tokens_written(s0, pos, pos + 64);
+    }
+    // Half-full pool (8/16 chunks): full speculative width allowed.
+    TEST_ASSERT(res.max_no_evict_tokens(s0, 512, 16) == 16);
+
+    for (int pos = 512; pos < 1024; pos += 64) {
+        TEST_ASSERT(res.ensure_capacity(s0, pos, 64, err));
+        TEST_ASSERT(sm.append_prefill(s0, 64).ok);
+        res.on_tokens_written(s0, pos, pos + 64);
+    }
+    // Full pool (16/16 chunks):
+    // - pos=1023 (last token of chunk 15): only 1 safe token (AR, 0 evictions).
+    TEST_ASSERT(res.max_no_evict_tokens(s0, 1023, 16) == 1);
+    // - pos=1024 (exact chunk boundary): 0 safe tokens (AR).
+    TEST_ASSERT(res.max_no_evict_tokens(s0, 1024, 16) == 0);
+    // After 1 AR token opens chunk 16 (pos=1025): full width allowed (0 extra evictions).
+    TEST_ASSERT(res.ensure_capacity(s0, 1024, 1, err));
+    TEST_ASSERT(sm.append_prefill(s0, 1).ok);
+    res.on_tokens_written(s0, 1024, 1025);
+    TEST_ASSERT(res.max_no_evict_tokens(s0, 1025, 16) == 16);
+    // 8 tokens before chunk 17 boundary (pos=1080): clamped to 8 (7 drafts).
+    TEST_ASSERT(sm.append_prefill(s0, 55).ok);
+    res.on_tokens_written(s0, 1025, 1080);
+    TEST_ASSERT(res.max_no_evict_tokens(s0, 1080, 16) == 8);
+
+    res.clear(s0);
+    sm.retire(s0);
 }

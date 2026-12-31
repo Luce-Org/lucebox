@@ -639,7 +639,7 @@ void zero_recurrent_state(TargetCache & cache) {
 }
 
 // The session to score ``ids`` with, and the token it resumes from: a stored
-// session's checkpoint (pflash_scoring_resume: on the 8192 grid, inside the
+// session's checkpoint (pflash_scoring_resume: on the 1024 grid, inside the
 // shared prefix, at or before S - 64 and at or before ``resume_cap``), so the
 // resumed call computes every value exactly as a fresh call does -- provided
 // the query rows and probe logits the scoring needs are covered too.
@@ -752,12 +752,16 @@ Qwen35ScoringSession * acquire_scoring_session(
     }
     if (target->capacity < S_padded) {
         free_qwen35_scoring_session(*target);
-        // Headroom so the next turns append without reallocating.
+        // Headroom so the next turns append without reallocating; fall back to
+        // minimum padded capacity when VRAM cannot spare headroom.
         const int capacity = limit == 0 ? S_padded
                                         : luce::pflash::pflash_session_capacity(S, st.session_ctx_limit);
         if (!allocate_scoring_session(w, capacity, *target)) {
-            set_last_error("qwen35 scoring session allocation failed");
-            return nullptr;
+            free_qwen35_scoring_session(*target);
+            if (capacity <= S_padded || !allocate_scoring_session(w, S_padded, *target)) {
+                set_last_error("qwen35 scoring session allocation failed");
+                return nullptr;
+            }
         }
     }
     zero_recurrent_state(target->cache);
@@ -1002,11 +1006,17 @@ void qwen35_restore_sessions(DrafterContext & ctx, Qwen35DrafterState & st, cons
     // A request longer than the stored capacity gets the headroom acquire would give it, as a resident session that
     // grew would have; the stored prefix goes into the longer tensors unchanged.
     const int S = (int) ids.size();
+    const int S_padded = align_up_i(S, 256);
     int capacity = host.bookkeeping.capacity;
-    if (capacity < align_up_i(S, 256)) capacity = luce::pflash::pflash_session_capacity(S, st.session_ctx_limit);
+    if (capacity < S_padded) capacity = luce::pflash::pflash_session_capacity(S, st.session_ctx_limit);
     auto session = std::make_unique<Qwen35ScoringSession>();
-    if (host.bookkeeping.capacity <= 0 ||
-        !allocate_scoring_session(st.weights, capacity, *session)) {
+    bool alloc_ok = host.bookkeeping.capacity > 0 &&
+        allocate_scoring_session(st.weights, capacity, *session);
+    if (!alloc_ok && host.bookkeeping.capacity > 0 && capacity > S_padded) {
+        free_qwen35_scoring_session(*session);
+        alloc_ok = allocate_scoring_session(st.weights, S_padded, *session);
+    }
+    if (!alloc_ok) {
         free_qwen35_scoring_session(*session);
         drop(std::string("allocation failed: ") + luce_last_error());
         return;
@@ -1143,7 +1153,7 @@ static std::vector<int32_t> strict_score_impl(
     TargetCache & cache = session->cache;
     const int n_new = S - resume;
     // Ubatches are cut once at S - 64, exactly as in a fresh call, and the
-    // recurrent state is snapshotted at the last 8192-grid point at or before
+    // recurrent state is snapshotted at the last 1024-grid point at or before
     // that cut: the next turn (which replaces this prompt's generation prompt,
     // or repeats it) resumes there and recomputes the rest on the fresh
     // call's own partition.
@@ -1407,6 +1417,9 @@ static std::vector<int32_t> strict_score_impl(
         nip.mem_size = (size_t)6 * ggml_tensor_overhead() + 4096;
         nip.no_alloc = true;
         ggml_context * nctx = ggml_init(nip);
+        if (!nctx) {
+            return fail("qwen35 probe context allocation failed");
+        }
         ggml_tensor * probe_new = use_probe ? ggml_new_tensor_1d(nctx, GGML_TYPE_F32, n_new) : nullptr;
         ggml_tensor * subunit_new = use_probe && st.probe_sub_fc2_w
             ? ggml_new_tensor_1d(nctx, GGML_TYPE_F32, n_new) : nullptr;
@@ -1420,14 +1433,20 @@ static std::vector<int32_t> strict_score_impl(
             ggml_free(nctx);
             return fail("qwen35 probe buffer allocation failed");
         }
-        const int n_key_chunks = (n_new + key_chunk - 1) / key_chunk;
+        const size_t key_graph_nodes = luce::pflash::pflash_key_graph_nodes(
+            n_new, key_chunk, request_probe);
         ggml_init_params kip{};
-        kip.mem_size = ggml_tensor_overhead() *
-                           (size_t)(64 + (request_probe ? 48 : 32) * n_key_chunks) +
-                       ggml_graph_overhead_custom(4096, false) + 64 * 1024;
+        kip.mem_size = ggml_tensor_overhead() * key_graph_nodes +
+                       ggml_graph_overhead_custom(key_graph_nodes, false) + 64 * 1024;
         kip.no_alloc = true;
         ggml_context * kctx = ggml_init(kip);
-        ggml_cgraph * kgf = ggml_new_graph_custom(kctx, 4096, false);
+        ggml_cgraph * kgf = kctx ? ggml_new_graph_custom(kctx, key_graph_nodes, false) : nullptr;
+        if (!kctx || !kgf) {
+            if (kctx) ggml_free(kctx);
+            if (nbuf) ggml_backend_buffer_free(nbuf);
+            ggml_free(nctx);
+            return fail("qwen35 key-projection graph allocation failed");
+        }
         for (int b = 0; b < n_new; b += key_chunk) {
             const int n = std::min(key_chunk, n_new - b);
             ggml_tensor * x_c = ggml_view_2d(kctx, act_in, hidden, n, act_in->nb[1],

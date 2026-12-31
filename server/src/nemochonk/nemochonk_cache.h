@@ -2,9 +2,11 @@
 #pragma once
 
 #include "nemochonk_internal.h"
+#include "common/kvflash_pager.h"
 #include "common/pinned_stage.h"
 
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +59,15 @@ struct NemochonkCache {
     std::vector<std::vector<ggml_tensor *>> spec_conv_rows;  // per layer per-token views
     bool verify_rollback_ok = false;
 
+    // KVFlash 2.0 bounded residency over the 10 attention layers' K/V (indexer_k stays full).
+    std::unique_ptr<KvFlashPager> kvflash;
+    int pool_tokens = 0;
+    int pool_pad = 0;
+    int indexer_top_k = 0;
+    std::vector<float> recall_live_scores;
+    int recall_prompt_chunks = 0;
+    int decode_recall_accum = 0;
+
     // Persistent metadata arenas for decode/verify/draft graphs so rebuilt
     // graphs keep identical tensor addresses (enables GPU graph capture/replay).
     struct StableCtx {
@@ -72,6 +83,9 @@ struct NemochonkCache {
         ggml_tensor * in_hidden = nullptr;
         ggml_tensor * in_mask = nullptr;
         ggml_tensor * in_pos = nullptr;
+        ggml_tensor * in_idx_mask = nullptr;
+        ggml_tensor * in_kv_wrows = nullptr;
+        ggml_tensor * in_slot_map = nullptr;
         ggml_tensor * in_mask2 = nullptr;
         ggml_tensor * in_pos2 = nullptr;
         ggml_tensor * out_logits = nullptr;
@@ -130,6 +144,7 @@ struct NemochonkSnapshot {
     std::vector<ggml_tensor *> k;
     std::vector<ggml_tensor *> v;
     std::vector<ggml_tensor *> indexer_k;
+    KvFlashCowSnapshot         kvflash_snap;
     std::vector<ggml_tensor *> state;
     std::vector<ggml_tensor *> conv;
     ggml_tensor * mtp_k_snap = nullptr;     // [head_dim, max(1, mtp_tokens), ne2] when cache has MTP
@@ -147,11 +162,81 @@ struct NemochonkSnapshot {
     bool state_only = false;
     bool deferred = false;
     int live_slot = -1;
+    uint64_t generation = 0;
     size_t stored_bytes = 0;
 };
 
+inline bool nemochonk_kvflash_recall_enabled(const NemochonkCache & cache) {
+    return cache.kvflash != nullptr &&
+           !kvflash_policy_is_lru() &&
+           (cache.indexer_top_k <= 0 || cache.max_ctx_pad > cache.indexer_top_k);
+}
+constexpr int kNemochonkDecodeRecallInterval = 16;
+inline bool nemochonk_should_decode_recall_probe(const NemochonkCache & cache) {
+    return nemochonk_kvflash_recall_enabled(cache) &&
+           cache.cur_pos > cache.pool_tokens &&
+           cache.decode_recall_accum >= kNemochonkDecodeRecallInterval - 1;
+}
+// Clamp speculative draft depth `k` so rows [pos + 1 .. pos + k] never
+// trigger an extra KVFlash eviction beyond row 0 (`pos`) and never skip
+// past the 1-in-16 mid-decode recall probe row.
+inline int nemochonk_clamp_mtp_k(const NemochonkCache & cache, int pos, int k) {
+    if (!cache.kvflash || k <= 0) return k;
+    if (nemochonk_kvflash_recall_enabled(cache) && pos + k > cache.pool_tokens) {
+        const int non_probe_rem =
+            (kNemochonkDecodeRecallInterval - 1) - cache.decode_recall_accum;
+        if (non_probe_rem <= 1) return 0;
+        k = std::min(k, non_probe_rem - 1);
+    }
+    const int ct = cache.kvflash->chunk_tokens();
+    if (ct <= 0) return k;
+    const int c0 = pos / ct;
+    int free_after_r0 = cache.kvflash->free_block_count() -
+                        (cache.kvflash->is_resident(c0) ? 0 : 1);
+    int safe_k = 0;
+    int prev_c = c0;
+    for (int r = 1; r <= k; ++r) {
+        const int c = (pos + r) / ct;
+        if (c != prev_c) {
+            if (!cache.kvflash->is_resident(c)) {
+                if (free_after_r0 <= 0) break;
+                --free_after_r0;
+            }
+            prev_c = c;
+        }
+        safe_k = r;
+    }
+    return safe_k;
+}
+
 bool create_nemochonk_cache(ggml_backend_t backend, const NemoChonkWeights & w,
-                            int max_ctx, NemochonkCache & out);
+                            int max_ctx, NemochonkCache & out, int pool_tokens = 0,
+                            std::shared_ptr<KvFlashHostBudget> host_budget = nullptr);
+std::shared_ptr<KvFlashHostBudget> nemochonk_make_kvflash_host_budget();
+inline size_t nemochonk_snapshot_host_reserve_bytes(const NemochonkCache & cache) {
+    if (!cache.kvflash || !cache.kvflash->host_budget()) return 0;
+    return kvflash_snapshot_host_reserve_bytes(cache.kvflash->host_budget()->max_bytes);
+}
+int nemochonk_recall_tail_pos(const NemochonkCache & cache, int begin, int total);
+int nemochonk_resolve_kvflash_pool_request(int max_ctx);
+int nemochonk_resolve_kvflash_pool(int max_ctx);
+void nemochonk_sync_kvflash_scores(NemochonkCache & cache);
+void nemochonk_restore_kvflash_scores(NemochonkCache & cache, int nc);
+void nemochonk_init_recall_state(NemochonkCache & cache, int prompt_len);
+int nemochonk_dsa_recall_prompt(NemochonkCache & cache,
+                                const std::vector<int32_t> & topk_ids,
+                                int n_queries, int top_k, int prompt_len);
+int nemochonk_dsa_recall_mid_decode(NemochonkCache & cache,
+                                    const std::vector<int32_t> & topk_ids,
+                                    int top_k);
+
+struct NemochonkGdnStateSave {
+    std::vector<std::vector<uint8_t>> state;
+    std::vector<std::vector<uint8_t>> conv;
+    bool valid = false;
+};
+bool save_nemochonk_gdn_state(const NemochonkCache & cache, NemochonkGdnStateSave & out);
+bool restore_nemochonk_gdn_state(NemochonkCache & cache, const NemochonkGdnStateSave & saved);
 void clear_nemochonk_stable_graphs(NemochonkCache & c,
                                    ggml_backend_t target_backend,
                                    ggml_backend_t expert_backend = nullptr);

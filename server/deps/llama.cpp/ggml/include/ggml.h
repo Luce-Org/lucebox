@@ -3241,6 +3241,14 @@ extern "C" {
             struct ggml_tensor  * selected,
             int                   raw_rows);
 
+    // Pooled variant: selected holds logical indices, slot_map (I32 1D) maps
+    // logical index -> physical row in base_mask (-1 = evicted, skipped).
+    GGML_API struct ggml_tensor * ggml_ds4_indexer_mask_pool(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * base_mask,
+            struct ggml_tensor  * selected,
+            struct ggml_tensor  * slot_map);
+
     // Direct AST Fused MoE Combine Epilogue: down_e[n_embd, n_used, n_tokens] +
     // weights[n_used, n_tokens] + shared_out[n_embd, n_tokens] -> dst[n_embd, n_tokens]
     GGML_API struct ggml_tensor * ggml_ds4_moe_fused_combine_shared(
