@@ -1009,6 +1009,45 @@ endif()
 
 option(LUCE_TESTS "Build numerics tests" ON)
 option(LUCE_SERVER "Build luce_server + backend_ipc_daemon" ON)
+
+# Shared server implementation compiled once and linked by both luce_server and
+# test_server_unit (avoiding duplicate compilation of http_server.cpp et al.).
+if(LUCE_SERVER OR LUCE_TESTS)
+    find_package(CURL QUIET)
+    if(LUCE_SERVER AND NOT CURL_FOUND)
+        message(WARNING "CURL not found — building luce_server without passthrough proxy")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/http_server.cpp")
+        add_library(luce_server_core OBJECT EXCLUDE_FROM_ALL
+            src/server/http_server.cpp
+            src/server/residency.cpp
+            src/server/swap_group.cpp
+            src/server/api_adapters.cpp
+            src/server/scheduler.cpp
+            src/server/model_card.cpp
+            src/server/prompt_normalize.cpp
+        )
+        target_include_directories(luce_server_core PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
+        if(LUCE_GPU_BACKEND STREQUAL "hip")
+            target_compile_definitions(luce_server_core PRIVATE LUCE_BACKEND_HIP=1 GGML_USE_HIP)
+        else()
+            target_compile_definitions(luce_server_core PRIVATE
+                LUCE_BACKEND_CUDA=1
+                LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
+        endif()
+        target_link_libraries(luce_server_core PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+        if(LUCE_GPU_BACKEND STREQUAL "cuda")
+            target_link_libraries(luce_server_core PRIVATE CUDA::cudart)
+        else()
+            target_link_libraries(luce_server_core PRIVATE hip::host)
+        endif()
+        if(CURL_FOUND)
+            target_compile_definitions(luce_server_core PUBLIC LUCE_HAS_CURL=1)
+            target_link_libraries(luce_server_core PUBLIC CURL::libcurl)
+        endif()
+    endif()
+endif()
+
 if(LUCE_TESTS)
     function(luce_add_ggml_gpu_executable target source)
         add_executable(${target} ${source})
@@ -2787,14 +2826,6 @@ if(LUCE_TESTS)
                 test/unit/test_draft_topk_cuda.cpp)
         endif()
         add_executable(test_server_unit ${_server_unit_sources})
-        target_sources(test_server_unit PRIVATE
-            src/server/http_server.cpp
-            src/server/residency.cpp
-            src/server/swap_group.cpp
-            src/server/api_adapters.cpp
-            src/server/scheduler.cpp
-            src/server/model_card.cpp
-            src/server/prompt_normalize.cpp)
         target_include_directories(test_server_unit PRIVATE
             ${LUCE_SRC_INCLUDE_DIRS}
             ${CMAKE_CURRENT_SOURCE_DIR}/deps/llama.cpp/ggml/src
@@ -2807,16 +2838,10 @@ if(LUCE_TESTS)
                 LUCE_BACKEND_CUDA=1
                 LUCE_CUDA_MIN_SM=${_luce_cuda_min_sm})
         endif()
-        if(CURL_FOUND)
-            target_compile_definitions(test_server_unit PRIVATE LUCE_HAS_CURL=1)
-        endif()
         # The chat golden corpus (test/chat_golden), read at run time.
         target_compile_definitions(test_server_unit PRIVATE
             LUCE_CHAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/chat_golden")
-        if(CURL_FOUND)
-            target_link_libraries(test_server_unit PRIVATE CURL::libcurl)
-        endif()
-        target_link_libraries(test_server_unit PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
+        target_link_libraries(test_server_unit PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET})
         if(WIN32)
             target_link_libraries(test_server_unit PRIVATE ws2_32)
         endif()
@@ -3423,19 +3448,8 @@ if(LUCE_SERVER)
 
     # ─── luce_server: native C++ HTTP server ─────────────────────────
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/server_main.cpp")
-        find_package(CURL QUIET)
-        if(NOT CURL_FOUND)
-            message(WARNING "CURL not found — building luce_server without passthrough proxy")
-        endif()
         add_executable(luce_server
             src/server/server_main.cpp
-            src/server/http_server.cpp
-            src/server/residency.cpp
-            src/server/swap_group.cpp
-            src/server/api_adapters.cpp
-            src/server/scheduler.cpp
-            src/server/model_card.cpp
-            src/server/prompt_normalize.cpp
         )
         target_include_directories(luce_server PRIVATE ${LUCE_SRC_INCLUDE_DIRS})
         # This script executes the server directly on the build host.
@@ -3469,13 +3483,9 @@ if(LUCE_SERVER)
             endif()
         endif()
         if(NOT WIN32)
-            target_link_libraries(luce_server PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET} pthread)
+            target_link_libraries(luce_server PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET} pthread)
         else()
-            target_link_libraries(luce_server PRIVATE luce_common ggml ${LUCE_GGML_BACKEND_TARGET} ws2_32)
-        endif()
-        if(CURL_FOUND)
-            target_compile_definitions(luce_server PRIVATE LUCE_HAS_CURL=1)
-            target_link_libraries(luce_server PRIVATE CURL::libcurl)
+            target_link_libraries(luce_server PRIVATE luce_server_core luce_common ggml ${LUCE_GGML_BACKEND_TARGET} ws2_32)
         endif()
         if(TARGET luce_moss_image)
             target_compile_definitions(luce_server PRIVATE LUCE_MOSS_IMAGE=1)
