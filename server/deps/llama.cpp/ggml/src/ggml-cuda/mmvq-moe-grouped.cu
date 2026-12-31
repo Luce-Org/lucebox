@@ -528,6 +528,9 @@ static __global__ void mul_mat_vec_q_moe_q_exp_batched(
 
             float tmp[M_IQ4][2] = {{0.0f}};
             float tmp_gate[has_fusion ? M_IQ4 : 1][has_fusion ? 2 : 1] = {{0.0f}};
+            if constexpr (!has_fusion) {
+                GGML_UNUSED_VARS(g_base, tmp_gate);
+            }
 
             for (int kbx0 = threadIdx.x / (qi/vdr); kbx0 < blocks_per_row_x;
                  kbx0 += N_ITER*blocks_per_iter) {
@@ -535,6 +538,9 @@ static __global__ void mul_mat_vec_q_moe_q_exp_batched(
                 float dw[N_ITER][2];
                 int4  vg4[has_fusion ? N_ITER : 1][has_fusion ? 2 : 1];
                 float dg[has_fusion ? N_ITER : 1][has_fusion ? 2 : 1];
+                if constexpr (!has_fusion) {
+                    GGML_UNUSED_VARS(vg4, dg);
+                }
 
 #pragma unroll
                 for (int it = 0; it < N_ITER; ++it) {
@@ -731,6 +737,7 @@ static __global__ void mul_mat_vec_q_moe_grouped(
     const uint32_t channel_y = fastmodulo((uint32_t) slot, nchannels_y);
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + tok*stride_col_y;
     const int kbx_offset = channel_x*stride_channel_x + row0*stride_row_x;
+    GGML_UNUSED_VARS(blocks_per_iter, kbx_offset);
 
     bool use_gate = false;
     bool use_bias = false;

@@ -386,73 +386,52 @@ bool ggml_cuda_mmvq_moe_fp3_packed24_grouped_enabled() {
 }
 
 bool ggml_cuda_mmvq_tokenwise_mmid_enabled() {
-    static const bool enabled = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_TOKENWISE");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    return enabled;
+    const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_TOKENWISE");
+    return e && e[0] == '1' && e[1] == '\0';
 }
 
 bool ggml_cuda_mmvq_tokenwise_mm_enabled() {
-    static const bool enabled = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_TOKENWISE");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    return enabled;
+    const char * e = std::getenv("LUCE_CUDA_MMVQ_TOKENWISE");
+    return e && e[0] == '1' && e[1] == '\0';
 }
 
 bool ggml_cuda_mmvq_rdna4_moe_enabled() {
-    static const bool enabled = ggml_cuda_mmvq_env_flag("LUCE_CUDA_MMVQ_RDNA4_MOE", true);
-    return enabled;
+    return ggml_cuda_mmvq_env_flag("LUCE_CUDA_MMVQ_RDNA4_MOE", true);
 }
 
-ggml_cuda_mmvq_moe_launch_opts ggml_cuda_mmvq_get_moe_launch_opts(const int cc_dev) {
-    static const bool sparse_warp_blocks = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_SPARSE_WARP_BLOCKS");
+bool ggml_cuda_mmvq_moe_fp3_packed24_runtime_disabled() {
+    return std::getenv("LUCE_CUDA_MMVQ_MOE_FP3_PACKED24_RUNTIME_DISABLE") != nullptr;
+}
+
+ggml_cuda_mmvq_moe_launch_opts ggml_cuda_mmvq_parse_moe_launch_opts() {
+    const auto flag_eq1 = [](const char * name) {
+        const char * e = std::getenv(name);
         return e && e[0] == '1' && e[1] == '\0';
-    }();
-    static const bool compact_masked_ids = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_COMPACT_MASKED_IDS");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    static const int configured_rows_per_block = []() {
+    };
+    const auto flag_eq2 = [](const char * name) {
+        const char * e = std::getenv(name);
+        return e && e[0] == '2' && e[1] == '\0';
+    };
+    const int configured_rows_per_block = []() {
         const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_ROWS_PER_BLOCK");
         if (!e || !e[0]) return 0;
         const int value = std::atoi(e);
         return value == 1 || value == 2 || value == 4 || value == 8
             ? value : 2;
     }();
-    static const bool q2_warp_groups = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_Q2_WARP_GROUPS");
-        return e && e[0] == '2' && e[1] == '\0';
-    }();
-    static const bool q4_warp_groups = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_Q4_WARP_GROUPS");
-        return e && e[0] == '2' && e[1] == '\0';
-    }();
-    static const int fp3_packed24_setting = []() {
+    const int fp3_packed24_setting = []() {
         const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_FP3_PACKED24");
         if (e == nullptr) return -1;
         return (e[0] == '1' && e[1] == '\0') ? 1 : 0;
     }();
-    static const bool fp2_packed32 = []() {
-        const char * e = std::getenv("LUCE_CUDA_MMVQ_MOE_FP2_PACKED32");
-        return e && e[0] == '1' && e[1] == '\0';
-    }();
-    const bool gfx1151 = is_gfx1151(cc_dev);
-    const bool fp3_packed24 =
-        (fp3_packed24_setting >= 0 ? fp3_packed24_setting == 1 : gfx1151) &&
-        std::getenv("LUCE_CUDA_MMVQ_MOE_FP3_PACKED24_RUNTIME_DISABLE") == nullptr;
     return {
-        sparse_warp_blocks,
-        compact_masked_ids,
-        ggml_cuda_mmvq_moe_align_shared_ids(),
+        flag_eq1("LUCE_CUDA_MMVQ_MOE_SPARSE_WARP_BLOCKS"),
+        flag_eq1("LUCE_CUDA_MMVQ_MOE_COMPACT_MASKED_IDS"),
         configured_rows_per_block,
-        q2_warp_groups,
-        q4_warp_groups,
-        fp3_packed24,
-        fp2_packed32,
-        ggml_cuda_mmvq_moe_fp2_prefetch_on(cc_dev),
+        flag_eq2("LUCE_CUDA_MMVQ_MOE_Q2_WARP_GROUPS"),
+        flag_eq2("LUCE_CUDA_MMVQ_MOE_Q4_WARP_GROUPS"),
+        fp3_packed24_setting,
+        flag_eq1("LUCE_CUDA_MMVQ_MOE_FP2_PACKED32"),
     };
 }
 

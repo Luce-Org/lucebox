@@ -246,3 +246,35 @@ for rows, twin in TILE_TWINS.items():
 for type in range(1, 17):
     with open(f"mmf-instance-ncols_{type}.cu", "w") as f:
         f.write(SOURCE_MMF.format(type=type))
+
+MMVQ_GROUPS = {
+    "fp4": ["GGML_TYPE_MXFP4", "GGML_TYPE_NVFP4", "GGML_TYPE_Q4_0_ROCMFP4"],
+    "iq1-iq2-iq3": [
+        "GGML_TYPE_IQ1_S", "GGML_TYPE_IQ1_M",
+        "GGML_TYPE_IQ2_XXS", "GGML_TYPE_IQ2_XS", "GGML_TYPE_IQ2_S",
+        "GGML_TYPE_IQ3_XXS", "GGML_TYPE_IQ3_S",
+    ],
+    "iq4": ["GGML_TYPE_IQ4_NL", "GGML_TYPE_IQ4_XS"],
+    "q2_k-q3_k": ["GGML_TYPE_Q2_K", "GGML_TYPE_Q3_K"],
+    "q4_0-q5_1": [
+        "GGML_TYPE_Q2_0", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1",
+        "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1",
+    ],
+    "q4_k": ["GGML_TYPE_Q4_K"],
+    "q5_k": ["GGML_TYPE_Q5_K"],
+    "q6_k": ["GGML_TYPE_Q6_K"],
+    "q8_0": ["GGML_TYPE_Q8_0"],
+    "rocmfp2": ["GGML_TYPE_Q2_0_ROCMFP2"],
+    "rocmfp4-fast": ["GGML_TYPE_Q4_0_ROCMFP4_FAST"],
+    "rocmfpx": [
+        "GGML_TYPE_Q3_0_ROCMFPX",
+        "GGML_TYPE_Q6_0_ROCMFPX",
+        "GGML_TYPE_Q8_0_ROCMFPX",
+    ],
+}
+
+for group, types in MMVQ_GROUPS.items():
+    with open(f"mmvq-instance-{group}.cu", "w") as f:
+        f.write('#include "../mmvq-case.cuh"\n\n')
+        for t in types:
+            f.write(f"DECL_MMVQ_CASE({t});\n")

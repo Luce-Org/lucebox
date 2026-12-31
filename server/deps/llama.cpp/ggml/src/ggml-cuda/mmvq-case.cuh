@@ -1850,10 +1850,10 @@ static void mul_mat_vec_q_moe_launch(
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
     const int cc_dev = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const ggml_cuda_mmvq_moe_launch_opts opts = ggml_cuda_mmvq_get_moe_launch_opts(cc_dev);
+    static const ggml_cuda_mmvq_moe_launch_opts opts = ggml_cuda_mmvq_parse_moe_launch_opts();
     const bool sparse_warp_blocks        = opts.sparse_warp_blocks;
     const bool compact_masked_ids        = opts.compact_masked_ids;
-    const bool aligned_shared_ids        = opts.aligned_shared_ids;
+    const bool aligned_shared_ids        = ggml_cuda_mmvq_moe_align_shared_ids();
     const int  configured_rows_per_block = opts.configured_rows_per_block;
     const bool gfx1151 = is_gfx1151(cc_dev);
     const bool rdna4   = GGML_CUDA_CC_IS_RDNA4(cc_dev);
@@ -1873,9 +1873,11 @@ static void mul_mat_vec_q_moe_launch(
     }
     const bool q2_warp_groups = opts.q2_warp_groups;
     const bool q4_warp_groups = opts.q4_warp_groups;
-    const bool fp3_packed24   = opts.fp3_packed24;
+    const bool fp3_packed24 =
+        (opts.fp3_packed24_setting >= 0 ? opts.fp3_packed24_setting == 1 : gfx1151) &&
+        !ggml_cuda_mmvq_moe_fp3_packed24_runtime_disabled();
     const bool fp2_packed32   = opts.fp2_packed32;
-    const bool fp2_prefetch   = opts.fp2_prefetch;
+    const bool fp2_prefetch   = ggml_cuda_mmvq_moe_fp2_prefetch_on(cc_dev);
     GGML_UNUSED_VARS(tuned_rows_per_block, q2_warp_groups, q4_warp_groups, fp3_packed24, fp2_packed32, fp2_prefetch);
 
 #define GGML_MOE_LAUNCH_RPB(RPB) \
@@ -2203,8 +2205,8 @@ void ggml_cuda_mul_mat_vec_q_switch_ncols_dst(
         return use;
     };
 
-    const bool use_tokenwise_mmid = ggml_cuda_mmvq_tokenwise_mmid_enabled();
-    const bool use_tokenwise_mm   = ggml_cuda_mmvq_tokenwise_mm_enabled();
+    static const bool use_tokenwise_mmid = ggml_cuda_mmvq_tokenwise_mmid_enabled();
+    static const bool use_tokenwise_mm   = ggml_cuda_mmvq_tokenwise_mm_enabled();
 
     if (has_ids && ncols_dst > 1 && (use_tokenwise_mmid || ggml_cuda_mmvq_mmid_invariant_tokenwise(type, cc, ncols_dst))) {
         constexpr int c_ncols_dst = 1;
@@ -2286,7 +2288,7 @@ void ggml_cuda_mul_mat_vec_q_switch_ncols_dst(
         }
     }
 #else
-    GGML_UNUSED(rdna4_rows);
+    GGML_UNUSED_VARS(rdna4_rows, vy_is_f32);
 #endif // defined(GGML_USE_HIP)
     // A twin product runs on the RDNA4 Q8_0 kernel above only (ggml_cuda_mmvq_rdna4_twin).
     GGML_ASSERT(fusion.twin_x == nullptr);

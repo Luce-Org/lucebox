@@ -769,6 +769,9 @@ static __device__ __forceinline__ void mul_mat_vec_q_moe_iq4nl_cached_prefetch(
     const bool load_gate = has_fusion && use_gate;
     const block_iq4_nl * x = (const block_iq4_nl *) vx + kbx_offset;
     const block_iq4_nl * g = load_gate ? (const block_iq4_nl *) vgate + kbx_offset : x;
+    if constexpr (!has_fusion) {
+        GGML_UNUSED(g);
+    }
 
     for (int kbx0 = threadIdx.x / (qi/vdr); kbx0 < blocks_per_row_x;
          kbx0 += n_iter*blocks_per_iter) {
@@ -776,6 +779,9 @@ static __device__ __forceinline__ void mul_mat_vec_q_moe_iq4nl_cached_prefetch(
         float dx[n_iter][c_rows_per_block];
         int4  vg4[has_fusion ? n_iter : 1][has_fusion ? c_rows_per_block : 1];
         float dg[has_fusion ? n_iter : 1][has_fusion ? c_rows_per_block : 1];
+        if constexpr (!has_fusion) {
+            GGML_UNUSED_VARS(vg4, dg);
+        }
         int2  yq_lo[n_iter], yq_hi[n_iter];
         float yd[n_iter];
 
@@ -1118,19 +1124,18 @@ bool ggml_cuda_mmvq_tokenwise_mmid_enabled();
 bool ggml_cuda_mmvq_tokenwise_mm_enabled();
 bool ggml_cuda_mmvq_rdna4_moe_enabled();
 bool ggml_cuda_mmvq_q8_0_rdna4_enabled();
+bool ggml_cuda_mmvq_moe_fp3_packed24_runtime_disabled();
 
 struct ggml_cuda_mmvq_moe_launch_opts {
     bool sparse_warp_blocks;
     bool compact_masked_ids;
-    bool aligned_shared_ids;
     int  configured_rows_per_block;
     bool q2_warp_groups;
     bool q4_warp_groups;
-    bool fp3_packed24;
+    int  fp3_packed24_setting;
     bool fp2_packed32;
-    bool fp2_prefetch;
 };
-ggml_cuda_mmvq_moe_launch_opts ggml_cuda_mmvq_get_moe_launch_opts(int cc_dev);
+ggml_cuda_mmvq_moe_launch_opts ggml_cuda_mmvq_parse_moe_launch_opts();
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
@@ -1493,7 +1498,8 @@ static bool mmvq_moe_matches_single_column(const int cc, const int ncols_x, cons
 template <ggml_type type>
 static bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmvq_parameter_table_id table_id,
                                       const int warp_size) {
-    if (!ggml_cuda_mmvq_rdna4_moe_enabled() || !GGML_CUDA_CC_IS_RDNA4(cc) || table_id != MMVQ_PARAMETERS_RDNA4 || warp_size != 32) {
+    static const bool enabled = ggml_cuda_mmvq_rdna4_moe_enabled();
+    if (!enabled || !GGML_CUDA_CC_IS_RDNA4(cc) || table_id != MMVQ_PARAMETERS_RDNA4 || warp_size != 32) {
         return false;
     }
     switch (type) {
