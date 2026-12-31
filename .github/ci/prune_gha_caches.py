@@ -6,14 +6,14 @@ saving has completed, so rolling compiler caches never accumulate and evict
 each other out of the 10 GB repository-wide Actions cache quota.
 
 Safety guarantees:
-  - Requires a non-empty --prefix, --ref, and --keep-key (with keep-key
+  - Requires non-empty --prefix, --ref, and --keep-key (with --keep-key
     starting with --prefix).
-  - Never deletes anything unless a replacement cache matching (--ref,
-    --keep-key) is actually present in the API listing.
+  - Never deletes anything unless a valid replacement cache matching (--ref,
+    --keep-key) with a valid non-empty string version is present.
   - Restricts deletion strictly to entries matching --ref and the
-    replacement's cache version (when present).
-  - Aborts deletion completely if pagination is incomplete or any API page
-    returns an unexpected schema.
+    replacement's cache version.
+  - Fails closed (zero deletions) if pagination is incomplete, total_count
+    mismatches, duplicate cache IDs appear, or any entry has a malformed schema.
   - Never fails the workflow on API/network/permission errors (best-effort).
 """
 
@@ -47,9 +47,15 @@ def _valid_cache_entry(entry: Any) -> bool:
         return False
     cid = entry.get("id")
     key = entry.get("key")
+    version = entry.get("version")
+    ref = entry.get("ref")
     if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
         return False
     if not isinstance(key, str) or not key:
+        return False
+    if not isinstance(version, str) or not version:
+        return False
+    if ref is not None and not isinstance(ref, str):
         return False
     return True
 
@@ -61,40 +67,49 @@ def select_caches_to_delete(
     ref: str,
     keep_extra: int = 1,
 ) -> list[dict[str, Any]]:
-    """Return superseded cache entries matching `(prefix, ref)` to delete.
+    """Return superseded cache entries matching `(prefix, ref, version)` to delete.
 
-    Returns an empty list unless:
+    Fails closed (returns an empty list) unless:
       - `prefix`, `keep_key`, and `ref` are all non-empty,
-      - `keep_key` starts with `prefix`, and
-      - at least one valid entry matching both `ref` and `keep_key` exists.
+      - `keep_key` starts with `prefix`, `keep_extra >= 0`,
+      - all cache entries matching `(prefix, ref)` have unique valid IDs and
+        valid non-empty string versions, and
+      - at least one valid replacement entry matching `(ref, keep_key)` exists.
 
-    When replacement entries carry a non-empty `version`, deletion candidates
-    are restricted to entries sharing one of those versions. Preserves all
-    `keep_key` entries plus the `keep_extra` newest other matching entries
-    (ordered by `created_at`, `last_accessed_at`, `id` descending).
+    Deletion candidates are strictly restricted to entries sharing a replacement
+    entry's `version`. Preserves all `keep_key` entries plus the `keep_extra`
+    newest other matching entries (ordered by `created_at`, `last_accessed_at`,
+    `id` descending).
     """
     if not prefix or not keep_key or not ref or keep_extra < 0:
         return []
     if not keep_key.startswith(prefix):
         return []
 
-    scoped = [
-        c
-        for c in caches
-        if _valid_cache_entry(c)
-        and c.get("ref") == ref
-        and c["key"].startswith(prefix)
-    ]
+    scoped: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for c in caches:
+        if not isinstance(c, dict):
+            return []
+        if c.get("ref") != ref or not isinstance(c.get("key"), str) or not c["key"].startswith(prefix):
+            continue
+        if not _valid_cache_entry(c):
+            return []
+        cid = c["id"]
+        if cid in seen_ids:
+            return []
+        seen_ids.add(cid)
+        scoped.append(c)
 
     replacements = [c for c in scoped if c["key"] == keep_key]
     if not replacements:
         return []
 
-    replacement_versions = {
-        v for c in replacements if isinstance((v := c.get("version")), str) and v
-    }
-    if replacement_versions:
-        scoped = [c for c in scoped if c.get("version") in replacement_versions]
+    replacement_versions = {c["version"] for c in replacements}
+    if not replacement_versions:
+        return []
+
+    scoped = [c for c in scoped if c["version"] in replacement_versions]
 
     scoped.sort(
         key=lambda c: (
@@ -153,13 +168,14 @@ def list_caches(
 ) -> list[dict[str, Any]] | None:
     """List all caches matching `prefix` (and optional `ref`).
 
-    Returns None if any page fails, has an invalid schema, or appears
-    truncated at `max_pages`, signaling the caller not to delete anything.
+    Returns None (fail closed) if any page fails, has an invalid schema,
+    contains duplicate IDs, disagrees with `total_count`, or exceeds `max_pages`.
     """
     if not prefix or max_pages < 1:
         return None
 
     entries: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
     params: dict[str, str] = {"key": prefix, "per_page": "100"}
     if ref:
         params["ref"] = ref
@@ -172,6 +188,13 @@ def list_caches(
         if status != 200 or not isinstance(data, dict):
             print(
                 f"prune_gha_caches: listing caches page {page} returned HTTP {status}; aborting cleanup",
+                file=sys.stderr,
+            )
+            return None
+        total_count = data.get("total_count")
+        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
+            print(
+                f"prune_gha_caches: missing/invalid total_count on page {page}; aborting cleanup",
                 file=sys.stderr,
             )
             return None
@@ -189,16 +212,29 @@ def list_caches(
                     file=sys.stderr,
                 )
                 return None
+            cid = item["id"]
+            if cid in seen_ids:
+                print(
+                    f"prune_gha_caches: duplicate cache id {cid} on page {page}; aborting cleanup",
+                    file=sys.stderr,
+                )
+                return None
+            seen_ids.add(cid)
         entries.extend(batch)
-        total_count = data.get("total_count")
+        if len(entries) > total_count:
+            print(
+                f"prune_gha_caches: received {len(entries)} entries exceeding total_count={total_count}; aborting cleanup",
+                file=sys.stderr,
+            )
+            return None
+        if len(entries) == total_count:
+            return entries
         if len(batch) < 100:
-            return entries
-        if (
-            isinstance(total_count, int)
-            and not isinstance(total_count, bool)
-            and len(entries) >= total_count
-        ):
-            return entries
+            print(
+                f"prune_gha_caches: short page {page} returned {len(entries)}/{total_count} entries; aborting cleanup",
+                file=sys.stderr,
+            )
+            return None
 
     print(
         f"prune_gha_caches: pagination hit safety cap ({max_pages} pages); aborting cleanup",

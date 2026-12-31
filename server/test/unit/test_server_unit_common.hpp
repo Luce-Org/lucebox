@@ -1576,6 +1576,9 @@ struct MockBackendWithAdopt : MockBackendWithLayout {
     }
 };
 
+// ─── Session persistence: TTL, LRU budget, restart, validation ──────────
+
+
 inline std::vector<int32_t> disk_test_key(int n, int32_t base = 1) {
     std::vector<int32_t> key;
     for (int i = 0; i < n; ++i) key.push_back(base + i);
@@ -1609,6 +1612,9 @@ inline uint64_t one_file_size(MockBackendWithAdopt & backend, const std::string 
     rm_rf(dir);
     return size;
 }
+
+// ─── SSD session cache: eviction writes, edit backups, shutdown, paged ──
+
 
 // Snapshot payloads in real host ggml buffers, one per slot, so the server
 // can detach them for the disk writer and adopt them back. A payload of

@@ -3,10 +3,14 @@
 # Non-`test_server_unit` CPU tests run via CTest directly. When
 # SERVER_UNIT_EXECUTABLE is provided (native builds), `test_server_unit` cases
 # are discovered fresh from the built binary on every run and executed from an
-# isolated CTest directory: cases from source files that may SKIP run
-# individually (preserving exit code 77 reporting), while non-skippable cases
-# run in round-robin batches to avoid ~1,400 process startups. Ordinary
-# `ctest` / `ctest -L cpu` / `coverage` runs remain strictly per-case.
+# isolated CTest directory:
+#   - Cases from source files containing SKIP/TestSkippedException run
+#     individually with SKIP_RETURN_CODE 77.
+#   - Remaining cases run in round-robin batches via RunCheckCpuBatch.cmake,
+#     which verifies Passed == batch_size; if any hidden skip (e.g., via an
+#     included header) occurs inside a batch, those exact skipped cases are
+#     re-run individually under CTest so SKIP_RETURN_CODE 77 is never hidden.
+# Ordinary `ctest` / `ctest -L cpu` / `coverage` runs remain strictly per-case.
 
 foreach(_var IN ITEMS CTEST_EXECUTABLE BUILD_DIR DEFAULT_JOBS)
     if(NOT DEFINED ${_var} OR "${${_var}}" STREQUAL "")
@@ -84,9 +88,8 @@ foreach(_line IN LISTS _discover_lines)
     endif()
     list(APPEND _seen_keywords "${_kw}")
 
-    # Cache skip-capability inspection per unique source file path.
-    # Files that call SKIP(...) or throw TestSkippedException (or cannot be
-    # inspected on disk) stay individually registered so CTest reports exit 77.
+    # Fast-path isolation for source files directly calling SKIP/TestSkippedException;
+    # hidden header-based skips are also caught dynamically by RunCheckCpuBatch.cmake.
     string(MD5 _src_key "${_src}")
     if(NOT DEFINED _src_can_skip_${_src_key})
         if(EXISTS "${_src}")
@@ -115,6 +118,7 @@ if(_total_discovered EQUAL 0)
 endif()
 
 set(_batch_dir "${BUILD_DIR}/check_cpu_server_unit_batches")
+file(REMOVE_RECURSE "${_batch_dir}")
 file(MAKE_DIRECTORY "${_batch_dir}")
 set(_batch_ctest_file "${_batch_dir}/CTestTestfile.cmake")
 file(WRITE "${_batch_ctest_file}"
@@ -130,6 +134,8 @@ foreach(_kw IN LISTS _individual_keywords)
     math(EXPR _scheduled_count "${_scheduled_count} + 1")
 endforeach()
 
+set(_batch_script "${CMAKE_CURRENT_LIST_DIR}/RunCheckCpuBatch.cmake")
+set(_skip_report_files)
 list(LENGTH _batchable_keywords _num_batchable)
 if(_num_batchable GREATER 0)
     set(_num_batches ${SERVER_UNIT_BATCH_COUNT})
@@ -139,7 +145,7 @@ if(_num_batchable GREATER 0)
     set(_idx 0)
     foreach(_kw IN LISTS _batchable_keywords)
         math(EXPR _bucket "${_idx} % ${_num_batches}")
-        list(APPEND _batch_args_${_bucket} "[==[${_kw}]==]")
+        list(APPEND _batch_kws_${_bucket} "${_kw}")
         math(EXPR _idx "${_idx} + 1")
         math(EXPR _scheduled_count "${_scheduled_count} + 1")
     endforeach()
@@ -150,12 +156,23 @@ if(_num_batchable GREATER 0)
         else()
             set(_bucket_pad "${_bucket}")
         endif()
-        string(JOIN " " _kw_args ${_batch_args_${_bucket}})
         set(_batch_name "server_unit_batch.${_bucket_pad}")
+        set(_kw_file "${_batch_dir}/batch_${_bucket_pad}.txt")
+        set(_skip_file "${_batch_dir}/hidden_skips_${_bucket_pad}.txt")
+        list(LENGTH _batch_kws_${_bucket} _expected_count)
+        string(JOIN "\n" _kw_lines ${_batch_kws_${_bucket}})
+        file(WRITE "${_kw_file}" "${_kw_lines}\n")
+        list(APPEND _skip_report_files "${_skip_file}")
         file(APPEND "${_batch_ctest_file}"
-            "add_test([==[${_batch_name}]==] [==[${SERVER_UNIT_EXECUTABLE}]==] --exact ${_kw_args})\n"
-            "set_tests_properties([==[${_batch_name}]==] PROPERTIES WORKING_DIRECTORY [==[${BUILD_DIR}]==] SKIP_RETURN_CODE 77)\n")
-        unset(_batch_args_${_bucket})
+            "add_test([==[${_batch_name}]==] [==[${CMAKE_COMMAND}]==] "
+            "[==[-DTEST_EXECUTABLE=${SERVER_UNIT_EXECUTABLE}]==] "
+            "[==[-DWORKING_DIR=${BUILD_DIR}]==] "
+            "[==[-DBATCH_KEYWORDS_FILE=${_kw_file}]==] "
+            "-DEXPECTED_COUNT=${_expected_count} "
+            "[==[-DSKIP_REPORT_FILE=${_skip_file}]==] "
+            "-P [==[${_batch_script}]==])\n"
+            "set_tests_properties([==[${_batch_name}]==] PROPERTIES WORKING_DIRECTORY [==[${BUILD_DIR}]==])\n")
+        unset(_batch_kws_${_bucket})
     endforeach()
 endif()
 
@@ -175,4 +192,42 @@ execute_process(
 )
 if(NOT _rc_server EQUAL 0)
     message(FATAL_ERROR "ctest (test_server_unit suite) failed with exit code ${_rc_server}")
+endif()
+
+# Surface any dynamically detected skipped cases (e.g. header-based skips) as
+# individual CTest entries with SKIP_RETURN_CODE 77.
+set(_hidden_skips)
+foreach(_skip_file IN LISTS _skip_report_files)
+    if(EXISTS "${_skip_file}")
+        file(STRINGS "${_skip_file}" _skips)
+        list(APPEND _hidden_skips ${_skips})
+    endif()
+endforeach()
+
+if(_hidden_skips)
+    list(REMOVE_DUPLICATES _hidden_skips)
+    set(_skip_dir "${_batch_dir}/hidden_skips")
+    file(MAKE_DIRECTORY "${_skip_dir}")
+    set(_skip_ctest_file "${_skip_dir}/CTestTestfile.cmake")
+    file(WRITE "${_skip_ctest_file}"
+        "# Dynamically surfaced skipped test_server_unit cases.\n")
+    foreach(_kw IN LISTS _hidden_skips)
+        string(REPLACE "::" "." _suffix "${_kw}")
+        set(_name "test_server_unit.${_suffix}")
+        file(APPEND "${_skip_ctest_file}"
+            "add_test([==[${_name}]==] [==[${SERVER_UNIT_EXECUTABLE}]==] --exact [==[${_kw}]==])\n"
+            "set_tests_properties([==[${_name}]==] PROPERTIES WORKING_DIRECTORY [==[${BUILD_DIR}]==] SKIP_RETURN_CODE 77)\n")
+    endforeach()
+    execute_process(
+        COMMAND "${CTEST_EXECUTABLE}"
+            --test-dir "${_skip_dir}"
+            --output-on-failure
+            ${_parallel_args}
+            --no-tests=error
+        WORKING_DIRECTORY "${BUILD_DIR}"
+        RESULT_VARIABLE _rc_skips
+    )
+    if(NOT _rc_skips EQUAL 0)
+        message(FATAL_ERROR "ctest (hidden-skip server_unit recheck) failed with exit code ${_rc_skips}")
+    endif()
 endif()

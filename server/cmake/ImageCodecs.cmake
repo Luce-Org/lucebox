@@ -39,15 +39,16 @@ set(_luce_jpeg_cmake_args
     -DWITH_SIMD=OFF
     -DWITH_TURBOJPEG=OFF)
 if(WIN32)
-    # Match the parent MSVC runtime library: default to MultiThreadedDLL (/MD)
-    # unless CMAKE_MSVC_RUNTIME_LIBRARY explicitly selects static /MT (not DLL).
-    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY
-       AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL ""
-       AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
-        list(APPEND _luce_jpeg_cmake_args -DWITH_CRT_DLL=OFF)
-    else()
-        list(APPEND _luce_jpeg_cmake_args -DWITH_CRT_DLL=ON)
+    # Match the parent MSVC runtime library for the active configuration:
+    # default to MultiThreadedDLL (/MD) unless CMAKE_MSVC_RUNTIME_LIBRARY
+    # resolves to a static (/MT) runtime.
+    set(_luce_jpeg_crt_lib "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    if(NOT _luce_jpeg_crt_lib)
+        set(_luce_jpeg_crt_lib "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
+    list(APPEND _luce_jpeg_cmake_args
+        "-DWITH_CRT_DLL=$<IF:$<OR:$<STREQUAL:${_luce_jpeg_crt_lib},MultiThreadedDLL>,$<STREQUAL:${_luce_jpeg_crt_lib},MultiThreadedDebugDLL>>,ON,OFF>")
+    unset(_luce_jpeg_crt_lib)
 endif()
 if(CMAKE_C_COMPILER_LAUNCHER)
     list(APPEND _luce_jpeg_cmake_args

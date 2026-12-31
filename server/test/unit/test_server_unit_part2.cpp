@@ -874,6 +874,11 @@ TEST_CASE(ServerUnitFixture, test_emitter_responses_bare_function_tool_call) {
     TEST_ASSERT((token_str + finish_str).find("response.function_call_arguments.done") != std::string::npos);
 }
 
+// The OpenAI Responses stream contract for a tool call, as clients parse it
+// (Pi's openai-responses provider builds a call only from an item that
+// response.output_item.added opened): the message item is closed at
+// output_index 0, then the function_call item is added, its arguments
+// streamed and done, the item done, and response.completed lists both items.
 // One streamed Responses turn: the events' data payloads, in order.
 namespace {
 struct ResponsesTurn {

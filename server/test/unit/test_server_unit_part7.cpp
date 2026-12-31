@@ -744,6 +744,8 @@ TEST_CASE(ServerUnitFixture, test_emitter_python_function_repr_stays_prose) {
 }
 
 #if !defined(_WIN32)  // socketpair(), poll(), MSG_DONTWAIT
+// ─── HTTP edge bounds: status-event fan-out ─────────────────────────────
+
 namespace {
 struct SseRig {
     std::string tok_path = write_deepseek_marker_tokenizer_fixture();
@@ -1000,6 +1002,12 @@ TEST_CASE(ServerUnitFixture, test_inkling2_chat_boundaries_and_pflash_unified_se
     TEST_ASSERT(ends_with(tool_run.served_text[0], "<|end_message|>"));
     TEST_ASSERT(tp.tokens.size() < tool_run.ids[0].size());
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// Milestone 3: Streaming reasoning, Responses reasoning, metadata parity,
+// incremental tool-call streaming, and standard endpoint guarantees (R1-R5)
+// ═══════════════════════════════════════════════════════════════════════
+
 
 namespace {
 std::vector<json> parse_chat_sse_payloads(const std::string & wire, bool * saw_done = nullptr) {

@@ -837,9 +837,6 @@ static __device__ __forceinline__ void mul_mat_vec_q_moe_iq4nl_cached_prefetch(
                 }
             }
         }
-        if constexpr (!has_fusion) {
-            GGML_UNUSED_VARS(vg4, dg);
-        }
     }
 }
 
@@ -1496,7 +1493,7 @@ static bool mmvq_moe_matches_single_column(const int cc, const int ncols_x, cons
 }
 
 template <ggml_type type>
-static bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmvq_parameter_table_id table_id,
+inline bool mmvq_rdna4_moe_short_rows(const int cc, const int ncols_x, const mmvq_parameter_table_id table_id,
                                       const int warp_size) {
     static const bool enabled = ggml_cuda_mmvq_rdna4_moe_enabled();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA4(cc) || table_id != MMVQ_PARAMETERS_RDNA4 || warp_size != 32) {

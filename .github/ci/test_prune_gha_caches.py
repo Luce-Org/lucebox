@@ -19,7 +19,7 @@ def _entry(
     created_at: str,
     *,
     ref: str = "refs/heads/main",
-    version: str = "v1",
+    version: object = "v1",
     size: int = 1024,
 ) -> dict:
     return {
@@ -66,7 +66,7 @@ def test_select_aborts_when_replacement_missing() -> None:
     assert stale == []
 
 
-def test_select_isolates_ref_and_version() -> None:
+def test_select_isolates_ref_and_version_and_fails_closed_on_missing_version() -> None:
     caches = [
         _entry(1, "docker-ccache-cuda12-old", "2026-04-01T00:00:00Z", ref="refs/heads/main", version="v1"),
         _entry(2, "docker-ccache-cuda12-other-ver", "2026-04-01T00:00:00Z", ref="refs/heads/main", version="v2"),
@@ -95,6 +95,31 @@ def test_select_isolates_ref_and_version() -> None:
     )
     assert [c["id"] for c in stale_tag] == [3]
 
+    # Missing or non-string replacement version fails closed (never deletes v2).
+    bad_ver_caches = [
+        _entry(1, "docker-ccache-cuda12-old", "2026-04-01T00:00:00Z", version="v2"),
+        _entry(2, "docker-ccache-cuda12-new", "2026-04-02T00:00:00Z", version=""),
+    ]
+    assert prune_gha_caches.select_caches_to_delete(
+        bad_ver_caches, "docker-ccache-cuda12-", "docker-ccache-cuda12-new", "refs/heads/main", 0
+    ) == []
+
+    list_ver_caches = [
+        _entry(1, "docker-ccache-cuda12-old", "2026-04-01T00:00:00Z", version=["v1"]),
+        _entry(2, "docker-ccache-cuda12-new", "2026-04-02T00:00:00Z", version="v1"),
+    ]
+    assert prune_gha_caches.select_caches_to_delete(
+        list_ver_caches, "docker-ccache-cuda12-", "docker-ccache-cuda12-new", "refs/heads/main", 0
+    ) == []
+
+    # Duplicate IDs fail closed so a retained fallback cannot also be deleted.
+    dup_caches = [
+        _entry(1, "p-old", "2026-04-01T00:00:00Z"),
+        _entry(1, "p-old", "2026-04-01T00:00:00Z"),
+        _entry(2, "p-new", "2026-04-02T00:00:00Z"),
+    ]
+    assert prune_gha_caches.select_caches_to_delete(dup_caches, "p-", "p-new", "refs/heads/main", 1) == []
+
 
 def test_select_rejects_empty_or_mismatched_inputs() -> None:
     caches = [_entry(1, "p-a", "2026-04-01T00:00:00Z"), _entry(2, "p-b", "2026-04-02T00:00:00Z")]
@@ -105,7 +130,7 @@ def test_select_rejects_empty_or_mismatched_inputs() -> None:
     assert prune_gha_caches.select_caches_to_delete(caches, "p-", "p-b", "refs/heads/main", -1) == []
 
 
-def test_list_caches_paginates_and_aborts_on_malformed_or_truncated() -> None:
+def test_list_caches_paginates_and_aborts_on_malformed_incomplete_or_duplicate() -> None:
     page1 = [_entry(i, f"p-{i}", f"2026-04-01T00:00:{i % 60:02d}Z") for i in range(1, 101)]
     page2 = [_entry(101, "p-101", "2026-04-02T00:00:00Z")]
 
@@ -120,7 +145,26 @@ def test_list_caches_paginates_and_aborts_on_malformed_or_truncated() -> None:
         res = prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok", ref="refs/heads/main")
         assert res is not None and len(res) == 101
 
-    # Missing actions_caches on page 2 aborts listing (returns None).
+    # Short page disagreeing with total_count aborts listing.
+    with mock.patch.object(
+        prune_gha_caches,
+        "_api_request",
+        return_value=(200, {"total_count": 50, "actions_caches": page2}),
+    ):
+        assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
+
+    # Duplicate IDs across pages abort listing.
+    with mock.patch.object(
+        prune_gha_caches,
+        "_api_request",
+        side_effect=[
+            (200, {"total_count": 101, "actions_caches": page1}),
+            (200, {"total_count": 101, "actions_caches": [_entry(100, "p-100", "2026-04-01T00:00:40Z")]}),
+        ],
+    ):
+        assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
+
+    # Missing actions_caches on page 2 aborts listing.
     with mock.patch.object(
         prune_gha_caches,
         "_api_request",
@@ -139,11 +183,18 @@ def test_list_caches_paginates_and_aborts_on_malformed_or_truncated() -> None:
     ):
         assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok", max_pages=2) is None
 
-    # Malformed entry id aborts listing rather than raising ValueError.
+    # Malformed entry id or non-string version aborts listing rather than raising.
     with mock.patch.object(
         prune_gha_caches,
         "_api_request",
-        return_value=(200, {"total_count": 1, "actions_caches": [{"id": "bad", "key": "p-1"}]}),
+        return_value=(200, {"total_count": 1, "actions_caches": [{"id": "bad", "key": "p-1", "version": "v1"}]}),
+    ):
+        assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
+
+    with mock.patch.object(
+        prune_gha_caches,
+        "_api_request",
+        return_value=(200, {"total_count": 1, "actions_caches": [_entry(1, "p-1", "2026-04-01T00:00:00Z", version=["v1"])]}),
     ):
         assert prune_gha_caches.list_caches("https://api.github.com", "o/r", "p-", "tok") is None
 
