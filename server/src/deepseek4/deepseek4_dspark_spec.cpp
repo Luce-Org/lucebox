@@ -1764,7 +1764,8 @@ bool run_deepseek4_dspark_spec_decode(
             if (!row_pool) row_pool = std::make_unique<DSparkRowPool>(std::max(0, q_cap - 1));
             row_pool->run(q, build_row);
             const DSparkSampleStep step =
-                dspark_spec_sample_accept(spec_rows, draft_tok.data(), q, *sampling->rng);
+                dspark_spec_sample_accept(spec_rows, draft_tok.data(), q, *sampling->rng,
+                                          sampling->spec_verify_mode);
             accept = step.accept;
             bonus = step.bonus;
             tm_sample += spec_ms_since(t0);

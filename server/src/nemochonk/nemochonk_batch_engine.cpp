@@ -1490,12 +1490,16 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     const bool use_gpu_greedy = is_gpu_greedy_sampler(s.sampler);
     const bool use_stochastic_spec =
         !use_gpu_greedy && stochastic_spec_eligible(s.sampler);
+    const bool use_mze =
+        use_stochastic_spec && owner_.cfg_.spec_verify_mode == ZeSpecMode::Monotone &&
+        ze_spec_eligible(s.sampler);
+    const bool draft_stochastic = use_stochastic_spec && !use_mze;
 
     constexpr int kSpecTopK = 64;
     const bool no_penalties = (s.sampler.rep_pen <= 1.0f && s.sampler.freq_pen == 0.0f && s.sampler.pres_pen == 0.0f);
     const bool gpu_cand_ok = gpu_argmax_enabled();
     const bool draft_use_topk =
-        use_stochastic_spec && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
+        draft_stochastic && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
         owner_.w_.mtp.layer.expert_on_target;
     const bool target_topk_eligible =
         (s.sampler.min_p > 0.0f) ||
@@ -1511,7 +1515,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     std::vector<int32_t> dr((size_t) k);
     std::vector<std::vector<std::pair<float, int>>> draft_dists;
     std::uniform_real_distribution<double> unif(0.0, 1.0);
-    if (use_gpu_greedy && owner_.w_.tok_embd_gpu && owner_.w_.mtp.layer.expert_on_target) {
+    if ((use_gpu_greedy || use_mze) && owner_.w_.tok_embd_gpu && owner_.w_.mtp.layer.expert_on_target) {
         std::vector<float> embed_buf;
         if (!embed_tokens(&input_token, 1, embed_buf)) {
             invalidate_slot_live_state(slot);
@@ -1539,7 +1543,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         std::vector<int32_t> draft_top_ids;
         std::vector<float> draft_top_vals;
         std::vector<int32_t> draft_hist;
-        if (use_stochastic_spec) {
+        if (draft_stochastic) {
             draft_dists.resize((size_t) k);
             if (!no_penalties) {
                 const size_t keep = (size_t) std::max(0, s.sampler.rep_window);
@@ -1561,7 +1565,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                                      owner_.draft_sched_, owner_.w_, cache,
                                      pos + i, embed_buf.data(), cur_hidden.data(),
                                      best, d_hidden,
-                                     (use_stochastic_spec && !draft_use_topk) ? &draft_logits : nullptr,
+                                     (draft_stochastic && !draft_use_topk) ? &draft_logits : nullptr,
                                      draft_use_topk ? kSpecTopK : 0,
                                      draft_use_topk ? &draft_top_ids : nullptr,
                                      draft_use_topk ? &draft_top_vals : nullptr)) {
@@ -1572,7 +1576,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                 s.pending_h.clear();
                 return decode_ar(slot, input_token);
             }
-            if (use_stochastic_spec) {
+            if (draft_stochastic) {
                 auto & q_dist = draft_dists[(size_t) i];
                 bool ok_q = false;
                 if (draft_use_topk && !draft_top_ids.empty()) {
@@ -1673,6 +1677,7 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
     int32_t final_tok = -1;
     if (use_stochastic_spec) {
         std::vector<std::pair<float, int>> p_dist;
+        const uint64_t mze_seed = use_mze ? (s.rng() | 1ULL) : 0ULL;
         for (int i = 0; i < k; ++i) {
             build_target_dist(i, p_dist);
             if (p_dist.empty()) {
@@ -1682,8 +1687,10 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
                 return out;
             }
             int32_t emitted_tok = -1;
-            const bool keep = stochastic_spec_accept_or_residual(
-                dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, s.rng, emitted_tok);
+            const bool keep = use_mze
+                ? ze_mze_accept_candidate(dr[(size_t) i], p_dist, mze_seed, static_cast<uint64_t>(i), emitted_tok)
+                : stochastic_spec_accept_or_residual(
+                    dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, s.rng, emitted_tok);
             if (emitted_tok < 0) {
                 out.failed = true;
                 out.error = "empty target sampling distribution";
@@ -1707,7 +1714,9 @@ BatchEngine::DecodeOutput NemochonkBatchEngine::decode_mtp(
         if (!broke) {
             build_target_dist(k, p_dist);
             const int32_t sampled = !p_dist.empty()
-                ? sampler_draw(p_dist, unif(s.rng))
+                ? (use_mze
+                    ? ze_sample_distribution(p_dist, mze_seed, static_cast<uint64_t>(k))
+                    : sampler_draw(p_dist, unif(s.rng)))
                 : sample_logits(fetch_row(k), vocab, s.sampler, s.history, s.rng);
             s.history.push_back(sampled);
             new_tokens.push_back(sampled);

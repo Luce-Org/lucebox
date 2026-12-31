@@ -6956,6 +6956,8 @@ GenerateResult DeepSeek4Backend::generate_from_state(
             spec_sampler->cfg = sampler_;
             spec_sampler->history = req.prompt;
             spec_sampler->rng = &sampler_rng_;
+            spec_sampler->spec_verify_mode =
+                ze_spec_eligible(sampler_) ? cfg_.spec_verify_mode : ZeSpecMode::Off;
             seed = sample_logits(last_logits_.data(), w_.n_vocab, sampler_,
                                  spec_sampler->history, sampler_rng_);
         } else {

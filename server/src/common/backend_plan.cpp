@@ -169,6 +169,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.speculation_.ddtree_temp = args.ddtree_temp;
     plan.speculation_.ddtree_chain_seed = args.ddtree_chain_seed;
     plan.speculation_.ddtree_tau = args.ddtree_tau;
+    plan.speculation_.spec_verify_mode = args.spec_verify_mode;
     plan.speculation_.verify_width = args.verify_width;
     plan.speculation_.use_feature_mirror = args.use_feature_mirror;
 

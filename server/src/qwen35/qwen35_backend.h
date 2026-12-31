@@ -20,6 +20,7 @@
 #include "placement/remote_draft_config.h"
 #include "step_graph.h"
 #include "ddtree.h"
+#include "common/zero_entropy_spec.h"
 
 #include <chrono>
 #include <limits>
@@ -114,6 +115,7 @@ struct Qwen35Config {
     bool         ddtree_chain_seed = true;
     // SpecLA confidence margin on cumulative path log-prob (off when inf).
     float        ddtree_tau      = std::numeric_limits<float>::infinity();
+    ZeSpecMode   spec_verify_mode = ZeSpecMode::Off;
     bool         use_feature_mirror = false;
 };
 

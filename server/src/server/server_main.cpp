@@ -324,6 +324,8 @@ static void print_usage(const char * prog) {
         "  --budget <N>         Alias for --ddtree-budget (<=0 disables speculative decode)\n"
         "  --ddtree-tau <T>     Confidence margin on cumulative log-prob\n"
         "                       (default: 6 with --specla; otherwise off)\n"
+        "  --spec-verify <mode> Sampled speculative verification: standard (default),\n"
+        "                       ze (exact zero-entropy), mze (monotone turbo)\n"
         "  --verify-width <N>   laguna chain spec verify width (default: base 8,\n"
         "                       trimmed per step by drafter confidence; N = fixed base)\n"
         "                       Qwen4Exp: 0=adaptive k=1..7 (default), 1=off,\n"
@@ -1135,6 +1137,18 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             }
             bargs.ddtree_tau = tau;
             bargs.ddtree_tau_explicit = true;
+        } else if (std::strcmp(argv[i], "--spec-verify") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[server] --spec-verify requires an argument (standard|ze|mze)\n");
+                return 2;
+            }
+            const char * value = argv[++i];
+            if (!parse_ze_spec_mode(value, bargs.spec_verify_mode)) {
+                std::fprintf(stderr,
+                    "[server] --spec-verify expects standard, ze, or mze, got '%s'\n",
+                    value);
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--adaptive-experts") == 0) {
             const char * tau = "0.80";
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -3063,6 +3077,10 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     }
     std::fprintf(stderr, "[server] │  ddtree_budget   = %d\n",
                  backend_speculation.ddtree_budget);
+    if (backend_speculation.spec_verify_mode != ZeSpecMode::Off) {
+        std::fprintf(stderr, "[server] │  spec_verify     = %s\n",
+                     ze_spec_mode_name(backend_speculation.spec_verify_mode));
+    }
     std::fprintf(stderr, "[server] │  prefix_cache    = %d slots\n", sconfig.prefix_cache_cap);
     const PrefixCacheBudget prefix_ram =
         resolve_prefix_cache_budget(sconfig, *backend);

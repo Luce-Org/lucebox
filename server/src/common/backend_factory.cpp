@@ -248,6 +248,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.ddtree_temp        = speculation.ddtree_temp;
         cfg.ddtree_chain_seed  = speculation.ddtree_chain_seed;
         cfg.ddtree_tau         = speculation.ddtree_tau;
+        cfg.spec_verify_mode   = speculation.spec_verify_mode;
         cfg.use_feature_mirror = speculation.use_feature_mirror;
 
         auto backend = std::make_unique<Qwen35Backend>(std::move(cfg));
@@ -279,6 +280,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.ddtree_temp        = speculation.ddtree_temp;
         cfg.ddtree_chain_seed  = speculation.ddtree_chain_seed;
         cfg.ddtree_tau         = speculation.ddtree_tau;
+        cfg.spec_verify_mode   = speculation.spec_verify_mode;
         cfg.use_feature_mirror = speculation.use_feature_mirror;
 
         auto backend = std::make_unique<Qwen35MoeBackend>(std::move(cfg));
@@ -337,6 +339,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         cfg.max_request_images = model.max_request_images;
         cfg.device = placement.target;
         cfg.expert_device = placement.expert;
+        cfg.spec_verify_mode = speculation.spec_verify_mode;
         cfg.chunk = execution.chunk;
         cfg.max_concurrency = execution.max_concurrency;
         cfg.pflash_gpu = cache.pflash_reserve_gpu;
@@ -440,6 +443,7 @@ std::unique_ptr<ModelBackend> construct_backend(
         mgcfg.cache_type_k  = cache.cache_type_k;
         mgcfg.cache_type_v  = cache.cache_type_v;
         mgcfg.paged_attention       = cache.paged_attention;
+        mgcfg.spec_verify_mode      = speculation.spec_verify_mode;
         mgcfg.max_concurrency       = execution.max_concurrency;
         mgcfg.kv_pool_tokens        = cache.kv_pool_tokens;
         mgcfg.kv_pool_reserve_bytes = cache.kv_pool_reserve_bytes;
@@ -518,6 +522,7 @@ std::unique_ptr<ModelBackend> construct_backend(
             cfg.chunk      = execution.chunk;
             cfg.expert_top_k = execution.expert_top_k;
             cfg.verify_expert_budget = execution.verify_expert_budget;
+            cfg.spec_verify_mode = speculation.spec_verify_mode;
             cfg.fused_decode = execution.fused_decode;
             cfg.fused_verify_f16_kv = execution.fused_verify_f16_kv;
             cfg.expert_placement_path = execution.expert_placement;

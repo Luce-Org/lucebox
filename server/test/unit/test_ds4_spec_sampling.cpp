@@ -277,6 +277,23 @@ TEST_CASE(Ds4SpecSamplingFixture, candidate_outside_the_nucleus_is_never_kept) {
         CHECK(s.accept == 1);
         CHECK(s.bonus != outside && nucleus.count(s.bonus) == 1);
     }
+
+    // MZE mode must also reject out-of-nucleus drafts and always accept the row mode.
+    const int mode_tok = row0[0].second;
+    const int32_t mode_draft[2] = {0, mode_tok};
+    for (int t = 0; t < 1000; t++) {
+        std::vector<std::vector<std::pair<float, int>>> rows_out = {row0, row1};
+        const DSparkSampleStep s_out = dspark_spec_sample_accept(
+            rows_out, draft, 2, rng, ZeSpecMode::Monotone);
+        CHECK(s_out.accept == 1);
+        CHECK(s_out.bonus != outside && nucleus.count(s_out.bonus) == 1);
+
+        std::vector<std::vector<std::pair<float, int>>> rows_mode = {row0, row1};
+        const DSparkSampleStep s_mode = dspark_spec_sample_accept(
+            rows_mode, mode_draft, 2, rng, ZeSpecMode::Monotone);
+        CHECK(s_mode.accept == 2);
+        CHECK(nucleus.count(s_mode.bonus) == 1);
+    }
 }
 
 TEST_CASE(Ds4SpecSamplingFixture, row_pool_propagates_a_failing_row) {

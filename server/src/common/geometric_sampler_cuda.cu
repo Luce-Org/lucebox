@@ -911,22 +911,27 @@ int geometric_sample_device_logits_cuda(const float * d_logits,
 
     int result = -1;
     if (ensure_dev_scratch(dev, vocab, pen_m)) {
+        const bool unaligned = (reinterpret_cast<uintptr_t>(d_logits) & 15u) != 0u;
         const float * src = d_logits;
-        if (pen_m > 0) {
+        if (pen_m > 0 || unaligned) {
             if (cudaMemcpyAsync(g_dev_scratch.d_work, d_logits,
                                 (size_t)vocab * sizeof(float),
-                                cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
-                cudaMemcpyAsync(g_dev_scratch.d_pen_id, pen_id.data(),
-                                (size_t)pen_m * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                cudaMemcpyAsync(g_dev_scratch.d_pen_add, pen_add.data(),
-                                (size_t)pen_m * sizeof(float),
-                                cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                                cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
                 goto done;
             }
-            dev_apply_penalties_kernel<<<1, 256, 0, st>>>(
-                g_dev_scratch.d_work, g_dev_scratch.d_pen_id,
-                g_dev_scratch.d_pen_add, pen_m, cfg.rep_pen, rep_active ? 1 : 0);
+            if (pen_m > 0) {
+                if (cudaMemcpyAsync(g_dev_scratch.d_pen_id, pen_id.data(),
+                                    (size_t)pen_m * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaMemcpyAsync(g_dev_scratch.d_pen_add, pen_add.data(),
+                                    (size_t)pen_m * sizeof(float),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    goto done;
+                }
+                dev_apply_penalties_kernel<<<1, 256, 0, st>>>(
+                    g_dev_scratch.d_work, g_dev_scratch.d_pen_id,
+                    g_dev_scratch.d_pen_add, pen_m, cfg.rep_pen, rep_active ? 1 : 0);
+            }
             src = g_dev_scratch.d_work;
         }
 
@@ -1065,6 +1070,182 @@ done:
     if (result < 0) cudaGetLastError();
     if (dev != prev) cudaSetDevice(prev);
     return result;
+}
+
+bool geometric_device_distribution_cuda(const float * d_logits,
+                                        int vocab,
+                                        const SamplerCfg & cfg,
+                                        const std::vector<int32_t> & history,
+                                        std::vector<std::pair<float, int>> & out_dist,
+                                        void * stream) {
+    out_dist.clear();
+    if (!d_logits || vocab <= 0 || cfg.temp <= 0.0f || cfg.constraint != nullptr) return false;
+    const bool need_top_k = cfg.top_k > 0 && cfg.top_k < vocab;
+    const bool need_top_p = cfg.top_p > 0.0f && cfg.top_p < 1.0f;
+    if ((!need_top_k && !need_top_p) || cfg.min_p > 0.0f) return false;
+
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, d_logits) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (attr.type != cudaMemoryTypeDevice) return false;
+    const int dev = attr.device;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (dev != prev) cudaSetDevice(dev);
+
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+
+    std::vector<int32_t> pen_id;
+    std::vector<float>   pen_add;
+    const bool rep_active = cfg.rep_pen > 1.0f;
+    const bool add_active = (cfg.freq_pen != 0.0f || cfg.pres_pen != 0.0f);
+    if ((rep_active || add_active) && !history.empty() && cfg.rep_window > 0) {
+        const int win  = std::min((int)history.size(), cfg.rep_window);
+        const int from = (int)history.size() - win;
+        std::unordered_map<int, int> counts;
+        for (int i = from; i < (int)history.size(); ++i) counts[history[i]]++;
+        pen_id.reserve(counts.size());
+        pen_add.reserve(counts.size());
+        for (const auto & kv : counts) {
+            if (kv.first < 0 || kv.first >= vocab) continue;
+            pen_id.push_back(kv.first);
+            pen_add.push_back(add_active ? (cfg.freq_pen * kv.second + cfg.pres_pen) : 0.0f);
+        }
+    }
+    const int pen_m = (int)pen_id.size();
+    bool ok = false;
+
+    if (ensure_dev_scratch(dev, vocab, pen_m)) {
+        const bool unaligned = (reinterpret_cast<uintptr_t>(d_logits) & 15u) != 0u;
+        const float * src = d_logits;
+        if (pen_m > 0 || unaligned) {
+            if (cudaMemcpyAsync(g_dev_scratch.d_work, d_logits,
+                                (size_t)vocab * sizeof(float),
+                                cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                goto done_dist;
+            }
+            if (pen_m > 0) {
+                if (cudaMemcpyAsync(g_dev_scratch.d_pen_id, pen_id.data(),
+                                    (size_t)pen_m * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                    cudaMemcpyAsync(g_dev_scratch.d_pen_add, pen_add.data(),
+                                    (size_t)pen_m * sizeof(float),
+                                    cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                    goto done_dist;
+                }
+                dev_apply_penalties_kernel<<<1, 256, 0, st>>>(
+                    g_dev_scratch.d_work, g_dev_scratch.d_pen_id,
+                    g_dev_scratch.d_pen_add, pen_m, cfg.rep_pen, rep_active ? 1 : 0);
+            }
+            src = g_dev_scratch.d_work;
+        }
+
+        const float inv_t = 1.0f / fmaxf(1e-3f, cfg.temp);
+        dev_pass1_stats_kernel<<<kDevSplits, kDevBlock, 0, st>>>(
+            src, vocab, inv_t, /*need_exp=*/1, g_dev_scratch.d_stats);
+        dev_combine_stats_kernel<<<1, 32, 0, st>>>(
+            g_dev_scratch.d_stats, /*need_exp=*/1,
+            &g_dev_scratch.d_cand->hdr, g_dev_scratch.d_cutoff);
+        dev_pass2_filter_kernel<<<kDevSplits, kDevBlock, 0, st>>>(
+            src, vocab, inv_t, g_dev_scratch.d_cutoff, g_dev_scratch.d_cand);
+
+        const int kFirstBatch = 512;
+        const size_t first_bytes = sizeof(CandHeader) + (size_t)kFirstBatch * sizeof(Cand);
+        if (cudaMemcpyAsync(g_dev_scratch.h_cand, g_dev_scratch.d_cand,
+                            first_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            goto done_dist;
+        }
+        const CandHeader hdr = g_dev_scratch.h_cand->hdr;
+        const int count = hdr.count;
+        if (count <= 0 || count > kMaxCand || !std::isfinite(hdr.xmax)) goto done_dist;
+        if (count > kFirstBatch) {
+            const size_t rem_bytes = (size_t)(count - kFirstBatch) * sizeof(Cand);
+            if (cudaMemcpyAsync(g_dev_scratch.h_cand->cand + kFirstBatch,
+                                g_dev_scratch.d_cand->cand + kFirstBatch,
+                                rem_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                goto done_dist;
+            }
+        }
+
+        Cand * cands = g_dev_scratch.h_cand->cand;
+        std::sort(cands, cands + count, [](const Cand & a, const Cand & b) {
+            if (a.logit != b.logit) return a.logit > b.logit;
+            return a.id < b.id;
+        });
+
+        thread_local std::vector<double> w;
+        w.resize((size_t)count);
+        double W_col = 0.0;
+        for (int i = 0; i < count; ++i) {
+            w[(size_t)i] = std::exp((double)cands[i].logit * (double)inv_t - (double)hdr.xmax);
+            W_col += w[(size_t)i];
+        }
+        const double Z_tot = std::max((double)hdr.Z, W_col);
+
+        int cut = -1;
+        double Z_cut = 0.0;
+        if (need_top_k && !need_top_p) {
+            if (count < cfg.top_k) goto done_dist;
+            cut = cfg.top_k;
+            for (int i = 0; i < cut; ++i) Z_cut += w[(size_t)i];
+        } else if (!need_top_k && need_top_p) {
+            const double target = (double)cfg.top_p * Z_tot;
+            if (W_col < target) goto done_dist;
+            double cum = 0.0;
+            cut = count;
+            for (int i = 0; i < count; ++i) {
+                cum += w[(size_t)i];
+                if (cum >= target) { cut = i + 1; break; }
+            }
+            Z_cut = cum;
+        } else {
+            if (count >= cfg.top_k) {
+                double Z_k = 0.0;
+                for (int i = 0; i < cfg.top_k; ++i) Z_k += w[(size_t)i];
+                const double target = (double)cfg.top_p * Z_k;
+                double cum = 0.0;
+                cut = cfg.top_k;
+                for (int i = 0; i < cfg.top_k; ++i) {
+                    cum += w[(size_t)i];
+                    if (cum >= target) { cut = i + 1; break; }
+                }
+                Z_cut = cum;
+            } else {
+                const double hi_t = (double)cfg.top_p * Z_tot;
+                const double lo_t = (double)cfg.top_p * W_col;
+                double cum = 0.0;
+                for (int i = 0; i < count; ++i) {
+                    const double prev_cum = cum;
+                    cum += w[(size_t)i];
+                    if (cum >= hi_t && (i == 0 || prev_cum < lo_t)) {
+                        cut = i + 1;
+                        Z_cut = cum;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cut > 0 && std::isfinite(Z_cut) && Z_cut > 0.0) {
+            out_dist.resize((size_t)cut);
+            const double inv_Z = 1.0 / Z_cut;
+            for (int i = 0; i < cut; ++i) {
+                out_dist[(size_t)i] = { static_cast<float>(w[(size_t)i] * inv_Z), cands[i].id };
+            }
+            ok = true;
+        }
+    }
+
+done_dist:
+    if (!ok) {
+        out_dist.clear();
+        cudaGetLastError();
+    }
+    if (dev != prev) cudaSetDevice(prev);
+    return ok;
 }
 
 void geometric_sampler_release_device(int device) {

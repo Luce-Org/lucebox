@@ -33,6 +33,7 @@
 #include "ggml-backend.h"
 
 #include "internal.h"
+#include "common/zero_entropy_spec.h"
 #include "cluster/cluster_config.h"
 #include "common/layer_split_utils.h"
 #include "common/lora.h"
@@ -641,6 +642,7 @@ struct DeepSeek4BackendConfig {
     int          max_ctx      = 0;     // 0 = auto from SWA + compression capacity
     int          expert_top_k         = 0;  // 0 = use all model-routed experts
     int          verify_expert_budget = 0;  // 0 = off; MoE-Spec verify expert cap
+    ZeSpecMode   spec_verify_mode     = ZeSpecMode::Off;
     bool         fused_decode = false; // single-graph GPU decode
     bool         fused_verify_f16_kv = false; // F16 KV in batched verifier attention
     bool         paged_attention = false;

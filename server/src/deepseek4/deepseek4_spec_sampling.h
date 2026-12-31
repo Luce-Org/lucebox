@@ -10,6 +10,7 @@
 #pragma once
 
 #include "common/sampler.h"
+#include "common/zero_entropy_spec.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -31,6 +32,7 @@ struct DSparkSpecSampling {
     SamplerCfg cfg;
     std::vector<int32_t> history;
     std::mt19937_64 * rng = nullptr;
+    ZeSpecMode spec_verify_mode = ZeSpecMode::Off;
 };
 
 // History a verify row's sampler reads: the tail of `history` that the
@@ -140,9 +142,29 @@ struct DSparkSampleStep {
 // test, one for the final draw.
 inline DSparkSampleStep dspark_spec_sample_accept(
         std::vector<std::vector<std::pair<float, int>>> & rows,
-        const int32_t * draft, int q, std::mt19937_64 & rng) {
-    std::uniform_real_distribution<double> unif(0.0, 1.0);
+        const int32_t * draft, int q, std::mt19937_64 & rng,
+        ZeSpecMode ze_mode = ZeSpecMode::Off) {
     DSparkSampleStep step;
+    if (ze_mode == ZeSpecMode::Monotone) {
+        const uint64_t step_seed = rng() | 1ULL;
+        for (int i = 0; i < q; i++) {
+            const auto & dist = rows[(size_t) i];
+            if (i == q - 1) {
+                step.bonus = ze_sample_distribution(dist, step_seed, static_cast<uint64_t>(i));
+                return step;
+            }
+            int32_t emitted = -1;
+            if (ze_mze_accept_candidate(draft[i + 1], dist, step_seed,
+                                        static_cast<uint64_t>(i), emitted)) {
+                step.accept++;
+                continue;
+            }
+            step.bonus = emitted;
+            return step;
+        }
+        return step;
+    }
+    std::uniform_real_distribution<double> unif(0.0, 1.0);
     for (int i = 0; i < q; i++) {
         auto & dist = rows[(size_t) i];
         if (i == q - 1) {                       // every candidate kept

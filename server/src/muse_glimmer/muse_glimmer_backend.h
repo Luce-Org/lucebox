@@ -29,6 +29,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "common/zero_entropy_spec.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -50,6 +51,7 @@ struct MuseGlimmerBackendConfig {
     ggml_type       cache_type_k = GGML_TYPE_COUNT;
     ggml_type       cache_type_v = GGML_TYPE_COUNT;
     bool            paged_attention = false;
+    ZeSpecMode      spec_verify_mode = ZeSpecMode::Off;
     int             max_concurrency = 1;
     int64_t         kv_pool_tokens = 0;
     size_t          kv_pool_reserve_bytes = 0;

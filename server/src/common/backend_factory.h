@@ -80,6 +80,7 @@ public:
         float ddtree_temp = 1.0f;
         bool ddtree_chain_seed = true;
         float ddtree_tau = std::numeric_limits<float>::infinity();
+        ZeSpecMode spec_verify_mode = ZeSpecMode::Off;
         int verify_width = 0;
         bool use_feature_mirror = false;
     };

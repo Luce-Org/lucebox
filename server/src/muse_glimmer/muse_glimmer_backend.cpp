@@ -29,6 +29,7 @@
 #include "common/cuda_graph_overrides.h"
 #include "common/gpu_runtime_compat.h"
 #include "common/sampled_verify.h"
+#include "common/zero_entropy_spec.h"
 #include "placement/skip_park_guard.h"
 #include "step_graph.h"
 
@@ -2598,6 +2599,9 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
 
     bool used_tree_any = false;
     int n_generated = 0, n_draft_steps = 0, n_accept_sum = 0, n_offered_sum = 0;
+    const ZeSpecMode ze_mode = cfg_.spec_verify_mode;
+    const bool ze_active = (ze_mode != ZeSpecMode::Off) && ze_spec_eligible(sampler_);
+    const uint64_t ze_seed = ze_active ? (sampler_rng_() | 1ULL) : 0ULL;
     auto t_dec0 = std::chrono::steady_clock::now();
     MuseLoopGuard guard;
     bool degenerate_stop = false;
@@ -2769,10 +2773,21 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
                         suffix_index_.sync(live_kv_tokens_);
                         suffix_ml = suffix_index_.lookup(live_kv_tokens_, last_tok, q_len - 1, suffix_chain);
                     }
+                    ZeDraftCtx ze_ctx;
+                    if (ze_active && ze_mode == ZeSpecMode::Exact) {
+                        ze_ctx.seed = ze_seed;
+                        ze_ctx.base_pos = static_cast<uint64_t>(committed);
+                        ze_ctx.beta = kZeDefaultBeta;
+                    }
+                    const float eff_tree_temp =
+                        (ze_active && tree_score_temp == 1.0f) ? sampler_.temp : tree_score_temp;
+                    const bool eff_chain_seed =
+                        (ze_active && ze_mode == ZeSpecMode::Exact) ? false : tree_chain_seed;
                     used_tree = dflash2_build_tree_device(
                         dflash2_selector_cache_, dw_, draft_backend_, w_.output, draft_kv_.hidden_states,
-                        q_len, last_tok, tree_budget_env, tree_chain_seed, tree_score_temp, draft_tree,
-                        nullptr, sel_scale, sel_cap, suffix_ml > 0 ? &suffix_chain : nullptr, suffix_ml);
+                        q_len, last_tok, tree_budget_env, eff_chain_seed, eff_tree_temp, draft_tree,
+                        nullptr, sel_scale, sel_cap, suffix_ml > 0 ? &suffix_chain : nullptr, suffix_ml,
+                        ze_ctx.active() ? &ze_ctx : nullptr);
                     used_selector = used_tree;
                     if (used_tree) used_tree_any = true;
                 }
@@ -2814,24 +2829,59 @@ bool MuseGlimmerBackend::do_spec_decode(int committed, int32_t last_tok,
         if (used_tree && sampled_mode) {
             if (!do_verify_tree_device_logits(draft_tok, draft_tree, committed)) return false;
             if (spec_debug) t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
-            std::vector<int32_t> verify_history = out_tokens;
-            verify_history.push_back(last_tok);
             std::vector<float> verify_row_buf;
-            int cur_node = 0;
-            tree_accepted.push_back(0);
-            int32_t stok = sample_verify_row(cur_node, sampler_, verify_history, sampler_rng_, verify_row_buf);
-            if (stok < 0) return false;
-            while (true) {
-                auto it = draft_tree.child_maps[(size_t)cur_node].find(stok);
-                if (it == draft_tree.child_maps[(size_t)cur_node].end()) break;
-                cur_node = it->second;
-                tree_accepted.push_back(cur_node);
-                verify_history.push_back(stok);
-                stok = sample_verify_row(cur_node, sampler_, verify_history, sampler_rng_, verify_row_buf);
-                if (stok < 0) break;
+            if (ze_active) {
+                const bool has_pen = ze_sampler_has_penalties(sampler_);
+                const std::vector<int32_t> empty_hist;
+                const float * d_base = nullptr;
+                void * stream = nullptr;
+                const int max_rows = last_step_graph_ ? last_step_graph_->n_tokens : 0;
+#ifdef LUCE_HAVE_GPU_SAMPLER
+                if (gpu_sampler_enabled() && !sampler_.constraint &&
+                    last_step_graph_ && last_step_graph_->logits && last_step_graph_->logits->data &&
+                    ggml_backend_is_cuda(backend_)) {
+                    d_base = static_cast<const float *>(last_step_graph_->logits->data);
+                    stream = ggml_backend_cuda_enter_stream(backend_);
+                }
+#endif
+                auto eval_row = [&](int node, const std::vector<int32_t> & hist,
+                                    std::vector<std::pair<float, int>> & dist) -> bool {
+                    return ze_eval_logits_row_dist(
+                        d_base, max_rows, stream, node, w_.n_vocab, sampler_, hist, has_pen,
+                        [&](int n) -> const float * {
+                            return read_verify_row(n, verify_row_buf) ? verify_row_buf.data() : nullptr;
+                        },
+                        dist);
+                };
+                ZeTreeVerifyResult ze_res;
+                const bool ze_ok = ze_verify_tree(
+                    ze_mode, draft_tree, last_tok, ze_seed, static_cast<uint64_t>(committed),
+                    has_pen ? out_tokens : empty_hist, has_pen, eval_row,
+                    [&](int32_t tok) { return tok == w_.eos_id || tok == w_.eot_id; },
+                    [&](int32_t, int) { return true; }, ze_res);
+                if (!ze_ok || ze_res.bonus_token < 0) return false;
+                tree_accepted = std::move(ze_res.accepted_nodes);
+                accept_n = (int)tree_accepted.size();
+                sampled_next_seed = ze_res.bonus_token;
+            } else {
+                std::vector<int32_t> verify_history = out_tokens;
+                verify_history.push_back(last_tok);
+                int cur_node = 0;
+                tree_accepted.push_back(0);
+                int32_t stok = sample_verify_row(cur_node, sampler_, verify_history, sampler_rng_, verify_row_buf);
+                if (stok < 0) return false;
+                while (true) {
+                    auto it = draft_tree.child_maps[(size_t)cur_node].find(stok);
+                    if (it == draft_tree.child_maps[(size_t)cur_node].end()) break;
+                    cur_node = it->second;
+                    tree_accepted.push_back(cur_node);
+                    verify_history.push_back(stok);
+                    stok = sample_verify_row(cur_node, sampler_, verify_history, sampler_rng_, verify_row_buf);
+                    if (stok < 0) break;
+                }
+                accept_n = (int)tree_accepted.size();
+                sampled_next_seed = stok;
             }
-            accept_n = (int)tree_accepted.size();
-            sampled_next_seed = stok;
         } else if (used_tree) {
             if (!do_verify_tree_argmax(draft_tok, draft_tree, committed, target_tok)) return false;
             if (spec_debug) t_verify_sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_verify0).count();
