@@ -94,6 +94,23 @@ EOF
   echo "[ok] installed and started lucebox-ci-gate.service for ${runner_unit}"
 }
 
+required_models() {
+  local with_serve=$1
+  printf '%s\n' "/opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf"
+  if [[ "$with_serve" == "1" ]]; then
+    printf '%s\n' \
+      "/opt/models/muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
+      "/opt/models/muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
+      "/opt/models/luceloop-26b-fast/LuceLoop-26B-Fast-IQ4_NL.gguf" \
+      "/opt/models/luceloop-26b-fast/mtp.safetensors" \
+      "/opt/models/luceqwen4-35b-fast/LuceQwen4-35B-Fast-IQ4_NL-00001-of-00002.gguf" \
+      "/opt/models/luceqwen4-35b-fast/LuceQwen4-35B-Fast-IQ4_NL-00002-of-00002.gguf" \
+      "/opt/models/nemochonk-nano-95b/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" \
+      "/opt/models/nemochonk-nano-95b/MTP/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" \
+      "/opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf"
+  fi
+}
+
 check_rocm_host() {
   local with_serve=$1
   [[ "$(uname -m)" == "x86_64" ]] || die "expected x86_64 host"
@@ -103,20 +120,53 @@ check_rocm_host() {
   grep -qF "gfx1201" <<<"$info" || die "gfx1201 (R9700) not found in rocminfo"
   grep -qF "gfx1151" <<<"$info" || die "gfx1151 (Strix Halo) not found in rocminfo"
 
-  local required=(
-    "/opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf"
-    "/opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf"
-  )
   if [[ "$with_serve" == "1" ]]; then
-    required+=(
-      "/opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-      "/opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf"
-    )
+    # Verify KFD GPU order and memory match the default serve profiles:
+    # gfx1201 >= 30 GiB as hip:0, gfx1151 in [64, 160) GiB as hip:1
+    # (>= 160 GiB selects ds41-r9700-gorgon instead of ds41-halo).
+    python3 - <<'EOF' || die "KFD GPU order or memory does not match serve-smoke profiles (gfx1201>=30GiB, 64<=gfx1151<160GiB)"
+import sys
+from pathlib import Path
+
+nodes = Path("/sys/class/kfd/kfd/topology/nodes")
+if not nodes.is_dir():
+    sys.exit(1)
+gpus = []
+for node in sorted(nodes.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 10**9):
+    pf = node / "properties"
+    if not pf.is_file():
+        continue
+    props = dict(line.split(" ", 1) for line in pf.read_text().splitlines() if " " in line)
+    ver = int(props.get("gfx_target_version", "0"))
+    if ver == 0:
+        continue
+    arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
+    mem_bytes = 0
+    mb = node / "mem_banks"
+    if mb.is_dir():
+        for bank in mb.iterdir():
+            bp = bank / "properties"
+            if bp.is_file():
+                bprops = dict(line.split(" ", 1) for line in bp.read_text().splitlines() if " " in line)
+                mem_bytes += int(bprops.get("size_in_bytes", "0"))
+    gpus.append((arch, mem_bytes // (1024 ** 3)))
+
+if (
+    len(gpus) < 2
+    or gpus[0][0] != "gfx1201"
+    or gpus[0][1] < 30
+    or gpus[1][0] != "gfx1151"
+    or not (64 <= gpus[1][1] < 160)
+):
+    print(f"detected KFD GPUs: {gpus}", file=sys.stderr)
+    sys.exit(1)
+EOF
   fi
+
   local m
-  for m in "${required[@]}"; do
+  while IFS= read -r m; do
     [[ -r "$m" ]] || die "required model missing or unreadable: $m"
-  done
+  done < <(required_models "$with_serve")
 }
 
 cmd_install_runner() {
@@ -171,16 +221,11 @@ cmd_install_runner() {
   done
 
   # Verify the isolated user can actually read the required models.
-  runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf \
-    || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-UD-IQ4_XS.gguf (check permissions)"
-  runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf \
-    || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-DSpark-draft-MXFP4-Q8.gguf (check permissions)"
-  if [[ "$with_serve" == "1" ]]; then
-    runuser -u "$RUNNER_USER" -- test -r /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
-      || die "${RUNNER_USER} cannot read /opt/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
-    runuser -u "$RUNNER_USER" -- test -r /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf \
-      || die "${RUNNER_USER} cannot read /opt/models/DeepSeek-V4.1-Flash-1214-Fast-ROCMFP2S-MIX10-IM1214.gguf"
-  fi
+  local m
+  while IFS= read -r m; do
+    runuser -u "$RUNNER_USER" -- test -r "$m" \
+      || die "${RUNNER_USER} cannot read ${m} (check permissions)"
+  done < <(required_models "$with_serve")
 
   local runner_dir="/home/${RUNNER_USER}/actions-runner"
   install -d -o "$RUNNER_USER" -g "$RUNNER_USER" -m 0750 "$runner_dir"

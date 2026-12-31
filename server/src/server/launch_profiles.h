@@ -17,6 +17,7 @@
 
 #include "common/kvflash_prefill_reselect.h"
 #include "placement/kfd_topology.h"
+#include "placement/placement_config.h"
 
 #include <nlohmann/json.hpp>
 
@@ -600,11 +601,91 @@ inline std::string dropped_profile_flag(const std::string & token) {
     return token.rfind("--no-", 0) == 0 && token.size() > 5 ? "--" + token.substr(5) : std::string();
 }
 
+// Whether two single-device placement strings resolve to the same GPU under
+// the compiled backend (e.g. `auto:0` and `hip:0` on a HIP build).
+inline bool same_placement_device(std::string_view a, std::string_view b) {
+    if (a == b) return true;
+    luce::common::DevicePlacement pa, pb;
+    if (!luce::common::parse_placement_device(std::string(a), pa) ||
+        !luce::common::parse_placement_device(std::string(b), pb)) {
+        return false;
+    }
+    const auto compiled = luce::common::compiled_placement_backend();
+    const auto ba = pa.backend == luce::common::PlacementBackend::Auto ? compiled : pa.backend;
+    const auto bb = pb.backend == luce::common::PlacementBackend::Auto ? compiled : pb.backend;
+    return ba == bb && pa.gpu == pb.gpu;
+}
+
+// Profile flags that only apply alongside a multi-GPU `--expert-device` split.
+inline bool is_expert_split_only_flag(std::string_view flag) {
+    return flag == "--peer-access" || flag == "--expert-placement" ||
+           flag == "--ds4-expert-placement" || flag == "--ds4-router-bias" ||
+           flag == "--ds4-protected-experts";
+}
+
+struct LaunchTargetOverride {
+    bool target_auto = false;
+    bool target_moved = false;
+    bool target_list = false;
+    bool caller_expert = false;
+};
+
+inline LaunchTargetOverride inspect_launch_target_override(
+    const LaunchProfile & profile,
+    const std::vector<std::string> & given) {
+    std::string_view profile_target;
+    for (const LaunchProfileFlag & entry : profile.flags) {
+        if (entry.flag == "--target-device") {
+            profile_target = entry.value;
+            break;
+        }
+    }
+    std::string_view given_target;
+    LaunchTargetOverride out;
+    for (size_t i = 0; i < given.size(); ++i) {
+        const std::string_view tok = given[i];
+        const std::string_view name = launch_flag_name(tok);
+        if (name == "--target-devices") {
+            out.target_list = true;
+        } else if (name == "--expert-device") {
+            out.caller_expert = true;
+        } else if (name == "--target-device") {
+            if (const size_t eq = tok.find('='); eq != std::string_view::npos) {
+                given_target = tok.substr(eq + 1);
+            } else if (i + 1 < given.size()) {
+                given_target = given[i + 1];
+            }
+        }
+    }
+    out.target_auto = (given_target == "auto");
+    out.target_moved =
+        !given_target.empty() && !out.target_auto &&
+        (profile_target.empty() || !same_placement_device(given_target, profile_target));
+    return out;
+}
+
+// True when an auto-applied default profile's multi-GPU split is dropped up
+// front because the caller pinned `--target-device` to a different GPU without
+// passing `--expert-device`. False for `--target-device auto`, which may still
+// pick ExpertParallel and relies on resolve_auto_target_device() to roll back
+// split flags and profile env defaults on single-GPU fallback.
+inline bool launch_profile_drops_auto_split(
+    const LaunchProfile & profile,
+    const std::vector<std::string> & given,
+    bool by_default) {
+    if (!by_default) return false;
+    const LaunchTargetOverride ov = inspect_launch_target_override(profile, given);
+    return ov.target_moved && !ov.caller_expert;
+}
+
 // Profile flags the command line has not already set or dropped, flattened
 // into argv tokens. `given` holds the tokens of the model block the profile
 // applies to; `dropped` the flags its --no-<flag> tokens leave out.
 // `by_default` is true for an auto-applied default profile, whose fixed
-// `--expert-device` / `--draft-device` yield to `--target-device auto`; an
+// `--expert-device` / `--draft-device` yield when the caller sets
+// `--target-device auto` (deferring split-flag rollback to
+// resolve_auto_target_device()) or pins a different resolved `--target-device`
+// (which also drops split-only flags unless `--expert-device` was given); an
 // explicit `--profile` keeps its qualified multi-GPU `--expert-device`.
 inline std::vector<std::string> launch_profile_args(
     const LaunchProfile & profile,
@@ -620,23 +701,15 @@ inline std::vector<std::string> launch_profile_args(
     };
     const bool local_drafter = has("--draft") && !has("--draft-ipc-bin");
     const bool multi_gpu_profile = profile_is_multi_gpu(profile);
-    bool target_auto = false;
-    bool target_list = false;
-    for (size_t i = 0; i < given.size(); ++i) {
-        const std::string_view tok = given[i];
-        const std::string_view name = launch_flag_name(tok);
-        if (name == "--target-devices") {
-            target_list = true;
-        } else if (tok == "--target-device=auto" ||
-                   (tok == "--target-device" && i + 1 < given.size() && given[i + 1] == "auto")) {
-            target_auto = true;
-        }
-    }
+    const LaunchTargetOverride ov = inspect_launch_target_override(profile, given);
+    const bool drop_auto_expert = by_default && (ov.target_auto || ov.target_moved);
+    const bool drop_moved_split = by_default && ov.target_moved && !ov.caller_expert;
     std::vector<std::string> out;
     for (const LaunchProfileFlag & entry : profile.flags) {
         if (entry.flag == "--draft-block-size" && !local_drafter) continue;
-        if (entry.flag == "--expert-device" && (target_list || (target_auto && by_default))) continue;
-        if (entry.flag == "--draft-device" && target_auto && (by_default || !multi_gpu_profile)) continue;
+        if (entry.flag == "--expert-device" && (ov.target_list || drop_auto_expert)) continue;
+        if (drop_moved_split && is_expert_split_only_flag(entry.flag)) continue;
+        if (entry.flag == "--draft-device" && ((ov.target_auto && !multi_gpu_profile) || drop_auto_expert)) continue;
         bool explicit_flag = std::any_of(dropped.begin(), dropped.end(),
             [&](const std::string & flag) { return launch_flags_overlap(flag, entry.flag); });
         for (const std::string & token : given) {

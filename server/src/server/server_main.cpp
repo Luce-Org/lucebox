@@ -3504,6 +3504,10 @@ static bool expand_launch_profile(std::vector<char *> & block,
     const std::vector<std::string> given(kept.begin() + 1, kept.end());
     const std::vector<std::string> args =
         luce::server::launch_profile_args(*profile, given, dropped, by_default);
+    if (by_default && luce::server::profile_is_multi_gpu(*profile) &&
+        luce::server::launch_profile_drops_auto_split(*profile, given, by_default)) {
+        profile->env.clear();
+    }
     std::vector<char *> expanded(kept.begin(), kept.end());
     const size_t insert_at = has_model ? 2 : 1;
     std::vector<char *> inserted;

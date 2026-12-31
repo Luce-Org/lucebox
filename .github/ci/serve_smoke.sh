@@ -79,7 +79,7 @@ fi
 
 ask() {
   curl -sf -m 300 "$url/v1/chat/completions" -H 'Content-Type: application/json' -d '{
-    "model": "'"$name"'", "max_tokens": 128, "temperature": 0, "reasoning_effort": "none",
+    "model": "'"$name"'", "max_tokens": 512, "temperature": 0, "reasoning_effort": "none",
     "messages": [{"role": "user", "content": "Count from 1 to 30, separated by commas. Reply with the numbers only."}]}'
 }
 
@@ -87,6 +87,7 @@ replies=${RUNNER_TEMP:-/tmp}/serve_smoke_$name.replies
 rm -rf "$replies" && mkdir -p "$replies"
 ask > "$replies/alone.json" || { echo "::error::the first request failed"; exit 1; }
 status=$(curl -sf -m 5 "$url/status/json")
+props=$(curl -sf -m 5 "$url/props")
 if (( at_once > 1 )); then
   # Only the requests: a bare wait would also wait for luce_server. One that fails
   # leaves its reply empty, which the check below reports.
@@ -95,18 +96,24 @@ if (( at_once > 1 )); then
   for request in "${asking[@]}"; do wait "$request" || true; done
 fi
 
-python3 - "$replies" "$status" "$at_once" <<'EOF'
+python3 - "$replies" "$status" "$props" "$at_once" <<'EOF'
 import json
 import re
 import sys
 from pathlib import Path
 
-replies, status, at_once = Path(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3])
+replies = Path(sys.argv[1])
+status = json.loads(sys.argv[2])
+props = json.loads(sys.argv[3])
+at_once = int(sys.argv[4])
 
 
-def answer(path):
+def parse_reply(path):
     text = path.read_text()
-    return (json.loads(text)["choices"][0]["message"].get("content") or "") if text else ""
+    if not text:
+        return "", None
+    choice = json.loads(text)["choices"][0]
+    return choice["message"].get("content") or "", choice.get("finish_reason")
 
 
 def counts_to_30(text):
@@ -115,22 +122,27 @@ def counts_to_30(text):
 
 
 problems = []
-alone = answer(replies / "alone.json")
+alone, alone_finish = parse_reply(replies / "alone.json")
 served = status["perf_history"][-1]
-print(f"alone: {alone!r}, decode {served['decode_tok_s']:.1f} tok/s, "
+print(f"alone: {alone!r}, finish={alone_finish}, decode {served['decode_tok_s']:.1f} tok/s, "
       f"drafter {'on' if served.get('spec_decode') else 'off'}, accepted {served.get('accept_rate', 0):.0%}")
 if not counts_to_30(alone):
     problems.append("the answer does not count to 30")
+if alone_finish != "stop":
+    problems.append(f"alone finished with {alone_finish!r} instead of 'stop'")
 if not served.get("spec_decode"):
     problems.append("the drafter did not decode the answer")
 elif not served.get("accept_rate"):
     problems.append("the drafter drafted, but no draft was accepted")
 if at_once > 1:
-    together = [answer(path) for path in sorted(replies.glob("together-*.json"))]
-    counted = sum(counts_to_30(text) for text in together)
-    print(f"{at_once} at once: {counted} of {at_once} counted to 30")
+    slots = (props.get("load") or {}).get("slots")
+    if not isinstance(slots, int) or slots < at_once:
+        problems.append(f"server configured {slots!r} slot(s), expected at least {at_once}")
+    together = [parse_reply(path) for path in sorted(replies.glob("together-*.json"))]
+    counted = sum(counts_to_30(text) and finish == "stop" for text, finish in together)
+    print(f"{at_once} at once (slots={slots}): {counted} of {at_once} counted to 30 with finish=stop")
     if counted != at_once:
-        problems.append(f"{at_once - counted} of {at_once} requests at once did not count to 30")
+        problems.append(f"{at_once - counted} of {at_once} requests at once did not count to 30 cleanly")
 for problem in problems:
     print(f"::error::{problem}")
 sys.exit(1 if problems else 0)
