@@ -609,12 +609,27 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     parallel.max_concurrency = 3;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
 
-    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models.
+    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models;
+    // KVFlash 4.0 Halo raises the ceiling to LUCE_HALO_MAX_CONCURRENCY (32)
+    // for qwen35 and muse_glimmer only.
     parallel.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
     parallel.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda)
               .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
+    {
+        BackendArgs halo = paged;
+        halo.kvflash_halo = true;
+        halo.max_concurrency = LUCE_HALO_MAX_CONCURRENCY;
+        CHECK(gate_result(halo, "qwen35", PlacementBackend::Hip).empty());
+        CHECK(gate_result(halo, "muse_glimmer", PlacementBackend::Hip).empty());
+        halo.max_concurrency = LUCE_HALO_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(halo, "qwen35", PlacementBackend::Hip)
+                  .find("at most " + std::to_string(LUCE_HALO_MAX_CONCURRENCY)) != std::string::npos);
+        halo.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(halo, "qwen4exp", PlacementBackend::Hip)
+                  .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
+    }
 
     // PFlash runs beside paged decode only in concurrent dense Qwen3.5
     // serving; single-request paged serving still rejects it.

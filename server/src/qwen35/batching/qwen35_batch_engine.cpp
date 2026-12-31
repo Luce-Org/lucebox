@@ -233,7 +233,7 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         }
     }
 
-    if (fixed_chain_ready_ && n_slots <= 10 && fixed_chain_.width == 8) {
+    if (fixed_chain_ready_ && n_slots <= LUCE_HALO_MAX_CONCURRENCY && fixed_chain_.width == 8) {
         bool draft_states_ready = true;
         for (int slot = 0; slot < n_slots; ++slot) {
             draft_states_ready =

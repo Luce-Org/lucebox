@@ -201,6 +201,8 @@ typedef struct HaloStepHeader {
     const int32_t *                 row_slot_ids;
     const int32_t *                 slot_chunk_offsets;
     const int32_t *                 slot_chunk_counts;
+    const int32_t *                 slot_chunk_ids;
+    int32_t                         total_slot_chunks;
 
     HaloPackedQ * packed_q;
     int32_t     * zoom_idx;
@@ -250,7 +252,7 @@ static_assert(sizeof(DcBox16_128) == 136 && alignof(DcBox16_128) == 2, "DcBox16_
 static_assert(sizeof(DcBoxChunkPlane128) == 688 && alignof(DcBoxChunkPlane128) == 2 &&
               offsetof(DcBoxChunkPlane128, mean_v) == 544, "DcBoxChunkPlane128 ABI mismatch");
 static_assert(sizeof(HaloPackedQ) == 288 && alignof(HaloPackedQ) == 4, "HaloPackedQ ABI mismatch");
-static_assert(sizeof(void *) != 8 || (sizeof(HaloStepHeader) == 200 && alignof(HaloStepHeader) == 8),
+static_assert(sizeof(void *) != 8 || (sizeof(HaloStepHeader) == 216 && alignof(HaloStepHeader) == 8),
               "HaloStepHeader ABI mismatch");
 #endif
 GGML_BACKEND_API int ggml_backend_cuda_halo_device(void);

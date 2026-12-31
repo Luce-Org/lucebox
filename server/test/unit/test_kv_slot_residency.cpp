@@ -29,7 +29,7 @@ static_assert(sizeof(HaloQ8Block) == 34 && alignof(HaloQ8Block) == 2 && offsetof
 static_assert(sizeof(DcBox16) == 272 && alignof(DcBox16) == 2 && offsetof(DcBox16, min_max) == 16);
 static_assert(sizeof(DcBoxChunkPlane) == 1360 && alignof(DcBoxChunkPlane) == 2 && offsetof(DcBoxChunkPlane, mean_v) == 1088);
 static_assert(sizeof(HaloPackedQ) == 288 && alignof(HaloPackedQ) == 4 && offsetof(HaloPackedQ, d_log2) == 256);
-static_assert(sizeof(void *) != 8 || (sizeof(HaloStepHeader) == 200 && alignof(HaloStepHeader) == 8));
+static_assert(sizeof(void *) != 8 || (sizeof(HaloStepHeader) == 216 && alignof(HaloStepHeader) == 8));
 
 namespace {
 struct KvSlotResidencyFixture {};
@@ -2605,5 +2605,54 @@ TEST_CASE(KvSlotResidencyFixture, test_kvflash4_failed_drain_quarantine_and_scop
     ggml_build_forward_expand(g_bad_kv, n1_kv);
     TEST_ASSERT(infer_halo_n_heads_and_layers(g_bad_kv, full_k, 8, 2, present, expected) == 0);
     ggml_free(cctx);
+}
+
+TEST_CASE(KvSlotResidencyFixture, test_kvflash4_shared_prefix_chunk_dedup) {
+    uint8_t raw_a = 1, raw_b = 2, raw_c = 3, raw_d = 4;
+    uint8_t dc_a = 11, dc_b = 12, dc_c = 13, dc_d = 14;
+    // Two cold slots share prefix chunks (a, b) and diverge on (c vs d).
+    std::vector<int> cold_slots = {0, 1};
+    std::vector<std::pair<int32_t, int32_t>> ranges = {{0, 3}, {3, 3}};
+    std::vector<const uint8_t *> all_raw = {&raw_a, &raw_b, &raw_c, &raw_a, &raw_b, &raw_d};
+    std::vector<const void *> all_dc = {&dc_a, &dc_b, &dc_c, &dc_a, &dc_b, &dc_d};
+    std::vector<const uint8_t *> out_raw;
+    std::vector<const void *> out_dc;
+    std::vector<int32_t> slot_chunk_ids;
+    halo_dedup_slot_chunks(cold_slots, ranges, all_raw, all_dc, out_raw, out_dc, slot_chunk_ids);
+    TEST_ASSERT(out_raw.size() == 4 && out_dc.size() == 4);
+    TEST_ASSERT(slot_chunk_ids.size() == 6);
+    TEST_ASSERT(out_raw.size() < slot_chunk_ids.size());
+    for (int j = 0; j < 6; ++j) {
+        const int32_t uid = slot_chunk_ids[(size_t)j];
+        TEST_ASSERT(uid >= 0 && uid < (int32_t)out_raw.size());
+        TEST_ASSERT(out_raw[(size_t)uid] == all_raw[(size_t)j]);
+        TEST_ASSERT(out_dc[(size_t)uid] == all_dc[(size_t)j]);
+    }
+    TEST_ASSERT(slot_chunk_ids[0] == slot_chunk_ids[3]);
+    TEST_ASSERT(slot_chunk_ids[1] == slot_chunk_ids[4]);
+    TEST_ASSERT(slot_chunk_ids[2] != slot_chunk_ids[5]);
+
+    // Zero sharing keeps identity layout with empty slot_chunk_ids.
+    std::vector<const uint8_t *> dis_raw = {&raw_a, &raw_b, &raw_c, &raw_d};
+    std::vector<const void *> dis_dc = {&dc_a, &dc_b, &dc_c, &dc_d};
+    std::vector<std::pair<int32_t, int32_t>> dis_ranges = {{0, 2}, {2, 2}};
+    halo_dedup_slot_chunks(cold_slots, dis_ranges, dis_raw, dis_dc, out_raw, out_dc, slot_chunk_ids);
+    TEST_ASSERT(out_raw.size() == 4 && out_dc.size() == 4 && slot_chunk_ids.empty());
+    // Same non-null raw pointer with distinct DC-Box pointer collapses (restore_snapshot case).
+    std::vector<const uint8_t *> same_raw = {&raw_a, &raw_a};
+    std::vector<const void *> diff_dc = {&dc_a, &dc_b};
+    std::vector<std::pair<int32_t, int32_t>> s_ranges = {{0, 1}, {1, 1}};
+    halo_dedup_slot_chunks(cold_slots, s_ranges, same_raw, diff_dc, out_raw, out_dc, slot_chunk_ids);
+    TEST_ASSERT(out_raw.size() == 1 && out_dc.size() == 1 &&
+                slot_chunk_ids.size() == 2 && slot_chunk_ids[0] == 0 && slot_chunk_ids[1] == 0);
+    // Null raw pointers with distinct DC-Box pointers must NOT collapse.
+    std::vector<const uint8_t *> null_raw = {nullptr, nullptr};
+    halo_dedup_slot_chunks(cold_slots, s_ranges, null_raw, diff_dc, out_raw, out_dc, slot_chunk_ids);
+    TEST_ASSERT(out_raw.size() == 2 && slot_chunk_ids.empty());
+    // Single cold slot skips dedup and swaps cleanly.
+    std::vector<const uint8_t *> one_raw = {&raw_a, &raw_b};
+    std::vector<const void *> one_dc = {&dc_a, &dc_b};
+    halo_dedup_slot_chunks({0}, {{0, 2}}, one_raw, one_dc, out_raw, out_dc, slot_chunk_ids);
+    TEST_ASSERT(out_raw.size() == 2 && slot_chunk_ids.empty());
 }
 #endif

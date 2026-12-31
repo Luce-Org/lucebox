@@ -209,8 +209,11 @@ static int64_t concurrent_fixed_cache_bytes(
     const int64_t recurrent =
         state_per_layer * n_delta * (int64_t)n_slots;
     // Must match the target ring allocated in create_target_cache_partial.
-    const int64_t target_feat_cap = luce::common::dflash_feature_ring_cap(
+    int64_t target_feat_cap = luce::common::dflash_feature_ring_cap(
         max_ctx, has_drafter && w.is_moe);
+    if (fixed_chain && n_slots > LUCE_MAX_CONCURRENCY) {
+        target_feat_cap = std::min<int64_t>(target_feat_cap, 512);
+    }
     const int64_t target_feat =
         (int64_t)w.n_capture_layers * w.n_embd *
         (fixed_chain ? target_feat_cap * n_slots + 1 : target_feat_cap) *
@@ -705,8 +708,11 @@ bool Qwen35Backend::init() {
     // The deep feature history is a qwen35moe-specific fix. Dense Qwen 27B
     // does not exhibit the history cliff and pays a large VRAM/latency tax for
     // it, so preserve its established 4K ring.
-    const int target_feat_cap = luce::common::dflash_feature_ring_cap(
+    int target_feat_cap = luce::common::dflash_feature_ring_cap(
         cfg_.device.max_ctx, cfg_.draft_path && w_.is_moe);
+    if (fixed_chain.enabled && n_slots > LUCE_MAX_CONCURRENCY) {
+        target_feat_cap = std::min(target_feat_cap, 512);
+    }
     if (!create_target_cache(w_, cfg_.device.max_ctx, max_verify_tokens, target_backend_, cache_,
                              /*prefill_only=*/true, ctx_alloc,
                              cfg_.paged_attention, n_slots,

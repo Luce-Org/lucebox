@@ -211,7 +211,8 @@ __global__ void halo_bulk_score_kernel(
     const HaloPackedQ * __restrict__ packed_q, const HaloUnpackedChunk<D> * __restrict__ dense_dcbox,
     int total_chunks, const int32_t * __restrict__ row_slot_ids, const int32_t * __restrict__ slot_offsets,
     const int32_t * __restrict__ slot_counts, int n_bulk, int n_slots, int n_kv_heads, int gqa, int chunk_cap, int lyr, int row_cap,
-    float * __restrict__ bulk_scores, float * __restrict__ bulk_zcold, uint32_t * __restrict__ bulk_qbad
+    float * __restrict__ bulk_scores, float * __restrict__ bulk_zcold, uint32_t * __restrict__ bulk_qbad,
+    const int32_t * __restrict__ slot_chunk_ids = nullptr
 ) {
     constexpr int N_BLK = D / QK8_0, N_W = D / 4;
     using i32x4 = int32_t __attribute__((ext_vector_type(4))); using i32x8 = int32_t __attribute__((ext_vector_type(8)));
@@ -241,13 +242,15 @@ __global__ void halo_bulk_score_kernel(
         for (int w = u; w < tile_n; ++w) if (s_slot[w] == cur_slot) { row_mask |= (1u << w); seen |= (1u << w); }
         const int cnt = (cur_slot >= 0 && cur_slot < n_slots) ? slot_counts[cur_slot] : 0, off = (cur_slot >= 0 && cur_slot < n_slots) ? slot_offsets[cur_slot] : 0;
         if (cnt <= 0) continue;
-        const HaloUnpackedChunk<D> * base_dc = dense_dcbox + (size_t)hkv * total_chunks + off;
+        const HaloUnpackedChunk<D> * base_dc = dense_dcbox + (size_t)hkv * total_chunks;
         for (int k0 = 0; k0 < cnt; k0 += 16) {
             const int pn = min(16, cnt - k0);
 #if defined(RDNA3)
             const int p_chunk = wave * 4 + (col >> 2), box_b = col & 3; const bool active_box = (p_chunk < pn);
             if (wave * 4 < pn) {
-                const HaloUnpackedChunk<D> * cp = base_dc + k0 + (active_box ? p_chunk : 0); float fm[8]{}, fh[8]{}, vb[8]{};
+                const int rel_k = k0 + (active_box ? p_chunk : 0);
+                const int uid = slot_chunk_ids ? slot_chunk_ids[off + rel_k] : (off + rel_k);
+                const HaloUnpackedChunk<D> * cp = base_dc + uid; float fm[8]{}, fh[8]{}, vb[8]{};
                 #pragma unroll 1
                 for (int blk = 0; blk < N_BLK; ++blk) {
                     i32x8 acc_s = {0}, acc_d = {0}, acc_ql = {0}, acc_qh = {0};
@@ -274,7 +277,8 @@ __global__ void halo_bulk_score_kernel(
 #else
             const int r = tid >> 3;
             if (r < tile_n && ((row_mask >> r) & 1u)) for (int p = tid & 7; p < pn; p += 8) {
-                const HaloUnpackedChunk<D> * cp = base_dc + k0 + p; float lbb[4], mb = -FLT_MAX, wb = 0.0f;
+                const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p);
+                const HaloUnpackedChunk<D> * cp = base_dc + uid; float lbb[4], mb = -FLT_MAX, wb = 0.0f;
                 #pragma unroll 1
                 for (int b = 0; b < 4; ++b) {
                     float fm = 0.0f, fh = 0.0f, vb = 0.0f;
@@ -292,10 +296,11 @@ __global__ void halo_bulk_score_kernel(
             __syncthreads();
             if (tid < 16 && ((row_mask >> tid) & 1u)) {
                 const int r = tid;
-                const size_t sc_row = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)(off + k0);
+                const size_t sc_row = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)k0;
                 float mo = s_mbg[r], lo = s_lbg[r]; bool bad_r = (s_bad[r] != 0u);
                 for (int p = 0; p < pn; ++p) {
-                    const bool ok_p = !bad_r && !base_dc[k0 + p].bad && isfinite(s_mb[r][p]) && isfinite(s_wb[r][p]) && (s_wb[r][p] > 0.0f);
+                    const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p);
+                    const bool ok_p = !bad_r && !base_dc[uid].bad && isfinite(s_mb[r][p]) && isfinite(s_wb[r][p]) && (s_wb[r][p] > 0.0f);
                     const float lc = ok_p ? (s_mb[r][p] + log2f(s_wb[r][p])) : NAN;
                     bulk_scores[sc_row + (size_t)p] = lc;
                     if (!isfinite(lc)) { bad_r = true; continue; }
@@ -327,7 +332,8 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
     int n_bulk, int n_slots, int n_kv_heads, int gqa, int chunk_cap, int lyr, int row_cap,
     int32_t * __restrict__ zoom_idx, int32_t * __restrict__ zoom_cnt,
     ggml_fp16_t * __restrict__ bg_acc, float2 * __restrict__ bg_meta,
-    float * __restrict__ residual_ub, uint32_t * __restrict__ status, uint32_t * __restrict__ any_zoom, uint32_t * __restrict__ error
+    float * __restrict__ residual_ub, uint32_t * __restrict__ status, uint32_t * __restrict__ any_zoom, uint32_t * __restrict__ error,
+    const int32_t * __restrict__ slot_chunk_ids = nullptr
 ) {
     constexpr int VT = D / 64, D_WAVE = D / 4;
     using f16x16 = _Float16 __attribute__((ext_vector_type(16))); using f32x8 = float __attribute__((ext_vector_type(8)));
@@ -384,8 +390,9 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
             if (tid >= carry) {
                 const int k = base + (tid - carry); BulkTopItem it{-FLT_MAX, -1};
                 if (k < cnt) {
-                    if (u_dc[(size_t)hkv * total_chunks + off + k].bad) atomicOr(&s_slot_bad, 1u);
-                    const bool mapped = (chunk_ptrs[off + k] != nullptr);
+                    const int uid = slot_chunk_ids ? slot_chunk_ids[off + k] : (off + k);
+                    if (u_dc[(size_t)hkv * total_chunks + uid].bad) atomicOr(&s_slot_bad, 1u);
+                    const bool mapped = (chunk_ptrs[uid] != nullptr);
                     if (mapped) ++my_mapped;
                     float gs = -FLT_MAX; bool bad_k = false;
                     #pragma unroll 1
@@ -395,7 +402,7 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
                         #pragma unroll
                         for (int g = 0; g < G; ++g) {
                             if (s_row_bad[r][g]) continue;
-                            const float lc = bulk_scores[(sc_r + g) * (size_t)chunk_cap + (size_t)(off + k)];
+                            const float lc = bulk_scores[(sc_r + g) * (size_t)chunk_cap + (size_t)k];
                             if (!isfinite(lc)) bad_k = true;
                             else if (mapped) gs = fmaxf(gs, (s_zcold[r][g] > HALO_NEG_SENTINEL) ? (lc - s_zcold[r][g]) : 0.0f);
                         }
@@ -443,14 +450,14 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
             if (tid < 16) { s_m[tid] = -FLT_MAX; s_l[tid] = 0.0f; s_rescale[tid] = 1.0f; }
             f32x8 bg_v[VT] = {};
             __syncthreads();
-            const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks + off;
+            const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks;
             for (int k0 = 0; k0 < cnt; k0 += 16) {
                 const int pn = min(16, cnt - k0);
                 if (tid < 16) {
                     const int r = tid;
                     if (!(row_mask & (1u << r)) || s_row_bad[r][g] || s_slot_bad) { s_rescale[r] = 1.0f; for (int p = 0; p < 16; ++p) s_w16[r][p] = (_Float16)0.0f; }
                     else {
-                        const size_t sc_r = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)(off + k0);
+                        const size_t sc_r = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)k0;
                         float mo = s_m[r], mn = mo; bool any_bg = false, bad_r = false;
                         for (int p = 0; p < pn; ++p) {
                             if (in_zoom(k0 + p)) continue;
@@ -481,12 +488,15 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
                     for (int k = 0; k < 8; ++k) bg_v[vt][k] *= s_rescale[hi + k * 2];
                     const int d_col = wave * D_WAVE + vt * 16 + col; f16x16 b_v;
                     #pragma unroll
-                    for (int p = 0; p < 16; ++p) b_v[p] = (p < pn) ? (_Float16)base_dc[k0 + p].mv[d_col] : (_Float16)0.0f;
+                    for (int p = 0; p < 16; ++p) {
+                        const int uid = (p < pn) ? (slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p)) : 0;
+                        b_v[p] = (p < pn) ? (_Float16)base_dc[uid].mv[d_col] : (_Float16)0.0f;
+                    }
                     bg_v[vt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_w, b_v, bg_v[vt]);
                 }
 #else
                 #pragma unroll 1
-                for (int vt = 0; vt < VT; ++vt) { const int d_col = wave * D_WAVE + vt * 16 + col; for (int k = 0; k < 8; ++k) { const int r = hi + k * 2; float acc = bg_v[vt][k] * s_rescale[r]; for (int p = 0; p < pn; ++p) acc = fmaf((float)s_w16[r][p], __half2float(base_dc[k0 + p].mv[d_col]), acc); bg_v[vt][k] = acc; } }
+                for (int vt = 0; vt < VT; ++vt) { const int d_col = wave * D_WAVE + vt * 16 + col; for (int k = 0; k < 8; ++k) { const int r = hi + k * 2; float acc = bg_v[vt][k] * s_rescale[r]; for (int p = 0; p < pn; ++p) { const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p); acc = fmaf((float)s_w16[r][p], __half2float(base_dc[uid].mv[d_col]), acc); } bg_v[vt][k] = acc; } }
 #endif
                 __syncthreads();
             }
@@ -521,7 +531,8 @@ __global__ __launch_bounds__(128, 2) void halo_bulk_select_bg_kernel(
                 }
             }
             if (!s_slot_bad && tid < kept) {
-                const int fid = off + s_top_ids[tid];
+                const int lid = s_top_ids[tid];
+                const int fid = slot_chunk_ids ? slot_chunk_ids[off + lid] : (off + lid);
                 for (int r = 0; r < tile_n; ++r) if ((row_mask & (1u << r)) && !s_row_bad[r][g]) {
                     zoom_idx[(((size_t)lyr * row_cap + r0 + r) * n_heads + hq) * HALO_HEAP_CAP + tid] = fid;
                 }
@@ -760,7 +771,8 @@ __global__ void halo_score_dcbox_kernel(
     const HaloPackedQ * __restrict__ packed_q, const HaloUnpackedChunk<D> * __restrict__ u_dc,
     int total_chunks, const int32_t * __restrict__ row_slot_ids, const int32_t * __restrict__ slot_offsets,
     const int32_t * __restrict__ slot_counts, int n_exact, int row_off, int n_slots, int n_kv_heads, int gqa,
-    int chunk_cap, int lyr, int row_cap, float2 * __restrict__ score_buf, uint32_t * __restrict__ error
+    int chunk_cap, int lyr, int row_cap, float2 * __restrict__ score_buf, uint32_t * __restrict__ error,
+    const int32_t * __restrict__ slot_chunk_ids = nullptr
 ) {
     constexpr int N_BLK = D / QK8_0, N_W = D / 4;
     using i32x4 = int32_t __attribute__((ext_vector_type(4))); using i32x8 = int32_t __attribute__((ext_vector_type(8)));
@@ -790,11 +802,13 @@ __global__ void halo_score_dcbox_kernel(
         const int cnt = (cur_slot >= 0 && cur_slot < n_slots) ? slot_counts[cur_slot] : 0, off = (cur_slot >= 0 && cur_slot < n_slots) ? slot_offsets[cur_slot] : 0;
         if (k0 >= cnt) continue;
         const int pn = min(16, cnt - k0);
-        const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks + off + k0;
+        const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks;
 #if defined(RDNA3)
         const int p_chunk = wave * 4 + (col >> 2), box_b = col & 3; const bool active_box = (p_chunk < pn);
         if (wave * 4 < pn) {
-            const HaloUnpackedChunk<D> * cp = base_dc + (active_box ? p_chunk : 0); float f_hi[8]{}, f_lo[8]{}, f_abs[8]{}, vb[8]{};
+            const int rel_k = k0 + (active_box ? p_chunk : 0);
+            const int uid = slot_chunk_ids ? slot_chunk_ids[off + rel_k] : (off + rel_k);
+            const HaloUnpackedChunk<D> * cp = base_dc + uid; float f_hi[8]{}, f_lo[8]{}, f_abs[8]{}, vb[8]{};
             #pragma unroll 1
             for (int blk = 0; blk < N_BLK; ++blk) {
                 i32x8 acc_s = {0}, acc_d = {0}, acc_a = {0}, acc_ql = {0}, acc_qh = {0};
@@ -820,7 +834,7 @@ __global__ void halo_score_dcbox_kernel(
                 float ml = fmaxf(lhat_b, __shfl_xor(lhat_b, 1, 32)); ml = fmaxf(ml, __shfl_xor(ml, 2, 32));
                 float wl = active_box ? exp2f(lhat_b - ml) : 0.0f; wl += __shfl_xor(wl, 1, 32); wl += __shfl_xor(wl, 2, 32);
                 if (box_b == 0 && active_box && r_loc < tile_n && ((row_mask >> r_loc) & 1u)) {
-                    const size_t sc_idx = ((size_t)(r0 + r_loc) * n_heads + hq) * (size_t)chunk_cap + (size_t)(off + k0 + p_chunk);
+                    const size_t sc_idx = ((size_t)(r0 + r_loc) * n_heads + hq) * (size_t)chunk_cap + (size_t)(k0 + p_chunk);
                     const float b_up = halo_up_f32(4.0f + u_all), l_c = ml + log2f(wl);
                     if (cp->bad || s_qbad[r_loc] || !isfinite(b_up) || !isfinite(l_c)) { atomicOr(error, GGML_HALO_STATUS_ERROR); score_buf[sc_idx] = make_float2(NAN, NAN); }
                     else score_buf[sc_idx] = make_float2(l_c, b_up);
@@ -830,7 +844,8 @@ __global__ void halo_score_dcbox_kernel(
 #else
         const int r = tid >> 3;
         if (r < tile_n && ((row_mask >> r) & 1u)) for (int p = tid & 7; p < pn; p += 8) {
-            const HaloUnpackedChunk<D> * cp = base_dc + p; float u_b[4], lh[4], ml = -FLT_MAX, wl = 0.0f;
+            const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p);
+            const HaloUnpackedChunk<D> * cp = base_dc + uid; float u_b[4], lh[4], ml = -FLT_MAX, wl = 0.0f;
             #pragma unroll 1
             for (int b = 0; b < 4; ++b) {
                 float f_hi = 0.0f, f_lo = 0.0f, f_abs = 0.0f, vb = 0.0f;
@@ -844,7 +859,7 @@ __global__ void halo_score_dcbox_kernel(
             }
             for (int b = 0; b < 4; ++b) wl += exp2f(lh[b] - ml);
             const float b_up = halo_up_f32(4.0f + halo_lse2_up_pair(halo_lse2_up_pair(u_b[0], u_b[1]), halo_lse2_up_pair(u_b[2], u_b[3]))), l_c = ml + log2f(wl);
-            const size_t sc_idx = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)(off + k0 + p);
+            const size_t sc_idx = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)(k0 + p);
             if (cp->bad || s_qbad[r] || !isfinite(b_up) || !isfinite(l_c)) { atomicOr(error, GGML_HALO_STATUS_ERROR); score_buf[sc_idx] = make_float2(NAN, NAN); }
             else score_buf[sc_idx] = make_float2(l_c, b_up);
         }
@@ -860,7 +875,8 @@ __global__ void halo_select_bg_kernel(
     const int32_t * __restrict__ slot_offsets, const int32_t * __restrict__ slot_counts,
     int n_exact, int row_off, int n_slots, int n_kv_heads, int gqa, int chunk_cap, int lyr, int row_cap, float eps,
     int32_t * __restrict__ zoom_idx, int32_t * __restrict__ zoom_cnt, float * __restrict__ residual_ub,
-    uint32_t * __restrict__ status, uint32_t * __restrict__ any_zoom, uint32_t * __restrict__ error
+    uint32_t * __restrict__ status, uint32_t * __restrict__ any_zoom, uint32_t * __restrict__ error,
+    const int32_t * __restrict__ slot_chunk_ids = nullptr
 ) {
     const int hq0 = (int)blockIdx.x * G, r_idx = blockIdx.y, local_row = row_off + r_idx, tid = threadIdx.x;
     const int n_heads = n_kv_heads * gqa, wave = tid >> 5, lane = tid & 31;
@@ -873,12 +889,13 @@ __global__ void halo_select_bg_kernel(
     __shared__ float s_mpeak[G], s_ztot[G], s_wred[G][8];
     __shared__ int32_t s_zcnt[G], s_kept, s_mapped;
 
-    const size_t sc_base = ((size_t)r_idx * n_heads + hq0) * (size_t)chunk_cap + (size_t)off;
+    const size_t sc_base = ((size_t)r_idx * n_heads + hq0) * (size_t)chunk_cap;
     if (tid == 0) { s_bad = 0u; s_mapped = 0; s_any_beat = 0u; } __syncthreads();
     float mp[G], ls[G]{}; for (int g = 0; g < G; ++g) mp[g] = -FLT_MAX;
     int my_mapped = 0; bool bad_t = false;
     for (int k = tid; k < cnt; k += 256) {
-        if (chunk_ptrs[off + k]) ++my_mapped;
+        const int uid = slot_chunk_ids ? slot_chunk_ids[off + k] : (off + k);
+        if (chunk_ptrs[uid]) ++my_mapped;
         #pragma unroll
         for (int g = 0; g < G; ++g) { const float2 sc = score_buf[sc_base + (size_t)g * chunk_cap + k]; if (!isfinite(sc.x) || !isfinite(sc.y)) bad_t = true; else mp[g] = fmaxf(mp[g], sc.x); }
     }
@@ -916,11 +933,14 @@ __global__ void halo_select_bg_kernel(
         const int carry = (base == 0) ? 0 : HALO_HEAP_CAP;
         if (tid >= carry) {
             const int k = base + (tid - carry); HaloGroupItem it{-FLT_MAX, -FLT_MAX, -1, -1};
-            if (k < cnt && chunk_ptrs[off + k]) {
-                float gs = -FLT_MAX, gb = -FLT_MAX;
-                #pragma unroll
-                for (int g = 0; g < G; ++g) { const float2 sc = score_buf[sc_base + (size_t)g * chunk_cap + k]; gs = fmaxf(gs, (s_ztot[g] > HALO_NEG_SENTINEL) ? (sc.x - s_ztot[g]) : 0.0f); gb = fmaxf(gb, sc.y); }
-                it = {gs, gb, off + k, k};
+            if (k < cnt) {
+                const int uid = slot_chunk_ids ? slot_chunk_ids[off + k] : (off + k);
+                if (chunk_ptrs[uid]) {
+                    float gs = -FLT_MAX, gb = -FLT_MAX;
+                    #pragma unroll
+                    for (int g = 0; g < G; ++g) { const float2 sc = score_buf[sc_base + (size_t)g * chunk_cap + k]; gs = fmaxf(gs, (s_ztot[g] > HALO_NEG_SENTINEL) ? (sc.x - s_ztot[g]) : 0.0f); gb = fmaxf(gb, sc.y); }
+                    it = {gs, gb, uid, k};
+                }
             }
             s_top[tid] = it;
             if (base > 0 && it.flat_idx >= 0 && halo_group_better(it, s_top[HALO_HEAP_CAP - 1])) atomicOr(&s_any_beat, 1u);
@@ -994,7 +1014,8 @@ __global__ __launch_bounds__(128, 2) void halo_bg_fold_wmma_kernel(
     const float2 * __restrict__ score_buf, const HaloUnpackedChunk<D> * __restrict__ u_dc, int total_chunks,
     const int32_t * __restrict__ row_slot_ids, const int32_t * __restrict__ slot_offsets, const int32_t * __restrict__ slot_counts,
     int n_exact, int row_off, int n_slots, int n_kv_heads, int gqa, int chunk_cap, int lyr, int row_cap,
-    ggml_fp16_t * __restrict__ bg_acc, float2 * __restrict__ bg_meta, uint32_t * __restrict__ status, uint32_t * __restrict__ error
+    ggml_fp16_t * __restrict__ bg_acc, float2 * __restrict__ bg_meta, uint32_t * __restrict__ status, uint32_t * __restrict__ error,
+    const int32_t * __restrict__ slot_chunk_ids = nullptr
 ) {
     constexpr int VT = D / 64, D_WAVE = D / 4;
     using f16x16 = _Float16 __attribute__((ext_vector_type(16))); using f32x8 = float __attribute__((ext_vector_type(8)));
@@ -1037,19 +1058,20 @@ __global__ __launch_bounds__(128, 2) void halo_bg_fold_wmma_kernel(
         }
         f32x8 bg_v[VT] = {};
         __syncthreads();
-        const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks + off;
+        const HaloUnpackedChunk<D> * base_dc = u_dc + (size_t)hkv * total_chunks;
         for (int k0 = 0; k0 < cnt; k0 += 16) {
             const int pn = min(16, cnt - k0);
             if (tid < 16) {
                 const int r = tid;
                 if (!(row_mask & (1u << r)) || s_row_bad[r]) { s_rescale[r] = 1.0f; for (int p = 0; p < 16; ++p) s_w16[r][p] = (_Float16)0.0f; }
                 else {
-                    const size_t sc_r = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)(off + k0);
+                    const size_t sc_r = ((size_t)(r0 + r) * n_heads + hq) * (size_t)chunk_cap + (size_t)k0;
                     float mo = s_m[r], mn = mo; bool any_bg = false, bad_r = false;
                     for (int p = 0; p < pn; ++p) {
                         const float lc = score_buf[sc_r + (size_t)p].x;
                         if (lc == -INFINITY) continue;
-                        if (base_dc[k0 + p].bad || !isfinite(lc)) { bad_r = true; break; }
+                        const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p);
+                        if (base_dc[uid].bad || !isfinite(lc)) { bad_r = true; break; }
                         mn = fmaxf(mn, lc); any_bg = true;
                     }
                     if (bad_r) { s_row_bad[r] = 1u; s_rescale[r] = 0.0f; for (int p = 0; p < 16; ++p) s_w16[r][p] = (_Float16)0.0f; }
@@ -1077,12 +1099,15 @@ __global__ __launch_bounds__(128, 2) void halo_bg_fold_wmma_kernel(
                 for (int k = 0; k < 8; ++k) bg_v[vt][k] *= s_rescale[hi + k * 2];
                 const int d_col = wave * D_WAVE + vt * 16 + col; f16x16 b_v;
                 #pragma unroll
-                for (int p = 0; p < 16; ++p) b_v[p] = (p < pn) ? (_Float16)base_dc[k0 + p].mv[d_col] : (_Float16)0.0f;
+                for (int p = 0; p < 16; ++p) {
+                    const int uid = (p < pn) ? (slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p)) : 0;
+                    b_v[p] = (p < pn) ? (_Float16)base_dc[uid].mv[d_col] : (_Float16)0.0f;
+                }
                 bg_v[vt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_w, b_v, bg_v[vt]);
             }
 #else
             #pragma unroll 1
-            for (int vt = 0; vt < VT; ++vt) { const int d_col = wave * D_WAVE + vt * 16 + col; for (int k = 0; k < 8; ++k) { const int r = hi + k * 2; float acc = bg_v[vt][k] * s_rescale[r]; for (int p = 0; p < pn; ++p) acc = fmaf((float)s_w16[r][p], __half2float(base_dc[k0 + p].mv[d_col]), acc); bg_v[vt][k] = acc; } }
+            for (int vt = 0; vt < VT; ++vt) { const int d_col = wave * D_WAVE + vt * 16 + col; for (int k = 0; k < 8; ++k) { const int r = hi + k * 2; float acc = bg_v[vt][k] * s_rescale[r]; for (int p = 0; p < pn; ++p) { const int uid = slot_chunk_ids ? slot_chunk_ids[off + k0 + p] : (off + k0 + p); acc = fmaf((float)s_w16[r][p], __half2float(base_dc[uid].mv[d_col]), acc); } bg_v[vt][k] = acc; } }
 #endif
             __syncthreads();
         }
@@ -1323,7 +1348,8 @@ struct HaloSplitAttnRuntime {
     uint8_t * state_host = nullptr, * state_mapped = nullptr, * state_mapped_dev0 = nullptr, * meta_host = nullptr, * meta_mapped = nullptr, * io_host = nullptr, * io_mapped = nullptr, * io_mapped_dev0 = nullptr, * dev0_buf = nullptr;
     size_t state_cap = 0, meta_cap = 0, io_cap = 0, scratch_cap = 0, dev0_cap = 0;
     float * scratch = nullptr;
-    size_t ptr_off = 0, dcbox_off = 0, offsets_off = 0, counts_off = 0, row_slots_off = 0;
+    size_t ptr_off = 0, dcbox_off = 0, offsets_off = 0, counts_off = 0, row_slots_off = 0, slot_ids_off = 0;
+    bool has_slot_chunk_ids = false;
     HaloStateLayout layout{};
     HaloExtBinding ext_bindings[HALO_MAX_EXT_BINDINGS] = {};
 
@@ -1418,7 +1444,8 @@ static void halo_launch_bulk_select_bg(
         rt.st_ptr<int32_t>(rt.layout.zoom_idx), rt.st_ptr<int32_t>(rt.layout.zoom_cnt),
         rt.st_ptr<ggml_fp16_t>(rt.layout.bg_acc), rt.st_ptr<float2>(rt.layout.bg_meta),
         rt.st_ptr<float>(rt.layout.residual_ub), rt.st_ptr<uint32_t>(rt.layout.status),
-        rt.st_ptr<uint32_t>(rt.layout.any_zoom), rt.st_ptr<uint32_t>(rt.layout.error));
+        rt.st_ptr<uint32_t>(rt.layout.any_zoom), rt.st_ptr<uint32_t>(rt.layout.error),
+        rt.has_slot_chunk_ids ? rt.mt_ptr<const int32_t>(rt.slot_ids_off) : nullptr);
 }
 
 template <int D>
@@ -1447,16 +1474,22 @@ static HaloLayerDispatch halo_begin_layer_impl(
     const int n_head = (int)q->ne[2], n_kv = (int)k->ne[2];
     const int n_active = desc->active_row_end - desc->active_row_begin;
     const int gqa = n_kv > 0 ? (n_head / n_kv) : 0;
+    const int total_slot_chunks = (step->slot_chunk_ids && step->total_slot_chunks > 0)
+        ? step->total_slot_chunks : desc->total_chunks;
+    int max_slot_chunks = 0;
+    for (int s = 0; s < desc->n_slots; ++s) {
+        if (slot_cnts[s] < 0 || slot_offs[s] < 0 || slot_cnts[s] > total_slot_chunks - slot_offs[s]) return disp;
+        if (slot_cnts[s] > max_slot_chunks) max_slot_chunks = slot_cnts[s];
+    }
     if (ctx.device != 0 || desc->chunk_tokens != HALO_C_TOK || n_kv <= 0 || n_head % n_kv != 0 || gqa < 1 || gqa > 16 ||
         desc->plane_chunk_bytes != (size_t)HALO_C_TOK * N_BLK * sizeof(block_q8_0) ||
         !std::isfinite(step->epsilon) || step->epsilon <= 0.0f || step->epsilon >= 1.0f ||
         step->n_layers != desc->n_layers || step->n_heads != n_head || step->n_kv_heads != n_kv ||
-        step->row_cap < n_active || step->slot_cap < desc->n_slots || step->chunk_cap < desc->total_chunks ||
+        step->row_cap < n_active || step->slot_cap < desc->n_slots || step->chunk_cap < max_slot_chunks ||
         (step->step_id != 0 && desc->step_id != 0 && step->step_id != desc->step_id)) return disp;
 
     int lyr = -1; for (int i = 0; i < desc->n_layers; ++i) if (desc->layer_k_ptrs[i] == k->data) { lyr = i; break; }
     if (lyr < 0) return disp;
-    for (int s = 0; s < desc->n_slots; ++s) if (slot_cnts[s] < 0 || slot_offs[s] < 0 || slot_cnts[s] > desc->total_chunks - slot_offs[s]) return disp;
     bool any_cold = false;
     for (int r = desc->active_row_begin; r < desc->active_row_end; ++r) { const int s = row_slots[r]; if (s >= 0 && s < desc->n_slots && slot_cnts[s] > 0) { any_cold = true; break; } }
     if (!any_cold) return disp;
@@ -1479,17 +1512,20 @@ static HaloLayerDispatch halo_begin_layer_impl(
     const int32_t L = step->n_layers, H = step->n_heads, R = step->row_cap;
     const HaloStateLayout st = HaloStateLayout::make(L, H, R, D);
     const size_t cap_rows = (size_t)H * R, exact_rows = (size_t)H * (size_t)n_exact;
-    const size_t ptr_off = 0, dcbox_off = ptr_off + (size_t)step->chunk_cap * sizeof(const uint8_t *);
-    const size_t offsets_off = dcbox_off + (size_t)step->chunk_cap * sizeof(const void *);
+    const size_t ptr_off = 0, dcbox_off = ptr_off + (size_t)desc->total_chunks * sizeof(const uint8_t *);
+    const size_t offsets_off = dcbox_off + (size_t)desc->total_chunks * sizeof(const void *);
     const size_t counts_off = offsets_off + (size_t)step->slot_cap * sizeof(int32_t);
     const size_t row_slots_off = counts_off + (size_t)step->slot_cap * sizeof(int32_t);
+    const size_t slot_ids_off = row_slots_off + (size_t)R * sizeof(int32_t);
+    const bool use_slot_ids = (step->slot_chunk_ids != nullptr && step->total_slot_chunks > 0);
+    const size_t slot_ids_b = use_slot_ids ? (size_t)step->total_slot_chunks * sizeof(int32_t) : 0;
     const size_t u_dc_b = halo_align16((size_t)n_kv * desc->total_chunks * sizeof(HaloUnpackedChunk<D>));
     const size_t zoom_scratch_b = n_exact > 0 ? (size_t)HALO_ZOOM_SPLIT * exact_rows * ((size_t)D * sizeof(float) + sizeof(float2)) : 0;
-    const size_t score_scratch_b = n_exact > 0 ? halo_align16(exact_rows * (size_t)step->chunk_cap * sizeof(float2)) : 0;
-    const size_t bulk_score_b = n_bulk > 0 ? halo_align16((size_t)n_bulk * H * (size_t)step->chunk_cap * sizeof(float)) : 0;
+    const size_t score_scratch_b = n_exact > 0 ? halo_align16(exact_rows * (size_t)max_slot_chunks * sizeof(float2)) : 0;
+    const size_t bulk_score_b = n_bulk > 0 ? halo_align16((size_t)n_bulk * H * (size_t)max_slot_chunks * sizeof(float)) : 0;
     const size_t bulk_zcold_b = n_bulk > 0 ? halo_align16((size_t)n_bulk * H * sizeof(float)) : 0;
     const size_t bulk_qbad_b  = n_bulk > 0 ? halo_align16((size_t)n_bulk * H * sizeof(uint32_t)) : 0;
-    if (!rt.ensure_buffers(st, row_slots_off + (size_t)R * sizeof(int32_t),
+    if (!rt.ensure_buffers(st, slot_ids_off + slot_ids_b,
             cap_rows * sizeof(float2), u_dc_b + score_scratch_b + zoom_scratch_b + bulk_score_b + bulk_zcold_b + bulk_qbad_b,
             std::max(cap_rows * sizeof(HaloPackedQ), cap_rows * sizeof(float2)))) return disp;
 
@@ -1513,14 +1549,21 @@ static HaloLayerDispatch halo_begin_layer_impl(
         rt.bind_output(step->completed_step, rt.layout.completed_step, (size_t)L * sizeof(uint64_t)); rt.bind_output(step->error, rt.layout.error, sizeof(uint32_t), true);
         memcpy(rt.meta_host + ptr_off, chunk_ptrs, (size_t)desc->total_chunks * sizeof(const uint8_t *)); memcpy(rt.meta_host + dcbox_off, dcbox_ptrs, (size_t)desc->total_chunks * sizeof(const void *));
         memcpy(rt.meta_host + offsets_off, slot_offs, (size_t)desc->n_slots * sizeof(int32_t)); memcpy(rt.meta_host + counts_off, slot_cnts, (size_t)desc->n_slots * sizeof(int32_t));
+        if (use_slot_ids) {
+            for (int j = 0; j < step->total_slot_chunks; ++j) {
+                const int32_t uid = step->slot_chunk_ids[j];
+                if (uid < 0 || uid >= desc->total_chunks) return disp;
+            }
+            memcpy(rt.meta_host + slot_ids_off, step->slot_chunk_ids, slot_ids_b);
+        }
         memcpy(rt.meta_host + row_slots_off, row_slots + desc->active_row_begin, (size_t)n_active * sizeof(int32_t));
-        rt.ptr_off = ptr_off; rt.dcbox_off = dcbox_off; rt.offsets_off = offsets_off; rt.counts_off = counts_off; rt.row_slots_off = row_slots_off; rt.cached_step_id = step_id;
+        rt.ptr_off = ptr_off; rt.dcbox_off = dcbox_off; rt.offsets_off = offsets_off; rt.counts_off = counts_off; rt.row_slots_off = row_slots_off; rt.slot_ids_off = slot_ids_off; rt.has_slot_chunk_ids = use_slot_ids; rt.cached_step_id = step_id;
     }
 
     const size_t lyr_off = (size_t)lyr * R * n_head;
     const size_t q_nb1_f32 = q->nb[1] / sizeof(float), q_nb2_f32 = q->nb[2] / sizeof(float);
     const int ev_idx = lyr & (HALO_EVENT_RING - 1);
-    const bool direct_short = (n_bulk == 0 && n_active <= 16);
+    const bool direct_short = (n_bulk == 0 && n_active <= 32);
     if (direct_short) {
         halo_pack_q_kernel<D><<<dim3(n_head, n_active), dim3(D), 0, ctx.stream()>>>((const float *)q->data, q_nb1_f32, q_nb2_f32, desc->active_row_begin, n_active, scale * PAGED_ATTN_LOG2E, reinterpret_cast<HaloPackedQ *>(rt.state_mapped_dev0 + rt.layout.packed_q + lyr_off * sizeof(HaloPackedQ)));
         if (hipGetLastError() != hipSuccess || hipEventRecord(rt.q_ready[ev_idx], ctx.stream()) != hipSuccess) return disp;
@@ -1548,7 +1591,8 @@ static HaloLayerDispatch halo_begin_layer_impl(
             hipLaunchKernelGGL(halo_bulk_score_kernel<D>, bulk_grid_q, dim3(128), 0, rt.s1,
                 rt.st_ptr<const HaloPackedQ>(rt.layout.packed_q), u_dc, desc->total_chunks,
                 rt.mt_ptr<const int32_t>(rt.row_slots_off), rt.mt_ptr<const int32_t>(rt.offsets_off), rt.mt_ptr<const int32_t>(rt.counts_off),
-                n_bulk, desc->n_slots, n_kv, gqa, step->chunk_cap, lyr, R, bulk_scores, bulk_zcold, bulk_qbad);
+                n_bulk, desc->n_slots, n_kv, gqa, max_slot_chunks, lyr, R, bulk_scores, bulk_zcold, bulk_qbad,
+                rt.has_slot_chunk_ids ? rt.mt_ptr<const int32_t>(rt.slot_ids_off) : nullptr);
             if (hipGetLastError() != hipSuccess) { halo_mark_step_failed(desc, rt); return disp; }
             if constexpr (D == 256) {
                 if (gqa == 6) halo_launch_bulk_select_bg<256, 6>(rt, u_dc, bulk_scores, bulk_zcold, bulk_qbad, desc, step, dim3(n_kv, bulk_grid_q.y), n_bulk, n_kv, gqa, lyr, R);
@@ -1568,7 +1612,7 @@ static HaloLayerDispatch halo_begin_layer_impl(
             if (hipGetLastError() != hipSuccess) { halo_mark_step_failed(desc, rt); return disp; }
         }
         if (n_exact > 0) {
-            hipLaunchKernelGGL(halo_score_dcbox_kernel<D>, dim3(n_head, (step->chunk_cap + 15) / 16, (n_exact + 15) / 16), dim3(128), 0, rt.s1, rt.st_ptr<const HaloPackedQ>(rt.layout.packed_q), u_dc, desc->total_chunks, rt.mt_ptr<const int32_t>(rt.row_slots_off), rt.mt_ptr<const int32_t>(rt.offsets_off), rt.mt_ptr<const int32_t>(rt.counts_off), n_exact, n_bulk, desc->n_slots, n_kv, gqa, step->chunk_cap, lyr, R, reinterpret_cast<float2 *>(scratch_u8 + u_dc_b), rt.st_ptr<uint32_t>(rt.layout.error));
+            hipLaunchKernelGGL(halo_score_dcbox_kernel<D>, dim3(n_head, (max_slot_chunks + 15) / 16, (n_exact + 15) / 16), dim3(128), 0, rt.s1, rt.st_ptr<const HaloPackedQ>(rt.layout.packed_q), u_dc, desc->total_chunks, rt.mt_ptr<const int32_t>(rt.row_slots_off), rt.mt_ptr<const int32_t>(rt.offsets_off), rt.mt_ptr<const int32_t>(rt.counts_off), n_exact, n_bulk, desc->n_slots, n_kv, gqa, max_slot_chunks, lyr, R, reinterpret_cast<float2 *>(scratch_u8 + u_dc_b), rt.st_ptr<uint32_t>(rt.layout.error), rt.has_slot_chunk_ids ? rt.mt_ptr<const int32_t>(rt.slot_ids_off) : nullptr);
             if (hipGetLastError() != hipSuccess) { halo_mark_step_failed(desc, rt); return disp; }
         } else {
             hipLaunchKernelGGL(halo_mark_layer_complete_kernel, dim3(1), dim3(1), 0, rt.s1, rt.st_ptr<uint64_t>(rt.layout.completed_step), lyr, step_id);
@@ -1576,7 +1620,7 @@ static HaloLayerDispatch halo_begin_layer_impl(
         }
     }
 
-    disp = {true, desc->active_row_begin, desc->active_row_end, lyr, ev_idx, n_head, n_kv, D, n_active, R, n_bulk, n_exact, desc->total_chunks, step->chunk_cap, desc->n_slots, output_rows, k_plane_off, v_plane_off, desc->plane_chunk_bytes, u_dc_b, score_scratch_b, step->epsilon, step_id, rt.state_mapped_dev0 + rt.layout.zoom_acc + lyr_off * (size_t)D * sizeof(ggml_fp16_t), rt.state_mapped_dev0 + rt.layout.bg_acc + lyr_off * (size_t)D * sizeof(ggml_fp16_t), rt.state_mapped_dev0 + rt.layout.zoom_meta + lyr_off * sizeof(float2), rt.state_mapped_dev0 + rt.layout.bg_meta + lyr_off * sizeof(float2), direct_short ? static_cast<void *>(rt.io_mapped_dev0) : rt.dev0_buf, rt.io_host, direct_short};
+    disp = {true, desc->active_row_begin, desc->active_row_end, lyr, ev_idx, n_head, n_kv, D, n_active, R, n_bulk, n_exact, desc->total_chunks, max_slot_chunks, desc->n_slots, output_rows, k_plane_off, v_plane_off, desc->plane_chunk_bytes, u_dc_b, score_scratch_b, step->epsilon, step_id, rt.state_mapped_dev0 + rt.layout.zoom_acc + lyr_off * (size_t)D * sizeof(ggml_fp16_t), rt.state_mapped_dev0 + rt.layout.bg_acc + lyr_off * (size_t)D * sizeof(ggml_fp16_t), rt.state_mapped_dev0 + rt.layout.zoom_meta + lyr_off * sizeof(float2), rt.state_mapped_dev0 + rt.layout.bg_meta + lyr_off * sizeof(float2), direct_short ? static_cast<void *>(rt.io_mapped_dev0) : rt.dev0_buf, rt.io_host, direct_short};
     return disp;
 }
 
@@ -1593,6 +1637,7 @@ static bool halo_finish_exact_g(
         HaloSplitAttnRuntime & rt, const ggml_halo_split_attn_desc * desc, const HaloLayerDispatch & disp,
         const HaloUnpackedChunk<D> * u_dc, float2 * score_buf, float * sp_acc, float2 * sp_meta, size_t hot_off, int gqa) {
     const int n_grp = disp.n_heads / G;
+    const int32_t * slot_ids = rt.has_slot_chunk_ids ? rt.mt_ptr<const int32_t>(rt.slot_ids_off) : nullptr;
     hipLaunchKernelGGL(halo_select_bg_kernel<G>, dim3(n_grp, disp.n_exact), dim3(256), 0, rt.s1,
         score_buf, reinterpret_cast<const float2 *>(rt.io_mapped + hot_off),
         rt.mt_ptr<const uint8_t * const>(rt.ptr_off), rt.mt_ptr<const int32_t>(rt.row_slots_off),
@@ -1600,14 +1645,14 @@ static bool halo_finish_exact_g(
         disp.n_exact, disp.n_bulk, disp.n_slots, disp.n_kv_heads, gqa, disp.chunk_cap, disp.lyr, disp.row_cap, disp.epsilon,
         rt.st_ptr<int32_t>(rt.layout.zoom_idx), rt.st_ptr<int32_t>(rt.layout.zoom_cnt),
         rt.st_ptr<float>(rt.layout.residual_ub), rt.st_ptr<uint32_t>(rt.layout.status),
-        rt.st_ptr<uint32_t>(rt.layout.any_zoom), rt.st_ptr<uint32_t>(rt.layout.error));
+        rt.st_ptr<uint32_t>(rt.layout.any_zoom), rt.st_ptr<uint32_t>(rt.layout.error), slot_ids);
     if (hipGetLastError() != hipSuccess) { halo_mark_step_failed(desc, rt); return false; }
     hipLaunchKernelGGL(halo_bg_fold_wmma_kernel<D>, dim3(disp.n_heads, (disp.n_exact + HALO_BULK_TILE - 1) / HALO_BULK_TILE), dim3(128), 0, rt.s1,
         score_buf, u_dc, disp.total_chunks,
         rt.mt_ptr<const int32_t>(rt.row_slots_off), rt.mt_ptr<const int32_t>(rt.offsets_off), rt.mt_ptr<const int32_t>(rt.counts_off),
         disp.n_exact, disp.n_bulk, disp.n_slots, disp.n_kv_heads, gqa, disp.chunk_cap, disp.lyr, disp.row_cap,
         rt.st_ptr<ggml_fp16_t>(rt.layout.bg_acc), rt.st_ptr<float2>(rt.layout.bg_meta),
-        rt.st_ptr<uint32_t>(rt.layout.status), rt.st_ptr<uint32_t>(rt.layout.error));
+        rt.st_ptr<uint32_t>(rt.layout.status), rt.st_ptr<uint32_t>(rt.layout.error), slot_ids);
     if (hipGetLastError() != hipSuccess) { halo_mark_step_failed(desc, rt); return false; }
     hipLaunchKernelGGL((halo_zoom_attn_kernel<D, G>), dim3(disp.n_exact, HALO_ZOOM_SPLIT, n_grp), dim3(D), 0, rt.s1,
         rt.st_ptr<const HaloPackedQ>(rt.layout.packed_q), rt.st_ptr<const int32_t>(rt.layout.zoom_idx),

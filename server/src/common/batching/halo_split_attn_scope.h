@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace luce::common {
@@ -61,6 +63,58 @@ inline int infer_halo_n_heads_and_layers(ggml_cgraph * graph,
     return n_heads;
 }
 
+inline void halo_dedup_slot_chunks(
+        const std::vector<int> & cold_slots,
+        const std::vector<std::pair<int32_t, int32_t>> & raw_ranges,
+        std::vector<const uint8_t *> & all_raw,
+        std::vector<const void *> & all_dcbox,
+        std::vector<const uint8_t *> & out_raw,
+        std::vector<const void *> & out_dcbox,
+        std::vector<int32_t> & out_slot_chunk_ids) {
+    out_raw.clear();
+    out_dcbox.clear();
+    out_slot_chunk_ids.clear();
+    if (cold_slots.size() <= 1) {
+        out_raw.swap(all_raw);
+        out_dcbox.swap(all_dcbox);
+        return;
+    }
+    struct PairHash {
+        size_t operator()(const std::pair<uintptr_t, uintptr_t> & p) const noexcept {
+            const uint64_t h1 = (uint64_t)p.first * 0x9e3779b97f4a7c15ULL;
+            const uint64_t h2 = (uint64_t)p.second * 0xbf58476d1ce4e5b9ULL;
+            return (size_t)(h1 ^ (h2 + (h1 >> 32) + (h1 << 6)));
+        }
+    };
+    std::unordered_map<std::pair<uintptr_t, uintptr_t>, int32_t, PairHash> uniq;
+    uniq.reserve(all_raw.size());
+    out_slot_chunk_ids.reserve(all_raw.size());
+    out_raw.reserve(all_raw.size());
+    out_dcbox.reserve(all_raw.size());
+    // Shared HostChunkBuf (rp != nullptr) is COW-immutable with deterministic DC-Box
+    // planes even when slots hold separate k2_slots after restore_snapshot().
+    for (int slot : cold_slots) {
+        const auto [off, cnt] = raw_ranges[(size_t)slot];
+        for (int32_t k = 0; k < cnt; ++k) {
+            const uint8_t * rp = all_raw[(size_t)(off + k)];
+            const void * dp = all_dcbox[(size_t)(off + k)];
+            const auto key = rp
+                ? std::make_pair(reinterpret_cast<uintptr_t>(rp), uintptr_t(0))
+                : std::make_pair(uintptr_t(0), reinterpret_cast<uintptr_t>(dp));
+            auto [it, inserted] = uniq.emplace(key, (int32_t)out_raw.size());
+            if (inserted) {
+                out_raw.push_back(rp);
+                out_dcbox.push_back(dp);
+            }
+            out_slot_chunk_ids.push_back(it->second);
+        }
+    }
+    if (out_raw.size() == all_raw.size()) {
+        // Zero sharing: keep identity mapping with no extra metadata copy.
+        out_slot_chunk_ids.clear();
+    }
+}
+
 struct HaloSplitAttnScope {
     bool armed = false;
     bool failed = false;
@@ -74,6 +128,7 @@ struct HaloSplitAttnScope {
     std::vector<const void *> flat_dcbox_ptrs;
     std::vector<int32_t> slot_chunk_offsets;
     std::vector<int32_t> slot_chunk_counts;
+    std::vector<int32_t> slot_chunk_ids;
     std::vector<uint64_t> completed_step;
     HaloStepHeader step_header{};
     ggml_halo_split_attn_desc desc{};
@@ -92,12 +147,19 @@ struct HaloSplitAttnScope {
         if (!k0 || k0->type != GGML_TYPE_Q8_0 || !full_v[0] || full_v[0]->type != GGML_TYPE_Q8_0) return;
         if (active_row_begin < 0 || active_row_end <= active_row_begin || active_row_end > n_rows) return;
 
-        // Collect all evicted mapped cold chunks + DC-Box planes for each unique active slot.
+        // Collect evicted mapped cold chunks + DC-Box planes per unique active slot.
+        // When >1 active slot has cold chunks, deduplicate shared (raw, dcbox) pairs
+        // so hip:1 unpacks/gathers each unique prefix chunk once per step.
         std::vector<uint8_t> seen((size_t)n_slots, 0);
         slot_chunk_offsets.assign((size_t)n_slots, 0);
         slot_chunk_counts.assign((size_t)n_slots, 0);
         std::vector<const uint8_t *> slot_raw;
         std::vector<const void *> slot_dcbox;
+        std::vector<int> cold_slots;
+        std::vector<std::pair<int32_t, int32_t>> raw_ranges((size_t)n_slots, {0, 0});
+        std::vector<const uint8_t *> all_raw;
+        std::vector<const void *> all_dcbox;
+        int32_t max_slot_chunks = 0;
         std::string err;
         for (int r = active_row_begin; r < active_row_end; ++r) {
             const int slot = row_slots[r];
@@ -111,12 +173,20 @@ struct HaloSplitAttnScope {
                 return;
             }
             if (slot_raw.empty()) continue;
-            slot_chunk_offsets[slot] = (int32_t)flat_chunk_ptrs.size();
-            slot_chunk_counts[slot] = (int32_t)slot_raw.size();
-            flat_chunk_ptrs.insert(flat_chunk_ptrs.end(), slot_raw.begin(), slot_raw.end());
-            flat_dcbox_ptrs.insert(flat_dcbox_ptrs.end(), slot_dcbox.begin(), slot_dcbox.end());
+            const int32_t off = (int32_t)all_raw.size();
+            const int32_t cnt = (int32_t)slot_raw.size();
+            raw_ranges[(size_t)slot] = {off, cnt};
+            slot_chunk_offsets[(size_t)slot] = off;
+            slot_chunk_counts[(size_t)slot] = cnt;
+            max_slot_chunks = std::max(max_slot_chunks, cnt);
+            cold_slots.push_back(slot);
+            all_raw.insert(all_raw.end(), slot_raw.begin(), slot_raw.end());
+            all_dcbox.insert(all_dcbox.end(), slot_dcbox.begin(), slot_dcbox.end());
         }
-        if (flat_chunk_ptrs.empty()) return;
+        if (all_raw.empty()) return;
+
+        halo_dedup_slot_chunks(cold_slots, raw_ranges, all_raw, all_dcbox,
+                               flat_chunk_ptrs, flat_dcbox_ptrs, slot_chunk_ids);
 
         const int n_kv_heads = (int)k0->ne[2];
         const int n_heads = infer_halo_n_heads_and_layers(
@@ -157,13 +227,15 @@ struct HaloSplitAttnScope {
         step_header.total_chunks       = total_chunks;
         step_header.row_cap            = active_row_end - active_row_begin;
         step_header.slot_cap           = n_slots;
-        step_header.chunk_cap          = total_chunks;
+        step_header.chunk_cap          = max_slot_chunks;
         step_header.epsilon            = 0.01f;
         step_header.chunk_ptrs         = flat_chunk_ptrs.data();
         step_header.dcbox_chunk_ptrs   = flat_dcbox_ptrs.data();
         step_header.row_slot_ids       = row_slots;
         step_header.slot_chunk_offsets = slot_chunk_offsets.data();
         step_header.slot_chunk_counts  = slot_chunk_counts.data();
+        step_header.slot_chunk_ids     = slot_chunk_ids.empty() ? nullptr : slot_chunk_ids.data();
+        step_header.total_slot_chunks  = (int32_t)slot_chunk_ids.size();
         completed_step.assign((size_t)n_layers, 0);
         step_header.completed_step     = completed_step.data();
         step_header.error              = &worker_error;
