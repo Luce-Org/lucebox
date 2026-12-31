@@ -2991,6 +2991,12 @@ static bool eval_moe_owner_expert_major_batched(
     const bool secondary_owner =
         (cur_backend_owner && cur_backend_owner != backend) ||
         (device_output_owner && device_output_owner != backend);
+    // Both hot and cold owner graphs are built in fresh per-call ggml_contexts
+    // whose allocator addresses can be recycled across layers. Keep persistent-
+    // arena owner evaluations eager on both owners so neither captures or
+    // replays a graph against recycled metadata pointers.
+    ScopedCudaGraphOverrides owner_graph_scope(
+        heterogeneous_prefill_eager_enabled(p_alloc != nullptr));
     const int n_embd = cfg.n_embd;
     const int n_used = cfg.n_expert_used;
     const int n_ff = cfg.n_ff_exp;

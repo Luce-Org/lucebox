@@ -450,3 +450,77 @@ TEST_CASE(CudaPoolShutdownFixture, saturated_legacy_pool_shutdown_with_q8_memo) 
     ggml_free(ctx);
     ggml_backend_free(backend);
 }
+
+#if defined(__HIPCC__)
+// Regression (Feedback #16): trimming or overflowing the legacy pool while
+// asynchronous kernels on the device's stream are still reading recently
+// returned pool buffers must drain active device streams before calling
+// cudaFree/hipFree, avoiding GPU read page faults and corrupt outputs.
+TEST_CASE(CudaPoolShutdownFixture, legacy_pool_trim_drains_in_flight_compute) {
+    ggml_backend_t backend = ggml_backend_cuda_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "skip: no CUDA/HIP backend available\n");
+        return;
+    }
+    if (!ggml_backend_cuda_has_legacy_pool(backend)) {
+        std::fprintf(stderr, "skip: the device uses the VMM pool\n");
+        ggml_backend_free(backend);
+        return;
+    }
+
+    ggml_init_params params{};
+    params.mem_size = 2 * 1024 * 1024;
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    constexpr int64_t k = 512, n = 512, b = 16;
+    ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, n);
+    ggml_tensor * input   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, b);
+    ggml_tensor * output  = ggml_mul_mat(ctx, weights, input);
+    ggml_set_input(input);
+    ggml_set_output(output);
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+
+    std::vector<float> weights_f32((size_t) (k * n));
+    for (size_t i = 0; i < weights_f32.size(); ++i) {
+        weights_f32[i] = (float) ((int) (i % 13) - 6) / 8.0f;
+    }
+    std::vector<uint8_t> weights_data(ggml_nbytes(weights));
+    ggml_quantize_chunk(GGML_TYPE_Q4_0, weights_f32.data(), weights_data.data(), 0, n, k, nullptr);
+    std::vector<float> host_in((size_t) (k * b));
+    for (size_t i = 0; i < host_in.size(); ++i) {
+        host_in[i] = (float) ((int) (i % 11) - 5) / 10.0f;
+    }
+    ggml_backend_tensor_set(weights, weights_data.data(), 0, weights_data.size());
+    ggml_backend_tensor_set(input, host_in.data(), 0, host_in.size() * sizeof(float));
+
+    // Capture golden output.
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    std::vector<float> golden((size_t) (n * b));
+    ggml_backend_tensor_get(output, golden.data(), 0, golden.size() * sizeof(float));
+
+    // Queue asynchronous compute (which allocates and returns temporary pool
+    // blocks before the kernel finishes) and immediately invoke pool.trim()
+    // without an intervening ggml_backend_synchronize().
+    ggml_cuda_pool & pool = static_cast<ggml_backend_cuda_context *>(backend->context)->pool();
+    for (int iter = 0; iter < 8; ++iter) {
+        REQUIRE(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
+        (void) pool.trim();
+        std::vector<float> got((size_t) (n * b));
+        ggml_backend_tensor_get(output, got.data(), 0, got.size() * sizeof(float));
+        for (size_t i = 0; i < golden.size(); ++i) {
+            REQUIRE(std::fabs(got[i] - golden[i]) <= 1e-4f * (1.0f + std::fabs(golden[i])));
+        }
+    }
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+#endif

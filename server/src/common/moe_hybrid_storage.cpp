@@ -274,6 +274,7 @@ static bool materialize_hot_layer(MoeHybridLayerStorage & dst, const MoeLayerDes
         if (err) *err = msg;
         return false;
     }
+    ggml_backend_buffer_set_usage(dst.hot_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     if (dst.fused_gate_up) {
         return copier.copy(dst.gate_up_hot, fd.gate_up_exps, dst.hot_expert_ids, dst.gate_up_expert_bytes) &&
                copier.copy(dst.down_hot, fd.down_exps, dst.hot_expert_ids, dst.down_expert_bytes);
@@ -612,6 +613,7 @@ bool build_moe_hybrid_storage(const MoeHybridConfig & cfg,
                 if (err) *err = "failed to allocate hot expert buffer";
                 return false;
             }
+            ggml_backend_buffer_set_usage(dst.hot_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
             std::vector<uint8_t> hot_bytes;
             if (dst.fused_gate_up) {
@@ -659,11 +661,6 @@ bool build_moe_hybrid_storage(const MoeHybridConfig & cfg,
                 dst.down_cold = new_like_with_expert_count(dst.cold_ctx, desc.ffn_down_exps, cold_count);
             }
             dst.cold_buf = ggml_backend_alloc_ctx_tensors(dst.cold_ctx, out.cold_backend);
-
-
-
-
-
             if (!dst.cold_buf) {
                 if (err) {
                     *err = (out.cold_backend_kind == MoeHybridColdBackend::Gpu)
@@ -672,6 +669,7 @@ bool build_moe_hybrid_storage(const MoeHybridConfig & cfg,
                 }
                 return false;
             }
+            ggml_backend_buffer_set_usage(dst.cold_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
             std::vector<uint8_t> cold_bytes;
             if (dst.fused_gate_up) {
@@ -853,6 +851,7 @@ bool build_moe_hybrid_storage_from_file(
                 }
                 return false;
             }
+            ggml_backend_buffer_set_usage(dst.cold_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
             if (dst.fused_gate_up) {
                 if (!copier.copy(dst.gate_up_cold, fd.gate_up_exps, dst.cold_expert_ids, dst.gate_up_expert_bytes)) return false;
