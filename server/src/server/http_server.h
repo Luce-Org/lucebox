@@ -431,9 +431,11 @@ bool output_format_schema(const nlohmann::ordered_json & format,
 bool tool_choice_requires_call(const json & tool_choice);
 // The grammar for a constrained reply: optional leading whitespace, then the
 // schema's JSON (when a schema is given) or a tool call that starts with one
-// of `tool_openers` (when given). Throws on a schema it cannot convert.
+// of `tool_openers` (when given). `header` comes ahead of the JSON. Throws on a
+// schema it cannot convert.
 std::string output_constraint_grammar(const nlohmann::ordered_json & schema,
-                                      const std::vector<std::string> & tool_openers);
+                                      const std::vector<std::string> & tool_openers,
+                                      const std::string & header = {});
 // Natural thinking-close marker text for `arch`, honoring a model-card override.
 std::string default_thinking_marker(const std::string & arch,
                                     const std::string & card_marker = {});
@@ -723,6 +725,9 @@ struct ParsedRequest {
     // thinking (e.g. NemoChonk): keeps the force-close guard active without
     // capping total output below max_output.
     bool                      thinking_unbounded_total = false;
+    // A reply that begins with JSON is the answer: response_format asks for it,
+    // or a client's grammar describes it and no tool can be called.
+    bool                      json_answer = false;
     // True when apply_request_reasoning applied config.default_reasoning_effort.
     bool                      default_reasoning_applied = false;
     // Per-request thinking-budget envelope (spec §4). Populated from

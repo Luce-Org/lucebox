@@ -106,6 +106,12 @@ public:
         openai_include_usage_ = include_usage;
     }
 
+    // The request's grammar admits JSON or a call in the model's own syntax: a
+    // reply that begins with JSON is the answer, not a call's bare arguments,
+    // and no call or thinking follows. A string in it can name their tags.
+    void set_json_answer(bool on) { json_answer_ = on; }
+    bool in_json_answer() const { return in_json_answer_; }
+
     // A stripped-Laguna zero-argument call is just the bare declared tool
     // name (the <tool_call> wrapper is a special token removed before the
     // emitter). Enable for that model family only; otherwise a plain reply
@@ -337,6 +343,8 @@ private:
     std::pair<size_t, size_t> find_text_think_tag(const char * canonical,
                                                   size_t canonical_len,
                                                   const std::string & raw_marker) const;
+    // Whether text can be one: not where the tags are tokens, nor in JSON.
+    bool text_think_tags() const { return !think_tags_are_tokens_ && !in_json_answer_; }
     std::pair<size_t, size_t> find_text_think_open() const;
     std::pair<size_t, size_t> find_text_think_close() const;
     size_t think_marker_holdback() const;
@@ -364,6 +372,8 @@ private:
     std::string  think_open_marker_;
     std::string  think_close_marker_;
     bool         bare_tool_name_call_ = false;
+    bool         json_answer_ = false;
+    bool         in_json_answer_ = false;
     bool         tool_from_reasoning_ = false;
     bool         tool_buffer_in_reasoning_ = false;
     size_t       reasoning_think_close_pos_ = std::string::npos;

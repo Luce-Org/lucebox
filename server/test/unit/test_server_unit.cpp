@@ -12811,7 +12811,15 @@ struct ChatGoldenTokenizer {
         }
         std::string bytes;
         for (int b = 0; b < 256; ++b) bytes.push_back((char) b);
-        fixture = write_pflash_bpe_tokenizer_fixture(words, bytes, control, user_defined);
+        // Each of `words` is one token, merged byte by byte.
+        std::vector<std::string> pieces, merges;
+        for (const std::string & word : words) {
+            for (size_t n = 1; n < word.size(); ++n) {
+                pieces.push_back(word.substr(0, n + 1));
+                merges.push_back(test_gpt2_encode(word.substr(0, n)) + " " + test_gpt2_encode(word.substr(n, 1)));
+            }
+        }
+        fixture = write_pflash_bpe_tokenizer_fixture(pieces, bytes, control, user_defined, "qwen35", merges);
         TEST_ASSERT(tokenizer.load_from_gguf(fixture.c_str()));
     }
     ~ChatGoldenTokenizer() {
@@ -13478,6 +13486,377 @@ TEST_CASE(ServerUnitFixture, test_http_chat_completions_tolerates_malformed_tool
     const json & msg = mixed_resp["choices"][0]["message"];
     TEST_ASSERT_MSG(msg.contains("tool_calls") && msg["tool_calls"].size() == 1, mixed_resp.dump());
     TEST_ASSERT(msg["tool_calls"][0]["function"]["name"] == "read");
+}
+
+// A model with its own way to reply. The production sampler draws each token, so where the
+// request's constraint refuses the one the model wants, it goes on with the next best it may.
+struct WilfulModel {
+    int n_vocab = 0;
+    std::set<int32_t> ends;
+    std::vector<int32_t> thinking, close;            // `thinking` includes the `close` that ends it
+    std::vector<std::vector<int32_t>> answers;       // without thinking, best first
+    std::vector<std::vector<int32_t>> next_answers;  // behind it
+    std::vector<int32_t> written;
+
+    int32_t draw(const SamplerCfg & sampler) const {
+        std::vector<float> logits((size_t) n_vocab, 0.0f);
+        float score = 100.0f;
+        // What it has written from `from` on begins `script`: it wants to go on with that.
+        const auto want = [&](const std::vector<int32_t> & script, size_t from) {
+            const size_t done = written.size() - from;
+            if (done < script.size() &&
+                std::equal(written.begin() + (std::ptrdiff_t) from, written.end(), script.begin())) {
+                float & logit = logits[(size_t) script[done]];
+                logit = std::max(logit, score);
+            }
+            score -= 1.0f;
+        };
+        want(thinking, 0);
+        for (const auto & answer : answers) want(answer, 0);
+        // The close may be the budget's.
+        const auto closed = std::search(written.begin(), written.end(), close.begin(), close.end());
+        if (closed != written.end()) {
+            for (const auto & answer : next_answers) {
+                want(answer, (size_t) (closed - written.begin()) + close.size());
+            }
+        }
+        std::mt19937_64 rng(1);
+        return sample_logits(logits.data(), n_vocab, sampler, written, rng);
+    }
+};
+
+struct WilfulBackend : MockBackend {
+    WilfulModel model;
+    bool released = false;  // the constraint of the last request has let go
+    GenerateResult generate_impl(const GenerateRequest & req, const DaemonIO & io) override {
+        GenerateResult result;
+        result.succeed();
+        model.written.clear();
+        ThinkingBudget budget(req.budget_hook, req.n_gen);
+        while (budget.remaining() > 0) {
+            const int32_t token = budget.apply(model.draw(req.sampler)).token;
+            model.written.push_back(token);
+            result.tokens.push_back(token);
+            if (!io.on_token(token) || model.ends.count(token)) break;
+        }
+        released = req.sampler.constraint && req.sampler.constraint->released();
+        return result;
+    }
+};
+
+// The same model behind the concurrent scheduler, which applies the budget itself.
+struct WilfulBatchBackend : MockBackend {
+    struct Engine final : BatchEngine {
+        WilfulModel model;
+        SamplerCfg sampler;
+        int slot_count() const override { return 1; }
+        int max_context() const override { return 8192; }
+        bool token_is_eos(int32_t token) const override { return model.ends.count(token) != 0; }
+        StepPlanLimits step_plan_limits(int) const override { return {1, 8192, 8192, 8192}; }
+        AdmitResult admit(uint64_t, const std::vector<int32_t> &, const SamplerCfg & cfg) override {
+            sampler = cfg;
+            model.written.clear();
+            AdmitResult result;
+            result.status = AdmitResult::Status::admitted;
+            result.slot = 0;
+            return result;
+        }
+        StepResult step(const StepPlan & plan) override {
+            StepResult result;
+            for (const StepInput & input : plan.decode) {
+                model.written.push_back(input.token);
+                result.decode.push_back({input.slot, model.draw(sampler), false, {}});
+            }
+            for (const PrefillSlice & slice : plan.prefills) {
+                PrefillOutput out;
+                out.slot = slice.slot;
+                out.status = PrefillOutput::Status::completed;
+                out.token = model.draw(sampler);
+                result.prefills.push_back(out);
+            }
+            return result;
+        }
+        void retire(int) override {}
+    } engine;
+    BatchEngine * batch_engine() override { return &engine; }
+};
+
+// What a chat client reads: the response's message, or the one a stream's deltas add up to.
+struct ChatReply {
+    std::string content, reasoning, finish;
+    std::vector<std::pair<std::string, std::string>> calls;  // name, arguments
+};
+
+static ChatReply send_chat(HttpServer & server, const json & body) {
+    int sockets[2] = {-1, -1};
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    std::string wire;
+    std::thread reader([&] {
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+    });
+    TEST_ASSERT(SchedulerTestHarness::route(server, sockets[0], "/v1/chat/completions", body));
+    close(sockets[0]);
+    reader.join();
+    close(sockets[1]);
+    const size_t body_at = wire.find("\r\n\r\n");
+    TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200", 0) == 0 && body_at != std::string::npos, wire);
+
+    ChatReply reply;
+    const auto add = [&](const json & choice, const char * part) {
+        if (choice.value("finish_reason", json()).is_string()) reply.finish = choice["finish_reason"];
+        const json message = choice.value(part, json::object());
+        for (const auto & [key, text] : {std::pair<const char *, std::string *>{"content", &reply.content},
+                                         {"reasoning_content", &reply.reasoning}}) {
+            if (message.contains(key) && message[key].is_string()) *text += message[key].get<std::string>();
+        }
+        for (const auto & call : message.value("tool_calls", json::array())) {
+            const size_t index = call.value("index", reply.calls.size());
+            if (reply.calls.size() <= index) reply.calls.resize(index + 1);
+            const json function = call.value("function", json::object());
+            reply.calls[index].first += function.value("name", "");
+            reply.calls[index].second += function.value("arguments", "");
+        }
+    };
+    if (!body.value("stream", false)) {
+        add(json::parse(wire.substr(body_at + 4))["choices"][0], "message");
+        return reply;
+    }
+    for (size_t at = wire.find("data: ", body_at); at != std::string::npos; at = wire.find("data: ", at)) {
+        at += 6;
+        const std::string data = wire.substr(at, wire.find('\n', at) - at);
+        if (data == "[DONE]") break;
+        const json event = json::parse(data);
+        if (!event["choices"].empty()) add(event["choices"][0], "delta");
+    }
+    return reply;
+}
+
+// Structured output and forced calls on the models that put a header ahead of each message (Muse,
+// Inkling 2), and on six that do not. A JSON answer is never taken for the arguments of a tool.
+// LUCE_CHAT_GOLDEN_<MODEL>_GGUF runs a model on its own vocabulary.
+TEST_CASE(ServerUnitFixture, test_constrained_reply_is_complete) {
+    struct Model {
+        const char * arch, * codec, * gguf;
+        std::vector<std::string> control, user_defined;
+        const char * marker, * hint;   // the model card's
+        std::string think, close;      // around its thoughts
+        std::string answer, end;       // around the answer's text
+        std::string call_header;       // ahead of the call
+        std::string call;              // up to the end of turn
+        std::string tag;               // opens a call; a JSON string can hold it too
+        std::vector<std::string> words = {};  // single tokens the server looks for
+    };
+    // " to" also starts a Muse header: outside of a message, the server takes it for one. The call
+    // and the answer both hold it.
+    const std::string command = "send it to me", args = json{{"command", command}}.dump();
+    const std::string qwen_call = "<tool_call>\n<function=bash>\n<parameter=command>\n" + command +
+        "\n</parameter>\n</function>\n</tool_call>";
+    const Model models[] = {
+        {"muse_glimmer", "muse-glimmer", "LUCE_CHAT_GOLDEN_MUSE_GGUF",
+         {"<|begin_of_text|>", "<|eot|>", "<|eom|>", "<|start|>", "<|message|>"}, {},
+         "", "", " to=self<|message|>", "<|eom|>", " to=user<|message|>", "<|eot|>", " to=bash<|message|>",
+         "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+         "<atem:parameter name=\"command\">" + command + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+         "<atem:function_calls>", {" to", "assistant"}},
+        {"inkling2", "inkling2", "LUCE_CHAT_GOLDEN_INKLING2_GGUF",
+         {"<|begin_of_text|>", "<|content_model_end_sampling|>", "<|end_message|>", "<|message_model|>",
+          "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>",
+          "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|content_xml|>"}, {},
+         "<|end_message|>", "<|end_message|><|message_model|><|content_text|>",
+         "<|message_model|><|content_thinking|>", "<|end_message|>",
+         "<|message_model|><|content_text|>", "<|end_message|><|content_model_end_sampling|>",
+         "<|message_model|>bash", "<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":" + args + "}",
+         "<|content_invoke_tool_json|>"},
+        {"gemma4", "", "LUCE_CHAT_GOLDEN_GEMMA4_GGUF", kGemmaControlTokens, kGemmaUserDefinedTokens,
+         "", "<channel|>\n\n", "<|channel>thought\n", "<channel|>", "", "<turn|>", "",
+         "<|tool_call>call:bash{command:<|\"|>" + command + "<|\"|>}<tool_call|>", "<|tool_call>"},
+        {"qwen35", "qwen3.8", "LUCE_CHAT_GOLDEN_QWEN38_GGUF", kQwenControlTokens, kQwenUserDefinedTokens,
+         "", "\n\nI have to answer now.\n</think>\n\n", "", "</think>", "", "<|im_end|>", "", qwen_call, "<tool_call>"},
+        // Its calls begin like an array.
+        {"nemochonk", "nemochonk", "LUCE_CHAT_GOLDEN_NEMOCHONK_GGUF",
+         {"<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[ARGS]",
+          "[CALL_ID]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[THINK]",
+          "[/THINK]"}, {},
+         "[/THINK]", "", "[THINK]", "[/THINK]", "", "</s>", "", "[TOOL_CALLS]bash[ARGS]" + args, "[TOOL_CALLS]"},
+        // The server reads its thinking tags as text. Its end of turn is not a control token.
+        {"laguna", "", "LUCE_CHAT_GOLDEN_LAGUNA_GGUF",
+         {"〈|EOS|〉"}, {"</assistant>", "<assistant>", "<think>", "</think>", "<tool_call>", "</tool_call>"},
+         "", "", "", "</think>", "", "</assistant>", "",
+         "<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>" + command + "</arg_value>\n</tool_call>",
+         "<tool_call>"},
+        // Its calls begin with two newlines.
+        {"deepseek4", "deepseek4", "LUCE_CHAT_GOLDEN_DEEPSEEK4_GGUF", {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"},
+         {"<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"},
+         "", "", "", "</think>", "", "<｜end▁of▁sentence｜>", "",
+         "\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">" +
+         command + "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", "<｜DSML｜tool_calls>"},
+        // Its tags are control tokens.
+        {"qwen4exp", "qwen4", "LUCE_CHAT_GOLDEN_QWEN4_GGUF",
+         {"<|endoftext|>", "<|im_end|>", "<|im_start|>", "<tool_call>", "</tool_call>", "<think>", "</think>"}, {},
+         "", "", "", "</think>", "", "<|im_end|>", "", qwen_call, "<tool_call>"},
+    };
+
+    const json schema = {{"type", "object"}, {"properties", {{"steps", {{"type", "string"}}}}},
+                         {"required", {"steps"}}, {"additionalProperties", false}};
+    const json format = {{"type", "json_schema"}, {"json_schema", {{"name", "answer"}, {"schema", schema}}}};
+    const json tools = json::array({{{"type", "function"}, {"function", {
+        {"name", "bash"}, {"parameters", {{"type", "object"},
+                                          {"properties", {{"command", {{"type", "string"}}}}}}}}}}});
+    // Any JSON fits its arguments.
+    const json clock = json::array({{{"type", "function"}, {"function", {{"name", "clock"}}}}});
+    // Schemas whose JSON is not an object.
+    const auto root_format = [](const json & root) {
+        return json{{"type", "json_schema"}, {"json_schema", {{"name", "answer"}, {"schema", root}}}};
+    };
+    const json list = root_format({{"type", "array"}, {"items", {{"type", "string"}}}});
+    const json text_only = root_format({{"type", "string"}});
+    const std::string grammar = R"("{\"steps\":\"" [^"]+ "\"}")";
+    enum : unsigned {
+        kCalls = 1,         // the model wants to call the tool, not to answer
+        kLongAnswer = 2,    // its answer is longer than the thinking budget
+        kWithHeader = 4,    // the client's grammar describes the model's header too
+        kShortLimit = 8,    // max_tokens is what the answer and its end take
+        kNamesTag = 16,     // its answer names tags that open a call or the thinking
+        kArray = 32,        // the JSON is an array
+        kString = 64,       // the JSON is a string
+        kThinks = 128,      // the client's grammar has it think first
+    };
+    struct Request {
+        const char * name;
+        json body;
+        unsigned flags = 0;
+    };
+    const Request requests[] = {
+        {"schema", {{"response_format", format}}},
+        {"schema, long answer", {{"response_format", format}}, kLongAnswer},
+        {"schema and tools, answers", {{"response_format", format}, {"tools", tools}}},
+        {"schema and tools, calls", {{"response_format", format}, {"tools", tools}}, kCalls},
+        {"schema and a tool that fits", {{"response_format", format}, {"tools", clock}}},
+        {"schema, no call allowed", {{"response_format", format}, {"tools", clock}, {"tool_choice", "none"}}},
+        {"schema, names a tag", {{"response_format", format}}, kNamesTag},
+        {"schema and tools, names a tag", {{"response_format", format}, {"tools", tools}}, kNamesTag},
+        {"schema, no call allowed, names a tag", {{"response_format", format}, {"tools", tools}, {"tool_choice", "none"}},
+         kNamesTag},
+        {"array, names a tag", {{"response_format", list}}, kArray | kNamesTag},
+        {"array and tools, names a tag", {{"response_format", list}, {"tools", tools}}, kArray | kNamesTag},
+        {"string and tools, names a tag", {{"response_format", text_only}, {"tools", tools}}, kString | kNamesTag},
+        {"schema, short limit", {{"response_format", format}}, kShortLimit},
+        {"forced call", {{"tool_choice", "required"}, {"tools", tools}}, kCalls},
+        {"forced call by name", {{"tool_choice", {{"type", "function"}, {"function", {{"name", "bash"}}}}},
+                                 {"tools", tools}}, kCalls},
+        {"grammar", {{"grammar", "root ::= " + grammar}}},
+        {"grammar, long answer", {{"grammar", "root ::= " + grammar}}, kLongAnswer},
+        {"grammar, short limit", {{"grammar", "root ::= " + grammar}}, kShortLimit},
+        {"grammar, names a tag", {{"grammar", "root ::= " + grammar}}, kNamesTag},
+        {"grammar, no call allowed", {{"grammar", "root ::= " + grammar}, {"tools", clock}, {"tool_choice", "none"}}},
+        {"grammar with the header", json::object(), kWithHeader},
+        {"grammar of a call with its header", {{"tools", tools}}, kWithHeader | kCalls},
+        {"grammar of a thought and an answer", json::object(), kWithHeader | kThinks},
+        // " to=" fits it, the header does not.
+        {"grammar of any words", {{"grammar", R"(root ::= [^<|>\[\]]+)"}}},
+    };
+
+    std::string failures;
+    for (const Model & m : models) {
+        ChatGoldenTokenizer tok(m.gguf, m.control, m.user_defined, m.words);
+        const auto encode = [&](const std::string & text) { return tok.tokenizer.encode(text); };
+        for (const Request & request : requests) {
+            const auto is = [&](unsigned flag) { return (request.flags & flag) != 0; };
+            if ((is(kWithHeader) && m.answer.empty()) ||
+                (is(kShortLimit) && m.think.empty())) continue;  // its thinking would take the limit
+
+            const auto answer_with = [&](const std::string & tag) {
+                std::string value = is(kNamesTag) ? "Write <think>, </think>, <tool_call> or " + tag + " to call bash"
+                                                  : "Press Enter to save";
+                for (int i = 0; is(kLongAnswer) && i < 40; ++i) value += ". Press Enter to save";
+                return is(kArray) ? "[\"" + value + "\"]" : is(kString) ? "\"" + value + "\""
+                                  : "{\"steps\":\"" + value + "\"}";
+            };
+            // Inkling's is a chat marker and no text: the client gets the rest.
+            const bool marker = std::string(m.arch) == "inkling2";
+            const std::string answer = answer_with(m.tag), delivered = answer_with(marker ? "" : m.tag);
+            const std::string text = is(kCalls) ? m.call_header + m.call : m.answer + answer;
+            const std::string thought = "I should answer in JSON.";
+
+            // It wants to think, then to reply in its own format. Where it may not write its header
+            // or the end of its message, it goes on without.
+            WilfulModel model;
+            model.n_vocab = tok.tokenizer.vocab_size();
+            model.ends = {tok.tokenizer.eos_id(), tok.tokenizer.eos_chat_id()};
+            model.close = encode(m.close);
+            model.thinking = encode(m.think + thought + "\n" + m.close);
+            model.answers = {encode(text + m.end), encode(text), encode(answer + m.end), encode(answer)};
+            for (const size_t i : {1, 3}) model.answers[i].push_back(tok.tokenizer.eos_chat_id());
+            // Behind a refused thought, the sampler takes a reply over a call: a model that would open
+            // one itself calls right away. (A header is part of both.)
+            if (is(kCalls) && !m.think.empty() && m.call_header.empty()) model.thinking.clear();
+            model.next_answers = {encode("\n\n" + text + m.end), encode(text + m.end)};
+
+            json body = request.body;
+            if (is(kWithHeader)) {
+                // A JSON string is a GBNF literal.
+                const auto literal = [](const std::string & s) { return json(s).dump() + " "; };
+                body["grammar"] = "root ::= " +
+                    (is(kThinks) ? literal(m.think) + "[^<|>]+ " + literal(m.close) : "") +
+                    (is(kCalls) ? literal(m.call_header) + ".*" : literal(m.answer) + grammar);
+            }
+            body["model"] = "test";
+            body["messages"] = json::array({{{"role", "user"}, {"content", "How do I save?"}}});
+            body["max_tokens"] = is(kShortLimit) ? encode(answer).size() + 1 : 4096;
+            body["temperature"] = 0;
+            body["tool_checks"] = false;
+            body["thinking"] = {{"type", "enabled"}, {"budget_tokens", is(kLongAnswer) ? 100 : 2048}};
+
+            for (const bool concurrent : {false, true}) for (const bool stream : {false, true}) {
+                std::unique_ptr<ModelBackend> backend;
+                const WilfulBackend * served = nullptr;
+                if (concurrent) {
+                    auto owner = std::make_unique<WilfulBatchBackend>();
+                    owner->engine.model = model;
+                    backend = std::move(owner);
+                } else {
+                    auto owner = std::make_unique<WilfulBackend>();
+                    owner->model = model;
+                    served = owner.get();
+                    backend = std::move(owner);
+                }
+                LuceEngine engine(std::move(backend));
+                ServerConfig config;
+                config.arch = m.arch;
+                config.chat_codec = m.codec;
+                config.max_ctx = 8192;
+                config.prefix_cache_cap = 0;
+                config.admission_coalesce_ms = 0;
+                config.think_max_tokens = 4096;
+                config.hard_limit_reply_budget = 1024;
+                http_detail::configure_thinking_markers(config, tok.tokenizer, m.marker, m.hint);
+                HttpServer server(engine, tok.tokenizer, config);
+                server.set_chat_format(chat_format_for_arch(config.arch));
+                TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+                body["stream"] = stream;
+                const ChatReply reply = send_chat(server, body);
+                // A client's own grammar holds to the end.
+                TEST_ASSERT_MSG(!served || served->released == (is(kCalls) && !is(kWithHeader)),
+                                std::string(m.arch) + ", " + request.name);
+
+                const bool replied = is(kCalls)
+                    ? reply.content.empty() && reply.finish == "tool_calls" && reply.calls.size() == 1 &&
+                          reply.calls[0].first == "bash" &&
+                          json::parse(reply.calls[0].second, nullptr, false) == json::parse(args)
+                    : reply.content == delivered && reply.finish == "stop" && reply.calls.empty();
+                // Only a prompt that opens the thinking keeps the constraint waiting.
+                const bool thinks = m.think.empty() || is(kThinks);
+                if (replied && (reply.reasoning.find(thought) != std::string::npos) == thinks) continue;
+                failures += std::string(m.arch) + ", " + request.name + (concurrent ? ", concurrent" : "") +
+                            (stream ? ", stream" : "") + ": finish " + reply.finish + ", " +
+                            std::to_string(reply.calls.size()) + " calls, content " +
+                            json(utf8_sanitize(reply.content.substr(0, 100))).dump() + ", reasoning " +
+                            json(utf8_sanitize(reply.reasoning.substr(0, 60))).dump() + "\n";
+            }
+        }
+    }
+    TEST_ASSERT_MSG(failures.empty(), failures);
 }
 
 TEST_CASE(ServerUnitFixture, test_default_reasoning_effort_applies_with_tool_checks) {

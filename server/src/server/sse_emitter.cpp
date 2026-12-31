@@ -32,6 +32,15 @@ static bool starts_with_potential_bare_json_tool(const std::string & text,
 }
 
 
+// Whether a reply begins with a JSON object, array or string. "[T" begins
+// Mistral's calls, "[TOOL_CALLS]".
+static bool begins_json(const std::string & text) {
+    const size_t first = text.find_first_not_of(" \t\n\r");
+    if (first == std::string::npos) return false;
+    if (text[first] == '[') return first + 1 < text.size() && text[first + 1] != 'T';
+    return text[first] == '{' || text[first] == '"';
+}
+
 static std::string gen_prefixed_item_id(const char * prefix) {
     static std::atomic<uint64_t> ctr{0};
     char buf[48];
@@ -640,8 +649,8 @@ std::vector<std::string> SseEmitter::emit_token(const std::string & raw_piece, b
         raw_piece.find(THINK_OPEN) != std::string::npos || piece_has_raw_open;
     const bool entry_is_think_opener =
         (mode_ == StreamMode::CONTENT &&
-         (think_tags_are_tokens_ ? (boundary && piece_is_open)
-                                 : piece_has_open_text)) ||
+         (text_think_tags() ? piece_has_open_text
+                            : (boundary && piece_is_open))) ||
         (inc_pending_exit_to_content && boundary && piece_is_open);
     const bool in_reasoning_phase =
         mode_ == StreamMode::REASONING || entry_is_think_opener ||
@@ -807,7 +816,7 @@ std::pair<size_t, size_t> SseEmitter::find_text_think_tag(
         const char * canonical, size_t canonical_len,
         const std::string & raw_marker) const {
     std::pair<size_t, size_t> best{std::string::npos, 0};
-    if (think_tags_are_tokens_) return best;
+    if (!text_think_tags()) return best;
     const size_t at = window_.find(canonical);
     if (at != std::string::npos) best = {at, canonical_len};
     if (!raw_marker.empty()) {
@@ -830,7 +839,7 @@ std::pair<size_t, size_t> SseEmitter::find_text_think_close() const {
 }
 
 size_t SseEmitter::think_marker_holdback() const {
-    if (think_tags_are_tokens_) return 0;
+    if (!text_think_tags()) return 0;
     size_t n = THINK_CLOSE_LEN;
     n = std::max(n, think_open_marker_.size());
     n = std::max(n, think_close_marker_.size());
@@ -961,6 +970,11 @@ void SseEmitter::run_window(std::vector<std::string> & out) {
                 break;
             }
             window_.erase(0, first);
+        }
+        if (json_answer_ && !in_json_answer_ && begins_json(window_) &&
+            accumulated_content_.find_first_not_of(" \t\n\r") == std::string::npos) {
+            in_json_answer_ = true;
+            tools_ = nullptr;  // no call follows the answer either
         }
         // Look for <think>, </think>, or supported tool-call starts.
         const auto open_tag = find_text_think_open();
