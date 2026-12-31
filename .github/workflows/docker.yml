@@ -100,12 +100,13 @@ jobs:
         variant: [cuda12, rocm]
     steps:
       - name: Free runner disk space
-        # Targeted removal of large unused preinstalled SDKs (~25-30 GB freed
-        # in ~15s vs 2.5-3.5m for jlumbroso/free-disk-space).
+        # Parallel targeted removal of large unused preinstalled SDKs (~25-30 GB
+        # freed in ~20s vs 2.5-3.5m for jlumbroso/free-disk-space).
         run: |
           df -h /
           sudo swapoff -a || true
-          sudo rm -rf \
+          pids=()
+          for d in \
             /mnt/swapfile \
             /usr/share/dotnet \
             /usr/local/lib/android \
@@ -117,8 +118,16 @@ jobs:
             /opt/hostedtoolcache/Ruby \
             /opt/hostedtoolcache/PyPy \
             /usr/share/swift \
-            /usr/local/share/boost
+            /usr/local/share/boost; do
+            sudo rm -rf "$d" &
+            pids+=($!)
+          done
+          status=0
+          for p in "${pids[@]}"; do
+            wait "$p" || status=1
+          done
           df -h /
+          exit "$status"
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:

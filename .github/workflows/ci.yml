@@ -181,13 +181,16 @@ jobs:
           restore-keys: |
             ccache-linux-cuda128-sm86-
 
-      - name: Add a last-resort Ubuntu mirror outside Canonical's DNS
+      - name: Configure apt mirror and fast dpkg unpack
         # The CUDA install below runs apt. The runner reads its Ubuntu mirrors from
         # /etc/apt/apt-mirrors.txt and tries them in priority order, but all three are
         # ubuntu.com names, so a Canonical DNS outage fails every apt install. kernel.org
         # mirrors the same signed archive (apt still checks it against the Ubuntu keys) and
-        # is only reached when the three runner mirrors fail.
-        run: printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+        # is only reached when the three runner mirrors fail. force-unsafe-io skips per-file
+        # fsync during dpkg unpack on ephemeral CI runners.
+        run: |
+          printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+          printf 'force-unsafe-io\n' | sudo tee /etc/dpkg/dpkg.cfg.d/99-unsafe-io >/dev/null
 
       - uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
         with:
@@ -218,7 +221,7 @@ jobs:
           gen=()
           command -v ninja >/dev/null && gen=(-G Ninja)
           cmake -B build "${gen[@]}" \
-            -DCMAKE_CUDA_ARCHITECTURES="86" \
+            -DCMAKE_CUDA_ARCHITECTURES="86-real" \
             -DLUCE_ENABLE_BSA=OFF \
             -DLUCE_FA_ALL_QUANTS=OFF \
             -DGGML_CCACHE=OFF \
@@ -270,8 +273,10 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
-      - name: Add a last-resort Ubuntu mirror outside Canonical's DNS
-        run: printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+      - name: Configure apt mirror and fast dpkg unpack
+        run: |
+          printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:4\n' | sudo tee -a /etc/apt/apt-mirrors.txt
+          printf 'force-unsafe-io\n' | sudo tee /etc/dpkg/dpkg.cfg.d/99-unsafe-io >/dev/null
 
       - uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
         with:
@@ -1077,7 +1082,7 @@ jobs:
           set "CODECS_CACHE=%RUNNER_TEMP:\=/%/image-codecs-cache"
           cmake -B build -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_CUDA_ARCHITECTURES="75" ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-real" ^
             -DLUCE_ENABLE_BSA=OFF ^
             -DLUCE_FA_ALL_QUANTS=OFF ^
             -DGGML_CCACHE=OFF ^
