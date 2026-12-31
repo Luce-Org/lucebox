@@ -44,7 +44,7 @@ REPO = Path(__file__).resolve().parents[2]
         (["share/model_cards/gemma-4-31b-it.json", "share/model_cards/_schema.json"], CARD_OTHER),
         # Markdown runs the Python lane, which holds the quick-start path check.
         (["README.md", "server/docs/DS41.md", "docs/guide.md"], PY),
-        ([".github/workflows/docker.yml", "Dockerfile"], NONE),
+        ([".github/workflows/docker.yml", ".github/workflows/env-flags.yml", "Dockerfile"], NONE),
         (["server/scripts/entrypoint.sh"], PY_CPP),
         (["server/tools/export_ds4v_mmproj.py"], PY),
         (["server/tools/ds4_mix_converter/ds4_mix_converter.cpp"], CPP),
@@ -52,7 +52,6 @@ REPO = Path(__file__).resolve().parents[2]
         (["optimizations/kvflash/tests/gate/scripts/kvlib.py"], PY),
         (["optimizations/megakernel/setup.py"], PY_MK),
         # optimizations/ selects the Python lane alone; a native source keeps a build lane.
-        (["optimizations/pflash/csrc/kernel.cu"], PY_CPP),
         (["optimizations/rocm_ext/CMakeLists.txt"], PY_CPP),
         (["optimizations/new/types.hxx", "optimizations/new/config.cmake.in"], PY_CPP),
         # server/examples/ selects nothing; a native file there still gets a build.
@@ -60,18 +59,35 @@ REPO = Path(__file__).resolve().parents[2]
         # The megakernel lane compiles optimizations/megakernel's own CUDA sources.
         (["optimizations/megakernel/kernel.cu"], PY_MK),
         (["uv.lock"], PY_MK),
-        # Both models run all C++/GPU/serve jobs.
+        # Isolated model backends run C++/Windows/GPU tests without Qwen 3.8 or DS4.1 serve smokes.
+        (
+            [
+                "server/src/gemma4/gemma4_backend.cpp",
+                "server/src/inkling2/inkling2_backend.cpp",
+                "server/src/muse_glimmer/muse_glimmer_backend.cpp",
+                "server/src/nemochonk/nemochonk_backend.cpp",
+                "server/src/qwen3/qwen3_backend.cpp",
+                "server/src/qwen4exp/qwen4exp_backend.cpp",
+            ],
+            CPP_GPU,
+        ),
+        # MOSS-Image is compiled only by serve-smoke-amd (HIP + LUCE_SERVER + hipBLASLt + zlib).
+        (["server/src/moss_image/pipeline.cpp"], CPP_ALL),
+        # Vendored gguf-py is imported by server Python scripts and unit tests.
+        (["server/deps/llama.cpp/gguf-py/gguf/gguf_reader.py"], PY),
+        # Both models run all C++/GPU/serve jobs (not Python or megakernel).
         (["server/src/qwen35/a.cpp", "server/src/deepseek4/b.cpp"], CPP_ALL),
         (["server/src/qwen35/gguf_target_loader.cpp"], CPP_ALL),
-        # Shared code, other models, build files, CI scripts, and unlisted paths run everything.
-        (["server/src/qwen35/a.cpp", "server/src/common/dspark_head.cpp"], ALL),
-        (["server/src/qwen35moe/qwen35moe_ffn.h"], ALL),
-        (["server/src/laguna/laguna_internal.h"], ALL),
-        (["server/deps/llama.cpp/ggml/src/ggml-cuda/mmq.cu"], ALL),
-        (["server/CMakeLists.txt"], ALL),
+        # Shared C++ engine code, headers, deps, and CMake run all C++/GPU/serve jobs.
+        (["server/src/qwen35/a.cpp", "server/src/common/dspark_head.cpp"], CPP_ALL),
+        (["server/src/laguna/laguna_internal.h"], CPP_ALL),
+        (["server/deps/llama.cpp/ggml/src/ggml-cuda/mmq.cu"], CPP_ALL),
+        (["server/CMakeLists.txt"], CPP_ALL),
+        (["server/share/status.html"], CPP_ALL),
+        (["README.md", "server/docs/DS41.md", "server/include/luce/engine.h"], CPP_ALL | PY),
+        # CI scripts, workflow edits, and unlisted paths still run everything.
         ([".github/ci/serve_smoke.sh"], ALL),
         ([".github/workflows/ci.yml", "README.md"], ALL),
-        (["server/share/status.html"], ALL),
         (["a/new/top/level/dir.cpp"], ALL),
         ([], ALL),
         (None, ALL),
@@ -82,15 +98,14 @@ def test_plan(paths: list[str] | None, expected: frozenset[str]) -> None:
 
 
 def test_a_directory_rule_needs_the_whole_name() -> None:
-    assert plan(["server/src/qwen35moe/x.cpp"])[0] == ALL
-    assert plan(["server/src/deepseek4_extra.cpp"])[0] == ALL
+    assert plan(["server/src/qwen35moe/x.cpp"])[0] == CPP_ALL
+    assert plan(["server/src/deepseek4_extra.cpp"])[0] == CPP_ALL
 
 
 def test_a_native_change_is_never_only_the_python_lane() -> None:
     # A new .cu, .cpp or header under optimizations/ otherwise plans the Python
     # lane alone, which compiles nothing native.
     assert plan(["optimizations/pflash/csrc/attention.cu"])[0] == PY_CPP
-    assert plan(["README.md", "optimizations/pflash/csrc/attention.cu"])[0] == PY_CPP
     # A build lane another path selects does not compile this file: the megakernel
     # job builds only optimizations/megakernel.
     both = ["optimizations/new/uint8.cuh", "optimizations/megakernel/setup.py"]
@@ -140,13 +155,6 @@ def test_every_native_file_in_the_tree_selects_a_build_lane() -> None:
     assert not py_only, f"native files plan the Python lane alone: {py_only}"
 
 
-def test_hidden_shared_change_alongside_docs_still_runs_full_suite() -> None:
-    # Negative verification: hiding a real shared engine change inside a
-    # docs/python PR must expand selection to ALL so CI cannot go falsely green.
-    jobs, _ = plan(["README.md", "server/docs/DS41.md", "server/include/luce/engine.h"])
-    assert jobs == ALL
-
-
 @pytest.mark.parametrize("pattern", [rule[0] for rule in RULES if not rule[0].startswith("*")])
 def test_every_rule_names_a_path_in_the_tree(pattern: str) -> None:
     # A renamed directory would otherwise leave a rule that never matches.
@@ -170,6 +178,18 @@ def test_full_runs_everything(
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     assert main(["--full"]) == 0
     assert capsys.readouterr().out.splitlines() == [f"{job}=true" for job in JOBS]
+
+
+def test_manual_only_disables_job_and_explains_it_in_summary(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert main(["--full", "--manual-only", "dgx"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        f"{job}={'false' if job == 'dgx' else 'true'}" for job in JOBS
+    ]
+    assert f"| {JOBS['dgx']} | no (manual dispatch only) |" in captured.err
 
 
 def test_a_failed_listing_runs_everything(

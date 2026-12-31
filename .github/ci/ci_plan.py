@@ -57,18 +57,30 @@ RULES = [
     (".github/workflows/compact-commits.yml", NONE, "unrelated workflow (commit compaction bot)"),
     (".github/workflows/ci-fix.yml", NONE, "unrelated workflow (CI fix bot)"),
     (".github/workflows/commit-style.yml", NONE, "unrelated workflow (commit style)"),
+    (".github/workflows/env-flags.yml", NONE, "unrelated workflow (env flag policy)"),
     (".github/workflows/speed-profile.yml", NONE, "unrelated workflow (speed profile)"),
     (".github/", ALL, "other GitHub configuration"),
     # Each model's own code. qwen35 and deepseek4 include none of each other's
     # headers, and at link level (nm over a luce_server build, 2026-10-29) DeepSeek
     # links only gguf_target_loader.cpp from qwen35 (CpuEmbedder, which its prefill
     # and DSpark embed with); deepseek4's files are linked only by backend_factory
-    # and the MoE IPC path, which dense Qwen 3.8 doesn't run. Other model
-    # directories run everything: qwen35's graph includes qwen35moe and
-    # bailingmoe3 headers, luce_common includes laguna's.
+    # and the MoE IPC path, which dense Qwen 3.8 doesn't run.
     ("server/src/qwen35/gguf_target_loader.cpp", CPP_ALL, "code both models link"),
     ("server/src/qwen35/", CPP_QWEN38, "Qwen 3.8 27B's code"),
     ("server/src/deepseek4/", CPP_DS41, "DeepSeek V4.1's code"),
+    # Isolated model backends: neither qwen35 nor deepseek4 includes their
+    # headers (wired only into backend_factory / ipc / server_main for their
+    # own architectures), so C++/GPU builds and tests cover them without
+    # serving Qwen 3.8 or DeepSeek V4.1. qwen35moe, bailingmoe3, and laguna
+    # stay on CPP_ALL below because qwen35 and luce_common include their
+    # headers; moss_image stays on CPP_ALL because only serve-smoke-amd
+    # compiles luce_server with HIP + hipBLASLt + zlib.
+    ("server/src/gemma4/", CPP_GPU, "Gemma 4's code (neither served model uses it)"),
+    ("server/src/inkling2/", CPP_GPU, "Inkling 2's code (neither served model uses it)"),
+    ("server/src/muse_glimmer/", CPP_GPU, "Muse Glimmer's code (neither served model uses it)"),
+    ("server/src/nemochonk/", CPP_GPU, "NemoChonk's code (neither served model uses it)"),
+    ("server/src/qwen3/", CPP_GPU, "Qwen 3's code (neither served model uses it)"),
+    ("server/src/qwen4exp/", CPP_GPU, "Qwen 4 Exp's code (neither served model uses it)"),
     ("server/share/deepseek41/", DS41_PROFILE, "the ds41-halo profile's files"),
     # The model cards: sampler defaults and launch profiles. Only the served
     # models' cards change what the serve checks run.
@@ -103,6 +115,18 @@ RULES = [
     ("server/tools/", NONE, "standalone engine tools CI does not build"),
     ("server/examples/chat.py", PY, "chat CLI example (covered by test_chat_stream.py)"),
     ("server/examples/", NONE, "example programs CI does not build"),
+    # Remaining C++/CUDA/CMake engine tree: runs every C++, Windows, GPU, and
+    # serve-smoke lane, while skipping the unrelated Python workspace and
+    # megakernel CUDAExtension jobs (optimizations/megakernel has no dependency
+    # on server/). Specific server/ rules above still take precedence.
+    ("server/deps/llama.cpp/gguf-py/", PY, "vendored gguf Python package (imported by server scripts)"),
+    ("server/src/", CPP_ALL, "shared C++ engine code"),
+    ("server/include/", CPP_ALL, "C++ engine headers"),
+    ("server/hip_compat/", CPP_ALL, "HIP compatibility headers"),
+    ("server/deps/", CPP_ALL, "vendored C++/CUDA dependencies"),
+    ("server/cmake/", CPP_ALL, "CMake build modules"),
+    ("server/CMakeLists.txt", CPP_ALL, "C++ build configuration"),
+    ("server/share/", CPP_ALL, "server runtime assets"),
     ("Dockerfile", NONE, "container files (covered by docker.yml)"),
     ("Dockerfile.rocm", NONE, "container files (covered by docker.yml)"),
     ("docker-bake.hcl", NONE, "container files (covered by docker.yml)"),
@@ -111,7 +135,7 @@ RULES = [
     ("LICENSE", NONE, "repository metadata"),
     ("Makefile", PY, "Makefile"),
 ]
-UNKNOWN = "code no rule narrows (shared code, other models, build files)"
+UNKNOWN = "unlisted paths (no rule matches)"
 
 # Native sources are compiled, not imported: no Python test would notice a change
 # that breaks their build. A directory rule may still route one to the Python
@@ -188,6 +212,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--full", action="store_true", help="run everything")
+    parser.add_argument(
+        "--manual-only",
+        action="append",
+        default=[],
+        choices=tuple(JOBS),
+        help="mark a job skipped in this run (manual dispatch only)",
+    )
     args = parser.parse_args(argv)
 
     if args.full:
@@ -202,16 +233,24 @@ def main(argv: list[str] | None = None) -> int:
             # stdout is $GITHUB_OUTPUT, so the warning goes to stderr.
             detail = " ".join(str(getattr(error, "stderr", "") or error).split())
             print(
-                f"::warning::could not list the changed files, so everything runs: {detail}",
+                f"::warning::could not list the changed files, so all eligible jobs run: {detail}",
                 file=sys.stderr,
             )
         jobs, reasons = plan(paths)
 
+    manual_only = frozenset(args.manual_only)
+    effective_jobs = jobs - manual_only
+
     for job in JOBS:
-        print(f"{job}={'true' if job in jobs else 'false'}")
+        print(f"{job}={'true' if job in effective_jobs else 'false'}")
+
+    def status_label(job: str) -> str:
+        if job in manual_only:
+            return "no (manual dispatch only)"
+        return "yes" if job in effective_jobs else "no"
 
     lines = ["## CI plan", "", "| Job | Runs |", "|---|---|"]
-    lines += [f"| {name} | {'yes' if job in jobs else 'no'} |" for job, name in JOBS.items()]
+    lines += [f"| {name} | {status_label(job)} |" for job, name in JOBS.items()]
     lines += ["", "Changed files, by what decided them:", ""]
     for why, group in reasons.items():
         shown = ", ".join(f"`{path}`" for path in group[:8])

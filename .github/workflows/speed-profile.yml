@@ -11,12 +11,16 @@ name: Speed Profile
 # trend first; a soft threshold can come later once a baseline + variance band exist.
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - 'server/**'
-      - 'optimizations/**'
-      - '.github/workflows/speed-profile.yml'
+  # TEMPORARY (2026-12-30): disabled while lucebox-rtx3090 is offline so PRs do
+  # not spawn ~120+/week skipped runs (and cascade into ci-fix.yml workflow_run).
+  # Uncomment this block alongside dropping the job-level workflow_dispatch guard
+  # once the 3090 runner is back online.
+  # pull_request:
+  #   branches: [main]
+  #   paths:
+  #     - 'server/**'
+  #     - 'optimizations/**'
+  #     - '.github/workflows/speed-profile.yml'
   workflow_dispatch:
 
 permissions:
