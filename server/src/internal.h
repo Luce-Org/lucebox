@@ -1207,7 +1207,9 @@ ggml_tensor * build_qwen35_layer(
     ggml_tensor *         q_tail_capture = nullptr,
     int                   q_tail_start = 0,
     ggml_tensor *         kv_write_rows = nullptr,
-    ggml_tensor *         parent_ids = nullptr);
+    ggml_tensor *         parent_ids = nullptr,
+    ggml_tensor *         causal_kv_start = nullptr,
+    int                   causal_win_len_padded = 0);
 
 // Overload that also exposes the MoE router selection tensor (if MoE layer).
 ggml_tensor * build_qwen35_layer(

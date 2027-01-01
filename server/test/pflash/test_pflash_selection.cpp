@@ -735,9 +735,10 @@ TEST_CASE(PFlashSelectionFixture, adjacent_segment_key_cosine_cpu_computes_katt_
         luce::common::pflash_adjacent_segment_key_cosine_cpu(
             h_keys.data(), n_tok, k_dim, gsegs, kcos_cpu, &kbar_cpu, h_mass.data(), &katt_cpu);
 
-        // Also verify NaN and large-magnitude (1e20) parity: GPU must write explicit zeros
-        // (not NaN) on invalid rows and use double-precision norm so 1e20 does not overflow.
-        std::vector<float> h_edge((size_t) 6 * (size_t) k_dim, 0.0f);
+        // Also verify NaN, large-magnitude (1e20, 1e35), +Inf mass, and sub-threshold mass (1e-20)
+        // parity: GPU must write explicit zeros (not NaN) on invalid rows, fall back to k_bar on
+        // invalid/tiny mass, and use scale-safe FP32 norm so 1e20/1e35 do not overflow.
+        std::vector<float> h_edge((size_t) 10 * (size_t) k_dim, 0.0f);
         for (int d = 0; d < k_dim; ++d) {
             h_edge[(size_t) 0 * k_dim + d] = std::numeric_limits<float>::quiet_NaN();
             h_edge[(size_t) 1 * k_dim + d] = 1.0f;
@@ -745,12 +746,20 @@ TEST_CASE(PFlashSelectionFixture, adjacent_segment_key_cosine_cpu_computes_katt_
             h_edge[(size_t) 3 * k_dim + d] = (d == 0) ? 1e20f : 0.0f;
             h_edge[(size_t) 4 * k_dim + d] = (d == 1) ? 1e20f : 0.0f;
             h_edge[(size_t) 5 * k_dim + d] = (d == 1) ? 1e20f : 0.0f;
+            h_edge[(size_t) 6 * k_dim + d] = (d == 2) ? 1e35f : 0.0f;
+            h_edge[(size_t) 7 * k_dim + d] = (d == 2) ? 1e35f : 0.0f;
+            h_edge[(size_t) 8 * k_dim + d] = (d == 3) ? 1.0f : 0.0f;
+            h_edge[(size_t) 9 * k_dim + d] = (d == 3) ? 1.0f : 0.0f;
         }
-        std::vector<float> h_edge_mass(6, 1.0f);
-        const std::vector<luce::common::PFlashTokenSpan> esegs{{0, 2}, {2, 4}, {4, 6}};
+        std::vector<float> h_edge_mass(10, 1.0f);
+        h_edge_mass[6] = std::numeric_limits<float>::infinity();
+        h_edge_mass[7] = 1.0f;
+        h_edge_mass[8] = 1e-20f;
+        h_edge_mass[9] = 1e-20f;
+        const std::vector<luce::common::PFlashTokenSpan> esegs{{0, 2}, {2, 4}, {4, 6}, {6, 8}, {8, 10}};
         std::vector<float> ekcos_cpu, ekbar_cpu, ekatt_cpu;
         luce::common::pflash_adjacent_segment_key_cosine_cpu(
-            h_edge.data(), 6, k_dim, esegs, ekcos_cpu, &ekbar_cpu, h_edge_mass.data(), &ekatt_cpu);
+            h_edge.data(), 10, k_dim, esegs, ekcos_cpu, &ekbar_cpu, h_edge_mass.data(), &ekatt_cpu);
 
         ggml_init_params ip{};
         ip.mem_size = 8 * ggml_tensor_overhead() + 4096;
@@ -761,7 +770,7 @@ TEST_CASE(PFlashSelectionFixture, adjacent_segment_key_cosine_cpu_computes_katt_
         REQUIRE(ggml_backend_is_cuda(gpu));
 #endif
         ggml_tensor * keys_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hk, n_tok);
-        ggml_tensor * edge_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hk, 6);
+        ggml_tensor * edge_t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, Hk, 10);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
         REQUIRE(buf != nullptr);
         ggml_backend_tensor_set(keys_t, h_keys.data(), 0, h_keys.size() * sizeof(float));
@@ -788,6 +797,9 @@ TEST_CASE(PFlashSelectionFixture, adjacent_segment_key_cosine_cpu_computes_katt_
         }
         REQUIRE(std::fabs(ekbar_gpu[(size_t) 1 * k_dim + 0] - 1.0f) < 1e-5f);
         REQUIRE(std::fabs(ekbar_gpu[(size_t) 2 * k_dim + 1] - 1.0f) < 1e-5f);
+        REQUIRE(std::fabs(ekbar_gpu[(size_t) 3 * k_dim + 2] - 1.0f) < 1e-5f);
+        REQUIRE(std::fabs(ekatt_gpu[(size_t) 3 * k_dim + 2] - 1.0f) < 1e-5f);
+        REQUIRE(std::fabs(ekatt_gpu[(size_t) 4 * k_dim + 3] - 1.0f) < 1e-5f);
 
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);

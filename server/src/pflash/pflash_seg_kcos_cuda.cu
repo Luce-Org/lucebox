@@ -14,6 +14,88 @@ namespace {
 
 constexpr int kBlock = 256;
 
+__device__ __forceinline__ float block_reduce_max(float val, float * s_reduce) {
+    s_reduce[threadIdx.x] = val;
+    __syncthreads();
+    for (int stride = kBlock / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_reduce[threadIdx.x] = fmaxf(s_reduce[threadIdx.x], s_reduce[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    const float out = s_reduce[0];
+    __syncthreads();
+    return out;
+}
+
+__device__ __forceinline__ float block_reduce_sum(float val, float * s_reduce) {
+    s_reduce[threadIdx.x] = val;
+    __syncthreads();
+    for (int stride = kBlock / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_reduce[threadIdx.x] += s_reduce[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    const float out = s_reduce[0];
+    __syncthreads();
+    return out;
+}
+
+// Scale-safe pure-FP32 L2 normalization: avoids overflow at 1e20..FLT_MAX and underflow down to 1e-38
+// without any device FP64 arithmetic. Writes fallback[d] (or 0.0f) when non-finite or below 1e-8.
+__device__ void block_l2_normalize_fp32(
+        float * vec,
+        int k_dim,
+        float * s_reduce,
+        uint32_t * s_flag,
+        const float * fallback) {
+    if (threadIdx.x == 0) *s_flag = 0u;
+    __syncthreads();
+    float local_max = 0.0f;
+    bool local_bad = false;
+    for (int d = threadIdx.x; d < k_dim; d += kBlock) {
+        const float v = vec[d];
+        if (!isfinite(v)) {
+            local_bad = true;
+        } else {
+            const float av = fabsf(v);
+            if (av > local_max) local_max = av;
+        }
+    }
+    if (local_bad) atomicOr(s_flag, 1u);
+    const float vmax = block_reduce_max(local_max, s_reduce);
+    const bool ok_max = (*s_flag == 0u) && (vmax > 0.0f) && isfinite(vmax);
+
+    float s_norm = 0.0f;
+    if (ok_max) {
+        const float inv_vmax = 1.0f / vmax;
+        float local_sq = 0.0f;
+        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
+            const float r = vec[d] * inv_vmax;
+            local_sq = fmaf(r, r, local_sq);
+        }
+        s_norm = sqrtf(block_reduce_sum(local_sq, s_reduce));
+    }
+
+    const bool ok = ok_max && isfinite(s_norm) && (s_norm > 0.0f) && (vmax > (1e-8f / s_norm));
+    if (ok) {
+        const float inv_vmax = 1.0f / vmax;
+        const float inv_sn = 1.0f / s_norm;
+        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
+            vec[d] = (vec[d] * inv_vmax) * inv_sn;
+        }
+    } else if (fallback) {
+        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
+            vec[d] = fallback[d];
+        }
+    } else {
+        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
+            vec[d] = 0.0f;
+        }
+    }
+}
+
 // Grid: N blocks (one block per segment), blockDim = 256.
 // Accumulates mean key vector `k_bar` (and optionally mass-weighted key vector `k_att`)
 // for segment i in a single pass over `keys`, L2-normalizing in-place.
@@ -33,32 +115,55 @@ __global__ void pflash_seg_mean_keys_kernel(
     const float inv_len = len > 0 ? (1.0f / (float) len) : 0.0f;
     const bool do_katt = (token_mass != nullptr && seg_katt != nullptr);
 
-    float inv_sum_m = 0.0f;
+    __shared__ float s_reduce[kBlock];
+    __shared__ uint32_t s_flag;
+
+    bool use_att = false;
+    float m_max = 0.0f;
+    float inv_scaled_msum = 0.0f;
     if (do_katt && len > 0) {
-        double sm = 0.0;
-        for (int t = begin; t < end; ++t) {
+        if (threadIdx.x == 0) s_flag = 0u;
+        __syncthreads();
+        float local_mmax = 0.0f;
+        bool local_mbad = false;
+        for (int t = begin + threadIdx.x; t < end; t += kBlock) {
             const float mt = token_mass[t];
-            if (mt > 0.0f) sm += (double) mt;
+            if (mt > 0.0f) {
+                if (!isfinite(mt)) local_mbad = true;
+                else if (mt > local_mmax) local_mmax = mt;
+            }
         }
-        if (sm > 1e-18 && isfinite(sm)) {
-            inv_sum_m = (float) (1.0 / sm);
+        if (local_mbad) atomicOr(&s_flag, 1u);
+        m_max = block_reduce_max(local_mmax, s_reduce);
+        if (s_flag == 0u && m_max > 0.0f && isfinite(m_max)) {
+            const float inv_mmax = 1.0f / m_max;
+            float local_msum = 0.0f;
+            for (int t = begin + threadIdx.x; t < end; t += kBlock) {
+                const float mt = token_mass[t];
+                if (mt > 0.0f && isfinite(mt)) local_msum += mt * inv_mmax;
+            }
+            const float scaled_msum = block_reduce_sum(local_msum, s_reduce);
+            if (scaled_msum > 0.0f && isfinite(scaled_msum) && (m_max > (1e-18f / scaled_msum))) {
+                use_att = true;
+                inv_scaled_msum = 1.0f / scaled_msum;
+            }
         }
     }
 
     float * dst = seg_keys + (size_t) seg * (size_t) k_dim;
     float * dst_att = do_katt ? (seg_katt + (size_t) seg * (size_t) k_dim) : nullptr;
-    double local_sq = 0.0;
-    double local_sq_att = 0.0;
+    const float inv_mmax_w = use_att ? (1.0f / m_max) : 0.0f;
     for (int d = threadIdx.x; d < k_dim; d += kBlock) {
         float acc = 0.0f;
         float acc_att = 0.0f;
-        if (do_katt && inv_sum_m > 0.0f) {
+        if (use_att) {
             for (int t = begin; t < end; ++t) {
                 const float kv = keys[(size_t) t * (size_t) k_dim + (size_t) d];
                 acc += kv;
                 const float mt = token_mass[t];
                 if (mt > 0.0f) {
-                    acc_att += (mt * inv_sum_m) * kv;
+                    const float wt = (mt * inv_mmax_w) * inv_scaled_msum;
+                    acc_att = fmaf(wt, kv, acc_att);
                 }
             }
         } else {
@@ -66,52 +171,17 @@ __global__ void pflash_seg_mean_keys_kernel(
                 acc += keys[(size_t) t * (size_t) k_dim + (size_t) d];
             }
         }
-        const float m = acc * inv_len;
-        dst[d] = m;
-        local_sq += (double) m * (double) m;
+        dst[d] = acc * inv_len;
         if (do_katt) {
             dst_att[d] = acc_att;
-            local_sq_att += (double) acc_att * (double) acc_att;
         }
     }
 
-    __shared__ double s_reduce[kBlock];
-    s_reduce[threadIdx.x] = local_sq;
-    __syncthreads();
-    for (int stride = kBlock / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            s_reduce[threadIdx.x] += s_reduce[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    const double norm_sq = s_reduce[0];
-    if (norm_sq > 1e-16 && isfinite(norm_sq)) {
-        const float inv_norm = (float) (1.0 / sqrt(norm_sq));
-        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
-            dst[d] *= inv_norm;
-        }
-    } else {
-        for (int d = threadIdx.x; d < k_dim; d += kBlock) {
-            dst[d] = 0.0f;
-        }
-    }
+    block_l2_normalize_fp32(dst, k_dim, s_reduce, &s_flag, nullptr);
 
     if (do_katt) {
-        __syncthreads();
-        s_reduce[threadIdx.x] = local_sq_att;
-        __syncthreads();
-        for (int stride = kBlock / 2; stride > 0; stride >>= 1) {
-            if (threadIdx.x < stride) {
-                s_reduce[threadIdx.x] += s_reduce[threadIdx.x + stride];
-            }
-            __syncthreads();
-        }
-        const double norm_sq_att = s_reduce[0];
-        if (inv_sum_m > 0.0f && norm_sq_att > 1e-16 && isfinite(norm_sq_att)) {
-            const float inv_norm_att = (float) (1.0 / sqrt(norm_sq_att));
-            for (int d = threadIdx.x; d < k_dim; d += kBlock) {
-                dst_att[d] *= inv_norm_att;
-            }
+        if (use_att) {
+            block_l2_normalize_fp32(dst_att, k_dim, s_reduce, &s_flag, dst);
         } else {
             for (int d = threadIdx.x; d < k_dim; d += kBlock) {
                 dst_att[d] = dst[d];
