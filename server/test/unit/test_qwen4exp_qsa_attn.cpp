@@ -16,9 +16,9 @@
 #include <random>
 #include <vector>
 
-static constexpr int D = 256, HK = 2, R = 4;
+static constexpr int D = 256, R = 4;
 
-struct Case { int T, pos0, budget, ctx; bool mask; int gqa = 12; };
+struct Case { int T, pos0, budget, ctx; bool mask; int gqa = 12; bool dsa = false; };
 
 // build_qsa_attn's packed layouts: keys [16 dims, 4 keys, 16 dim chunks, block], values [4 keys, 256 dims, block].
 static ggml_tensor * pack_keys(ggml_context * c, ggml_tensor * keys) {
@@ -38,12 +38,14 @@ static constexpr int CHUNK = 64;
 static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
                 const std::vector<int32_t> * chunk_map = nullptr, uint64_t * hash_out = nullptr) {
     const int T = cs.T, kv_len = cs.pos0 + T;
+    const int HK = cs.dsa ? 1 : 2;
     const int gqa = cs.gqa, HQ = gqa * HK;
     const bool packed = T >= 128;
     if (chunk_map && cs.mask) return false;
     const int rows = chunk_map ? (int) chunk_map->size() * CHUNK : cs.ctx;   // K/V rows of the cache tensor
-    const int nk = chunk_map ? rows : packed ? (kv_len + 3) / 4 * 4 : kv_len;   // the graph pads K/V to whole 4-key blocks
-    const int n_after = kv_len / R;
+    // NemoChonk's cache pads to 256 and its indexer supplies individual row IDs.
+    const int nk = chunk_map || cs.dsa ? rows : packed ? (kv_len + 3) / 4 * 4 : kv_len;
+    const int n_after = cs.dsa ? nk : kv_len / R;
     const bool dense = n_after <= cs.budget;                 // all complete blocks fit: enumerate them
     const int budget = dense ? std::max(1, n_after) : cs.budget;
     const float scale = 1.0f / 16.0f;
@@ -77,6 +79,12 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
     std::iota(pos.begin(), pos.end(), cs.pos0);
     std::vector<ggml_fp16_t> mask(cs.mask ? (size_t) nk * T : 0);
     for (ggml_fp16_t & x : mask) x = ggml_fp32_to_fp16(u(rng) < -0.8f ? -INFINITY : 2.0f * u(rng));
+    if (cs.dsa) {
+        for (int t = 0; t < T; ++t) {
+            auto first = mask.begin() + (size_t) t * nk;
+            std::fill(first + pos[t] + 1, first + nk, ggml_fp32_to_fp16(-INFINITY));
+        }
+    }
 
     ggml_context * c = ggml_init({4 * 1024 * 1024, nullptr, true});
     ggml_tensor * tq = ggml_new_tensor_3d(c, GGML_TYPE_F32, D, T, HQ);
@@ -90,7 +98,8 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
     ggml_tensor * kf = ggml_view_3d(c, kc, D, nk, HK, kc->nb[1], kc->nb[2], 0);
     ggml_tensor * vf = ggml_view_3d(c, vc, D, nk, HK, vc->nb[1], vc->nb[2], 0);
     if (packed) { kf = ggml_cont(c, kf); vf = ggml_cont(c, vf); }
-    ggml_tensor * ids = tmap ? ggml_qsa_decode_ids_paged(c, tb, tp, R, tmap, CHUNK) : ggml_qsa_decode_ids(c, tb, tp, R);
+    ggml_tensor * ids = cs.dsa ? tb : tmap ? ggml_qsa_decode_ids_paged(c, tb, tp, R, tmap, CHUNK)
+                                         : ggml_qsa_decode_ids(c, tb, tp, R);
     ggml_tensor * attn = ggml_flash_attn_ext(c, tq, kf, vf, tm, scale, 0.0f, 0.0f);
     attn->src[5] = ids;
     if (packed) {
@@ -149,7 +158,8 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
             }
             for (int d = 0; d < D; ++d) {
                 const double want = l > 0.0 ? o[d] / l : 0.0;
-                max_err = std::max(max_err, std::fabs(got[((size_t) t * HQ + h) * D + d] - want));
+                const double err = std::fabs(got[((size_t) t * HQ + h) * D + d] - want);
+                max_err = std::isfinite(err) ? std::max(max_err, err) : INFINITY;
             }
         }
     }
@@ -162,7 +172,7 @@ static bool run(ggml_backend_t be, const Case & cs, std::mt19937 & rng,
     if (hash_out) *hash_out = hash;
     const bool pass = std::isfinite(max_err) && max_err < 1e-2;
     std::printf("qsa-attn %-7s%s gqa=%-2d T=%-3d pos=%-4d budget=%-3d mask=%d max_abs_err=%.2e hash=%016llx %s\n",
-                packed ? "prefill" : "decode", chunk_map ? " paged" : "", gqa, T, cs.pos0, budget, cs.mask ? 1 : 0, max_err,
+                packed ? "prefill" : "decode", chunk_map ? " paged" : cs.dsa ? " dsa" : "", gqa, T, cs.pos0, budget, cs.mask ? 1 : 0, max_err,
                 (unsigned long long) hash, pass ? "OK" : "FAIL");
     return pass;
 }
@@ -187,7 +197,10 @@ int main() {
             {5, 10, 512, 4096, false, 12}, {1, 3000, 512, 4096, false, 12}, {2, 4095, 512, 8192, false, 12},
             {127, 2100, 512, 4096, false, 12}, {8, 6000, 512, 8192, true, 12},
             {128, 0, 512, 4096, false, 8}, {257, 3000, 512, 8192, false, 8}, {256, 6001, 512, 8192, true, 8},
-            {1, 3000, 512, 4096, false, 8}, {8, 6000, 512, 8192, true, 8}}) {
+            {1, 3000, 512, 4096, false, 8}, {8, 6000, 512, 8192, true, 8},
+            // NemoChonk's single KV head, top-2048, padding and visibility at 32K context.
+            {1, 32768, 2048, 33024, true, 16, true}, {4, 32768, 2048, 33024, true, 16, true},
+            {128, 8192, 2048, 8448, true, 16, true}}) {
         ok &= run(gpu, cs, rng);
         ++cases;
     }

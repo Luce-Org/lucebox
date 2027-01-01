@@ -220,10 +220,12 @@ bool NemochonkBackend::init() {
     max_ctx_ = cache_.max_ctx;
     snapshot_bytes_ = nemochonk_snapshot_bytes_estimate(cache_, 1);
     has_expert_tier_ = (expert_backend_ != nullptr && w_.expert_buf != nullptr && w_.kept_target_plan.valid);
+    prefill_mem_budget_ = nemochonk_prefill_mem_budget_bytes(
+        !expert_backend_ && ggml_backend_cuda_qwen4exp_supported(backend_));
     chunk_ = cfg_.chunk > 0
         ? cfg_.chunk
         : nemochonk_prefill_chunk_for_pos(
-              0, std::min(cache_.max_ctx, 4096), cache_.max_ctx, cache_.max_ctx_pad);
+              0, std::min(cache_.max_ctx, 4096), cache_.max_ctx, cache_.max_ctx_pad, prefill_mem_budget_);
     if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {
         if (v[0]) {
             const int ov = std::atoi(v);
@@ -810,7 +812,7 @@ bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int be
         // Shrink chunks as the KV cache grows so the per-chunk masks, indexer
         // scores and top-k workspace stay bounded; short context is unchanged.
         const int step = nemochonk_prefill_chunk_for_pos(
-            pos, chunk_, cache_.max_ctx, cache_.max_ctx_pad);
+            pos, chunk_, cache_.max_ctx, cache_.max_ctx_pad, prefill_mem_budget_);
         const int n = std::min(step, limit - pos);
         embed_buf.resize((size_t) n_embd * n);
         if (!w_.embedder.embed(tokens.data() + pos, n, embed_buf.data())) {

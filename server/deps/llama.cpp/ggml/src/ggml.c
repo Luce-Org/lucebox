@@ -3609,6 +3609,15 @@ void ggml_mul_mat_set_prec(
     ggml_set_op_params_i32(a, 0, prec_i32);
 }
 
+void ggml_mul_mat_skip_mmb(struct ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_MUL_MAT);
+    ggml_set_op_params_i32(op, 13, 1);
+}
+
+bool ggml_mul_mat_skips_mmb(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(op, 13) != 0;
+}
+
 void ggml_mul_mat_set_mixed_mmq(
         struct ggml_tensor * op, enum ggml_mixed_mmq_policy policy) {
     GGML_ASSERT(op->op == GGML_OP_MUL_MAT ||

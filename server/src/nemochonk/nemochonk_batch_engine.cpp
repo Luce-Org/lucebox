@@ -1284,7 +1284,7 @@ BatchEngine::PrefillOutput NemochonkBatchEngine::prefill_slot(int slot, int max_
     const int total = (int) s.prompt.size();
     const int pos = s.prefill_pos;
     const int adaptive = nemochonk_prefill_chunk_for_pos(
-        pos, owner_.chunk_, cache.max_ctx, cache.max_ctx_pad);
+        pos, owner_.chunk_, cache.max_ctx, cache.max_ctx_pad, owner_.prefill_mem_budget_);
     int n = std::min({max_tokens, adaptive, total - pos});
     for (int cut : s.prefill_cuts) {
         if (cut > pos) {

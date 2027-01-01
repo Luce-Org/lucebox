@@ -7,6 +7,7 @@
 #include "qwen4exp_recall.h"
 
 #include "common/cuda_graph_overrides.h"
+#include "common/qsa_packing.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
@@ -892,23 +893,9 @@ ggml_tensor * build_linear_attn(ggml_context * c, ggml_cgraph * gf, ggml_tensor 
                             ssm_state, conv_state, spec_slot0, spec_log, spec_conv, /*project=*/true);
 }
 
-// ── Full attention: dense GQA (12 layers) ───────────────────────────────
-
-static ggml_tensor * qsa_pack_keys(ggml_context * c, ggml_tensor * keys) {
-    ggml_tensor * cont = ggml_is_contiguous(keys) ? keys : ggml_cont(c, keys);
-    ggml_tensor * blocks = ggml_reshape_4d(c, cont, 16, 16, 4,
-        keys->ne[1] / 4 * keys->ne[2]);
-    return ggml_cont(c, ggml_permute(c, blocks, 0, 2, 1, 3));
-}
-
-static ggml_tensor * qsa_pack_values(ggml_context * c, ggml_tensor * values) {
-    ggml_tensor * cont = ggml_is_contiguous(values) ? values : ggml_cont(c, values);
-    ggml_tensor * blocks = ggml_reshape_3d(c, cont, 256, 4,
-        values->ne[1] / 4 * values->ne[2]);
-    return ggml_cont(c, ggml_permute(c, blocks, 1, 0, 2, 3));
-}
-
 }  // namespace
+
+// ── Full attention: dense GQA (12 layers) ───────────────────────────────
 
 ggml_tensor * qwen4exp_pool_blocks(ggml_context * c, ggml_tensor * keys, int64_t r) {
     const int64_t idim = keys->ne[0], nb = keys->ne[1] / r;

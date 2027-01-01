@@ -1542,6 +1542,10 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_prec       prec);
 
+    // Let a dense MUL_MAT use the normal backend dispatch without the HIP MMB kernel.
+    GGML_API void ggml_mul_mat_skip_mmb(struct ggml_tensor * op);
+    GGML_API bool ggml_mul_mat_skips_mmb(const struct ggml_tensor * op);
+
     // Per-operation policy for learned mixed-ROCmFP MMQ. DEFAULT preserves
     // backend/user policy; ENABLED and DISABLED are graph-local overrides.
     // Other qtypes and non-MMQ backends are unaffected. Stored in op_params
