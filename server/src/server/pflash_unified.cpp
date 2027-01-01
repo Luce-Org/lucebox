@@ -760,6 +760,7 @@ bool lines_covered(const std::vector<char> & covered, const std::vector<char> & 
 size_t View::bytes() const {
     size_t n = sizeof(View) + config.size();
     n += (raw_tokens.size() + drafter_ids.size() + view_tokens.size()) * sizeof(int32_t);
+    n += pflash_chunk_scores.size() * sizeof(float);
     n += pieces.size() * sizeof(Piece);
     for (const auto & p : pieces) n += p.kind.size();
     for (const auto & r : regions) {
@@ -992,11 +993,15 @@ nlohmann::json view_to_json(const View & view) {
             pieces.push_back(json::array({p.begin, p.end, p.kind, p.region, p.turn}));
         }
     }
-    return {{"format", 1}, {"lineage", view.lineage}, {"version", view.version}, {"config", view.config},
-            {"raw_tokens", view.raw_tokens}, {"raw_gen_begin", view.raw_gen_begin},
-            {"drafter_ids", view.drafter_ids}, {"drafter_gen_begin", view.drafter_gen_begin},
-            {"view_tokens", view.view_tokens}, {"view_gen_begin", view.view_gen_begin},
-            {"regions", regions}, {"pieces", pieces}, {"turns", view.turns}};
+    json j = {{"format", 1}, {"lineage", view.lineage}, {"version", view.version}, {"config", view.config},
+              {"raw_tokens", view.raw_tokens}, {"raw_gen_begin", view.raw_gen_begin},
+              {"drafter_ids", view.drafter_ids}, {"drafter_gen_begin", view.drafter_gen_begin},
+              {"view_tokens", view.view_tokens}, {"view_gen_begin", view.view_gen_begin},
+              {"regions", regions}, {"pieces", pieces}, {"turns", view.turns}};
+    if (!view.pflash_chunk_scores.empty()) {
+        j["pflash_chunk_scores"] = view.pflash_chunk_scores;
+    }
+    return j;
 }
 
 bool view_from_json(const nlohmann::json & j, View & out, std::string & error) {
@@ -1103,6 +1108,22 @@ bool view_from_json(const nlohmann::json & j, View & out, std::string & error) {
                 }
             }
             v.pieces.push_back(std::move(p));
+        }
+        if (j.contains("pflash_chunk_scores")) {
+            v.pflash_chunk_scores = j.at("pflash_chunk_scores").get<std::vector<float>>();
+            if (!v.pflash_chunk_scores.empty()) {
+                const size_t expected_chunks = (v.view_tokens.size() + 63) / 64;
+                if (v.pflash_chunk_scores.size() != expected_chunks) {
+                    error = "pflash_chunk_scores size";
+                    return false;
+                }
+                for (float s : v.pflash_chunk_scores) {
+                    if (!std::isfinite(s) || s < 0.0f) {
+                        error = "pflash_chunk_scores value";
+                        return false;
+                    }
+                }
+            }
         }
         out = std::move(v);
         return true;

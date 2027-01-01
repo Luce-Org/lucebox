@@ -268,6 +268,7 @@ struct View {
     int view_gen_begin = -1;
     std::vector<Region> regions;
     std::vector<Piece> pieces;
+    std::vector<float> pflash_chunk_scores;  // cooperative Mode 5 chunk-64 scores for view_tokens (optional)
     int turns = 0;
     size_t bytes() const;
 };

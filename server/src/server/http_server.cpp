@@ -6233,6 +6233,10 @@ std::string HttpServer::apply_unified_view(
         prepared.compressed = view.view_tokens != raw;
         prepared.unified_view = true;
         prepared.snapshot_cut = view.view_gen_begin;
+        if (want_coop_scores && !view.pflash_chunk_scores.empty() &&
+            view.pflash_chunk_scores.size() == (view.view_tokens.size() + 63) / 64) {
+            prepared.pflash_chunk_scores = view.pflash_chunk_scores;
+        }
         prepared.pflash_stats = {{"unified", stats}, {"compress_ms", 0.0},
                                  {"drafter_input_tokens", input}};
         if (prepared.compressed) trace_pflash_served(req, prepared);
@@ -7423,9 +7427,10 @@ std::string HttpServer::apply_unified_view(
         prepared.snapshot_cut = next.view_gen_begin;
         if (coop_scores_complete && !served_chunk_scores.empty()) {
             const size_t n_chunks = (served.size() + 63) / 64;
-            if (served_chunk_scores.size() < n_chunks) {
+            if (served_chunk_scores.size() != n_chunks) {
                 served_chunk_scores.resize(n_chunks, 0.0f);
             }
+            next.pflash_chunk_scores = served_chunk_scores;
             prepared.pflash_chunk_scores = std::move(served_chunk_scores);
         }
         prepared.pflash_stats = {

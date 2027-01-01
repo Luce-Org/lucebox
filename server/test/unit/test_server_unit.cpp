@@ -24052,6 +24052,8 @@ struct MockUnifiedBackendT : Base {
     bool keep_scored_only = false;   // kept_spans = the candidates scored above 1 (the selection keeps only them)
     std::string probe_pin_text;      // non-empty: the request probe pins its last occurrence in the input
     bool fail = false;               // the drafter pass fails
+    bool coop_kvflash_scores = false;
+    bool supports_coop_kvflash_scores() const override { return coop_kvflash_scores; }
     std::function<double(const std::string &, const std::string &)> score;
     int compress_calls = 0;
     ModelBackend::CompressRequest last_request;
@@ -24167,6 +24169,7 @@ struct UnifiedOptions {
     std::function<void(size_t)> before_turn;    // runs before each turn (after a restart)
     std::string codec = "qwen3.5";              // chat codec used to render and parse the session
     std::vector<std::string> control_tokens;    // target tokenizer control tokens (empty = default Qwen)
+    bool coop_kvflash_scores = false;
 };
 
 // One server with the unified view, the turns in order. By default one fixture tokenizer is target and drafter, so
@@ -24243,6 +24246,7 @@ static UnifiedRun run_unified_session(const std::vector<json> & turns, const jso
         backend->keep_scored_only = options.keep_scored_only;
         backend->probe_pin_text = options.probe_pin_text;
         backend->fail = options.drafter_fails;
+        backend->coop_kvflash_scores = options.coop_kvflash_scores;
         backend->score = score;
         compress_calls = [mock = backend.get()] { return mock->compress_calls; };
         backend_owner = std::move(backend);
@@ -24415,6 +24419,46 @@ TEST_CASE(ServerUnitFixture, test_unified_paste_pages_then_recall_appends_and_re
     TEST_ASSERT(run.unified["counts"].value("recall.fired", 0) == 1);
     TEST_ASSERT(run.view_records.size() == 3);
     for (const auto & record : run.view_records) TEST_ASSERT(record.value("schema_version", 0) == 3);
+}
+
+TEST_CASE(ServerUnitFixture, test_unified_repeat_view_restores_coop_pflash_chunk_scores) {
+    const std::string doc = unified_doc(80, {{7, "kiwi"}, {60, "mango"}});
+    const json turn1 = json::array({
+        {{"role", "system"}, {"content", "You are helpful."}},
+        {{"role", "user"}, {"content", doc + "Which line mentions KIWI?"}},
+    });
+    json turn2 = turn1;
+    turn2.push_back({{"role", "assistant"}, {"content", "Line 7."}});
+    turn2.push_back({{"role", "user"}, {"content", "Which line mentions MANGO?"}});
+
+    UnifiedOptions coop_opts;
+    coop_opts.coop_kvflash_scores = true;
+    const auto coop = run_unified_session(
+        {turn1, turn1, turn2, turn2}, nullptr, nullptr, 64, unified_fruit_score,
+        0, 0.3f, nullptr, 65536, coop_opts);
+    TEST_ASSERT(coop.prepared[0].pflash_stats["unified"].value("decision", "") == "region");
+    TEST_ASSERT(coop.prepared[1].pflash_stats["unified"].value("decision", "") == "repeat");
+    TEST_ASSERT(coop.prepared[2].pflash_stats["unified"].value("decision", "") == "recall");
+    TEST_ASSERT(coop.prepared[3].pflash_stats["unified"].value("decision", "") == "repeat");
+    TEST_ASSERT(coop.calls_after == std::vector<int>({1, 1, 2, 2}));
+
+    const auto has_pos = [] (const std::vector<float> & v) {
+        return std::any_of(v.begin(), v.end(), [] (float x) { return x > 0.0f; });
+    };
+    const auto & p0 = coop.prepared[0];
+    const auto & p1 = coop.prepared[1];
+    const auto & p2 = coop.prepared[2];
+    const auto & p3 = coop.prepared[3];
+    TEST_ASSERT(p0.pflash_chunk_scores.size() == (p0.tokens.size() + 63) / 64);
+    TEST_ASSERT(has_pos(p0.pflash_chunk_scores));
+    TEST_ASSERT(p1.pflash_chunk_scores == p0.pflash_chunk_scores);
+    TEST_ASSERT(p2.pflash_chunk_scores.size() == (p2.tokens.size() + 63) / 64);
+    TEST_ASSERT(has_pos(p2.pflash_chunk_scores));
+    TEST_ASSERT(p3.pflash_chunk_scores == p2.pflash_chunk_scores);
+
+    const auto off = run_unified_session({turn1, turn1}, nullptr, nullptr, 64, unified_fruit_score);
+    TEST_ASSERT(off.prepared[0].pflash_chunk_scores.empty());
+    TEST_ASSERT(off.prepared[1].pflash_chunk_scores.empty());
 }
 
 TEST_CASE(ServerUnitFixture, test_unified_paging_keeps_the_request_probes_pins) {
