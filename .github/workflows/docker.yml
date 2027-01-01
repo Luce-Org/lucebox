@@ -45,6 +45,7 @@ on:
   # gfx1151) by ci.yml — rebuilding the image for every server/src PR
   # duplicated that coverage at ~20 GitHub-runner minutes per push.
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths:
       - Dockerfile
       - Dockerfile.rocm
@@ -80,16 +81,14 @@ env:
 jobs:
   build:
     name: ${{ matrix.variant }}
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' }}
     # ubuntu-latest = 4 CPU / 16 GB RAM / 14 GB free disk on the GitHub-
     # hosted plan. The disk-free step at the top of the job claws back
     # ~30 GB, which is enough to land a 14 GB image with build cache.
-    # CPU is the harder constraint: the fat-binary arch list can take hours
-    # on hosted runners. If you outgrow this:
-    #   • Larger GitHub-hosted runners (`ubuntu-latest-8-cores`, paid)
-    #     halve wall time.
-    #   • A self-hosted runner with the host's nvcc avoids the
-    #     containerised CUDA toolkit pull entirely.
-    runs-on: ubuntu-latest
+    # Set repository variable DOCKER_CUDA_RUNNER (e.g. `ubuntu-latest-16-cores`)
+    # to move the fat-binary cuda12 build to a larger runner without editing
+    # this workflow.
+    runs-on: ${{ matrix.variant == 'cuda12' && vars.DOCKER_CUDA_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
@@ -100,9 +99,14 @@ jobs:
     steps:
       - name: Free runner disk space
         # Parallel targeted removal of large unused preinstalled SDKs (~25-30 GB
-        # freed in ~20s vs 2.5-3.5m for jlumbroso/free-disk-space).
+        # freed in ~20s vs 2.5-3.5m for jlumbroso/free-disk-space). Skip on
+        # larger or self-hosted runners that already have plenty of free space.
         run: |
           df -h /
+          avail_kb="$(df -Pk / | awk 'NR==2 { print $4 }')"
+          if [ "$avail_kb" -ge 36700160 ]; then
+            exit 0
+          fi
           sudo swapoff -a || true
           pids=()
           for d in \

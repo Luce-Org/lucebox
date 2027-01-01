@@ -40,7 +40,8 @@ RUN mkdir -p /tmp/rocm-apt/sources /tmp/rocm-apt/keyrings /tmp/rocm-apt/trusted 
     && cp -aL /usr/share/keyrings/*rocm* /usr/share/keyrings/*amdgpu* /tmp/rocm-apt/share-keyrings/ 2>/dev/null || true \
     && chmod -R a+rX /tmp/rocm-apt
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN printf 'force-unsafe-io\n' > /etc/dpkg/dpkg.cfg.d/99-unsafe-io \
+    && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         ccache \
@@ -107,6 +108,8 @@ RUN --mount=type=cache,id=lucebox-ccache-rocm,target=/root/.ccache \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+        -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
         -DGGML_CCACHE=OFF \
         -DLUCE_TESTS=OFF \
         -DLUCE_SERVER=ON \
