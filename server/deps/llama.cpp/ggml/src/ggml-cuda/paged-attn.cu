@@ -93,6 +93,8 @@ static __device__ __forceinline__ bool paged_attn_tree_visible(
 // softmax exponential uses the fast exp2f SFU path.
 static constexpr float PAGED_ATTN_LOG2E = 1.44269504088896340736f;
 
+#include "paged-attn-halo.cuh"
+
 // Each warp handles n_batch_heads query heads that share one GQA K/V head for
 // one (sequence, context partition). Batching the heads into a single warp
 // amortizes the K/V loads and dequantization across the whole group: each K
@@ -848,7 +850,13 @@ static __global__ void paged_attn_combine(
         char         * __restrict__ dst,
         int64_t dst_nb1,
         int64_t dst_nb2,
-        int32_t n_partitions) {
+        int32_t n_partitions,
+        const half   * __restrict__ zoom_acc  = nullptr,
+        const float2 * __restrict__ zoom_meta = nullptr,
+        const half   * __restrict__ bg_acc    = nullptr,
+        const float2 * __restrict__ bg_meta   = nullptr,
+        int32_t halo_row_begin = 0,
+        int32_t halo_row_end   = 0) {
     const int head  = blockIdx.x;
     const int seq   = blockIdx.y;
     const int n_seq = gridDim.y;
@@ -858,32 +866,37 @@ static __global__ void paged_attn_combine(
 
     const int64_t output_row = (int64_t) head * n_seq + seq;
     const int64_t partial_row = output_row * n_partitions;
+    const bool in_halo_range =
+        ((zoom_meta != nullptr || bg_meta != nullptr) && seq >= halo_row_begin && seq < halo_row_end);
+    const int64_t halo_row = in_halo_range
+        ? (int64_t) (seq - halo_row_begin) * gridDim.x + head
+        : 0;
 
     __shared__ float partition_scale[PAGED_ATTN_MAX_PARTITIONS];
     __shared__ float reduction[D / WARP_SIZE];
 
-    // Load each partition's metadata once, then use all warps for the stable
-    // max/sum reduction. Threads beyond n_partitions contribute sentinels.
-    // meta.x is a log2-domain maximum, hence exp2f below.
-    const float2 meta =
-        tid < n_partitions
-            ? partial_meta[partial_row + tid]
-            : make_float2(-FLT_MAX, 0.0f);
-    const float local_max = meta.y > 0.0f ? meta.x : -FLT_MAX;
-    const float global_max =
-        block_reduce<block_reduce_method::MAX, D>(local_max, reduction);
-    __syncthreads();
+    // Serial 3-lane merge: hot partitions use partition_scale[0..n_partitions-1],
+    // while Zoom and BG are merged in registers (never overflows at lane 128/129).
+    const float2 zm = (in_halo_range && zoom_meta != nullptr) ? zoom_meta[halo_row] : make_float2(-FLT_MAX, 0.0f);
+    const float2 bm = (in_halo_range && bg_meta   != nullptr) ? bg_meta[halo_row]   : make_float2(-FLT_MAX, 0.0f);
+    const bool z_ok = (zm.y > 0.0f && zm.x > -FLT_MAX * 0.5f && isfinite(zm.x) && isfinite(zm.y));
+    const bool b_ok = (bm.y > 0.0f && bm.x > -FLT_MAX * 0.5f && isfinite(bm.x) && isfinite(bm.y));
 
-    // The stored partials are normalized by their partition's qk_sum, so a
-    // partition's combine coefficient is weight*qk_sum — the same product
-    // that forms the denominator.
-    const float coefficient =
-        meta.y > 0.0f ? exp2f(meta.x - global_max) * meta.y : 0.0f;
+    const float2 meta = tid < n_partitions ? partial_meta[partial_row + tid] : make_float2(-FLT_MAX, 0.0f);
+    const bool p_ok = (meta.y > 0.0f && meta.x > -FLT_MAX * 0.5f && isfinite(meta.x) && isfinite(meta.y));
+    const float local_max = p_ok ? meta.x : -FLT_MAX;
+    const float hot_max = block_reduce<block_reduce_method::MAX, D>(local_max, reduction);
+    __syncthreads();
+    const float global_max = fmaxf(hot_max, fmaxf(z_ok ? zm.x : -FLT_MAX, b_ok ? bm.x : -FLT_MAX));
+
+    const float coefficient = p_ok ? exp2f(meta.x - global_max) * meta.y : 0.0f;
     if (tid < n_partitions) {
         partition_scale[tid] = coefficient;
     }
+    const float zw = z_ok ? exp2f(zm.x - global_max) * zm.y : 0.0f;
+    const float bw = b_ok ? exp2f(bm.x - global_max) * bm.y : 0.0f;
     const float denominator =
-        block_reduce<block_reduce_method::SUM, D>(coefficient, reduction);
+        block_reduce<block_reduce_method::SUM, D>(coefficient, reduction) + zw + bw;
     __syncthreads();
 
     float numerator = 0.0f;
@@ -896,6 +909,12 @@ static __global__ void paged_attn_combine(
                     partial_acc[(partial_row + partition) * D + tid]);
         }
     }
+    if (zw > 0.0f && zoom_acc != nullptr) {
+        numerator += zw * __half2float(zoom_acc[halo_row * D + tid]);
+    }
+    if (bw > 0.0f && bg_acc != nullptr) {
+        numerator += bw * __half2float(bg_acc[halo_row * D + tid]);
+    }
 
     float * o_row =
         (float *) (dst + (int64_t) seq * dst_nb1 +
@@ -907,6 +926,45 @@ static bool paged_attn_type_supported(ggml_type type) {
     return type == GGML_TYPE_F16 ||
            type == GGML_TYPE_Q4_0 ||
            type == GGML_TYPE_Q8_0;
+}
+
+struct PagedAttnPartials {
+    ggml_cuda_pool_alloc<half> acc;
+    ggml_cuda_pool_alloc<float2> meta;
+
+    PagedAttnPartials(ggml_backend_cuda_context & ctx, size_t rows, int d)
+        : acc(ctx.pool()), meta(ctx.pool()) {
+        if (rows) {
+            acc.alloc(rows * d);
+            meta.alloc(rows);
+        }
+    }
+};
+
+template<int D>
+static void launch_paged_attn_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const half * partial_acc, const float2 * partial_meta, int n_partitions,
+        int n_head, int n_rows, const HaloLayerDispatch & halo_disp) {
+    const half * zoom_acc = nullptr, * bg_acc = nullptr;
+    const float2 * zoom_meta = nullptr, * bg_meta = nullptr;
+    int halo_row_begin = 0, halo_row_end = 0;
+#if defined(GGML_USE_HIP)
+    if ((D == 256 || D == 128) && halo_disp.active) {
+        if (halo_finish_layer(ctx, halo_disp, partial_meta, n_partitions, n_rows)) {
+            zoom_acc  = static_cast<const half *>(halo_disp.dev0_zoom_acc);
+            zoom_meta = static_cast<const float2 *>(halo_disp.dev0_zoom_meta);
+            bg_acc    = static_cast<const half *>(halo_disp.dev0_bg_acc);
+            bg_meta   = static_cast<const float2 *>(halo_disp.dev0_bg_meta);
+            halo_row_begin = halo_disp.active_row_begin;
+            halo_row_end   = halo_disp.active_row_end;
+        }
+    }
+#else
+    (void)halo_disp;
+#endif
+    paged_attn_combine<D><<<dim3(n_head, n_rows), dim3(D), 0, ctx.stream()>>>(
+        partial_acc, partial_meta, (char *)dst->data, dst->nb[1], dst->nb[2],
+        n_partitions, zoom_acc, zoom_meta, bg_acc, bg_meta, halo_row_begin, halo_row_end);
 }
 
 // Per-warp query-head batch widths, tried widest first at launch. The launch
@@ -1283,17 +1341,16 @@ static bool try_launch_paged_attn(
         (unsigned int) q->ne[1],
         (unsigned int) n_partitions);
 
-    ggml_cuda_pool_alloc<half>   acc_scratch(ctx.pool());
-    ggml_cuda_pool_alloc<float2> meta_scratch(ctx.pool());
-    half   * partial_acc  = nullptr;
-    float2 * partial_meta = nullptr;
-    if (n_partitions > 1) {
-        const size_t partial_rows = (size_t) output_rows * n_partitions;
-        partial_acc  = acc_scratch.alloc(partial_rows * D);
-        partial_meta = meta_scratch.alloc(partial_rows);
-    }
+    const HaloLayerDispatch halo_disp = ((D == 256 || D == 128) && swa_window == 0)
+        ? halo_begin_layer(ctx, q, k, v, scale)
+        : HaloLayerDispatch{};
+    const bool use_partials = (n_partitions > 1) || halo_disp.active;
 
-    auto * decode_kernel = n_partitions == 1
+    PagedAttnPartials partials(ctx, use_partials ? output_rows * n_partitions : 0, D);
+    auto * partial_acc = partials.acc.ptr;
+    auto * partial_meta = partials.meta.ptr;
+
+    auto * decode_kernel = !use_partials
         ? paged_attn_decode<D, type_K, type_V, n_batch_heads, false>
         : paged_attn_decode<D, type_K, type_V, n_batch_heads, true>;
     decode_kernel<<<grid, block, 0, ctx.stream()>>>(
@@ -1338,19 +1395,9 @@ static bool try_launch_paged_attn(
         swa_window,
         scale);
 
-    if (n_partitions > 1) {
-        const dim3 combine_grid(
-            (unsigned int) q->ne[2],
-            (unsigned int) q->ne[1],
-            1);
-        paged_attn_combine<D>
-            <<<combine_grid, dim3(D, 1, 1), 0, ctx.stream()>>>(
-            partial_acc,
-            partial_meta,
-            (char *) dst->data,
-            dst->nb[1],
-            dst->nb[2],
-            n_partitions);
+    if (use_partials) {
+        launch_paged_attn_combine<D>(ctx, dst, partial_acc, partial_meta, n_partitions,
+                                     q->ne[2], q->ne[1], halo_disp);
     }
     return true;
 }
@@ -2464,17 +2511,13 @@ static bool try_launch_paged_attn_wmma(ggml_backend_cuda_context & ctx, ggml_ten
     const size_t smem = (size_t) PAGED_ATTN_WMMA_SMEM_HALF2 * sizeof(half2);
 
     const int64_t output_rows = (int64_t) n_rows * n_head;
-    ggml_cuda_pool_alloc<half>   acc_scratch(ctx.pool());
-    ggml_cuda_pool_alloc<float2> meta_scratch(ctx.pool());
-    half   * partial_acc  = nullptr;
-    float2 * partial_meta = nullptr;
-    if (n_partitions > 1) {
-        const size_t partial_rows = (size_t) output_rows * n_partitions;
-        partial_acc  = acc_scratch.alloc(partial_rows * 256);
-        partial_meta = meta_scratch.alloc(partial_rows);
-    }
+    const HaloLayerDispatch halo_disp = halo_begin_layer(ctx, q, k, v, scale);
+    const bool use_partials = (n_partitions > 1) || halo_disp.active;
+    PagedAttnPartials partials(ctx, use_partials ? output_rows * n_partitions : 0, 256);
+    auto * partial_acc = partials.acc.ptr;
+    auto * partial_meta = partials.meta.ptr;
 
-    const int write_partials = n_partitions > 1 ? 1 : 0;
+    const int write_partials = use_partials ? 1 : 0;
     // Dispatch on the KV types; the kernel is templated on both. Three KV
     // types (F16, Q8_0, Q4_0) make nine instantiations, so the argument list
     // lives in one place.
@@ -2509,19 +2552,9 @@ static bool try_launch_paged_attn_wmma(ggml_backend_cuda_context & ctx, ggml_ten
     }
 #undef PAGED_ATTN_WMMA_LAUNCH
 
-    if (n_partitions > 1) {
-        const dim3 combine_grid(
-            (unsigned int) q->ne[2],
-            (unsigned int) q->ne[1],
-            1);
-        paged_attn_combine<256>
-            <<<combine_grid, dim3(256, 1, 1), 0, ctx.stream()>>>(
-            partial_acc,
-            partial_meta,
-            (char *) dst->data,
-            dst->nb[1],
-            dst->nb[2],
-            n_partitions);
+    if (use_partials) {
+        launch_paged_attn_combine<256>(ctx, dst, partial_acc, partial_meta, n_partitions,
+                                      n_head, n_rows, halo_disp);
     }
     // Surface launch-configuration failures (grid/smem limits) instead of
     // leaving a partially written dst to be read as if it were valid.

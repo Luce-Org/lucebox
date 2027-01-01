@@ -609,12 +609,28 @@ void test_feature_gate_parallel_and_kv_pool_rules() {
     parallel.max_concurrency = 3;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
 
-    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models.
+    // LUCE_MAX_CONCURRENCY (10) slots is the unified ceiling across models;
+    // KVFlash 4.0 Halo raises the ceiling to LUCE_HALO_MAX_CONCURRENCY (32)
+    // for qwen35 and muse_glimmer only.
     parallel.max_concurrency = LUCE_MAX_CONCURRENCY;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda).empty());
     parallel.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
     CHECK(gate_result(parallel, "qwen35", PlacementBackend::Cuda)
               .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
+    {
+        BackendArgs halo = paged;
+        halo.kvflash_halo = true;
+        halo.max_concurrency = LUCE_HALO_MAX_CONCURRENCY;
+        CHECK(gate_result(halo, "qwen35", PlacementBackend::Hip).empty());
+        CHECK(gate_result(halo, "muse_glimmer", PlacementBackend::Hip).empty());
+        halo.max_concurrency = LUCE_HALO_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(halo, "qwen35", PlacementBackend::Hip)
+                  .find("at most " + std::to_string(LUCE_HALO_MAX_CONCURRENCY)) != std::string::npos);
+        BackendArgs q4_over = dense;
+        q4_over.max_concurrency = LUCE_MAX_CONCURRENCY + 1;
+        CHECK(gate_result(q4_over, "qwen4exp", PlacementBackend::Hip)
+                  .find("at most " + std::to_string(LUCE_MAX_CONCURRENCY)) != std::string::npos);
+    }
 
     // PFlash runs beside paged decode only in concurrent dense Qwen3.5
     // serving; single-request paged serving still rejects it.
@@ -977,9 +993,12 @@ void test_feature_gate_kvflash_requires_reading_arch() {
     BackendAdmissionContext automatic;
     automatic.kvflash = KvFlashRequest::Auto;
 
-    for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "gemma4", "laguna"}) {
-        CHECK(gate_result(args, arch, PlacementBackend::Cuda, fixed).empty());
-        CHECK(gate_result(args, arch, PlacementBackend::Cuda, automatic).empty());
+    for (const char * arch : {"qwen35", "qwen35moe", "qwen4exp", "gemma4", "laguna",
+                              "muse_glimmer", "muse-glimmer"}) {
+        BackendArgs arch_args = args;
+        arch_args.paged_attention = arch_is_muse_glimmer_family(arch);
+        CHECK(gate_result(arch_args, arch, PlacementBackend::Cuda, fixed).empty());
+        CHECK(gate_result(arch_args, arch, PlacementBackend::Cuda, automatic).empty());
     }
     // These backends never read LUCE_KVFLASH; the flag would be dropped.
     for (const char * arch : {"deepseek4", "deepseek41"}) {
@@ -990,7 +1009,7 @@ void test_feature_gate_kvflash_requires_reading_arch() {
     // The refusal lists the architectures that do read it, from the table.
     const std::string refusal =
         gate_result(args, "deepseek41", PlacementBackend::Cuda, fixed);
-    CHECK(refusal.find("(supported: qwen35, qwen35moe, qwen4exp, laguna, gemma4)") !=
+    CHECK(refusal.find("(supported: qwen35, qwen35moe, qwen4exp, laguna, gemma4, muse_glimmer, muse-glimmer)") !=
           std::string::npos);
 }
 
@@ -1084,6 +1103,27 @@ void test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency() {
         paged_c1.max_concurrency = 1;
         CHECK(gate_result(paged_c1, arch, PlacementBackend::Hip, pflash)
                   .find("--max-concurrency > 1") != std::string::npos);
+
+        // KVFlash 2.0 on Muse Glimmer: C=1 and C=4 paged OK; layer-split rejected.
+        BackendAdmissionContext kvf;
+        kvf.kvflash = KvFlashRequest::Fixed;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip, kvf).empty());
+        CHECK(gate_result(cuda_conc, arch, PlacementBackend::Cuda, kvf).empty());
+        BackendArgs paged_c1_kvf = paged_c1;
+        CHECK(gate_result(paged_c1_kvf, arch, PlacementBackend::Hip, kvf).empty());
+        BackendArgs unpaged_kvf = conc;
+        unpaged_kvf.paged_attention = false;
+        unpaged_kvf.max_concurrency = 1;
+        CHECK(gate_result(unpaged_kvf, arch, PlacementBackend::Hip, kvf)
+                  .find("--paged-attention") != std::string::npos);
+        BackendAdmissionContext kvf_pflash = kvf;
+        kvf_pflash.pflash_enabled = true;
+        kvf_pflash.pflash_drafter_configured = true;
+        CHECK(gate_result(conc, arch, PlacementBackend::Hip, kvf_pflash).empty());
+        BackendArgs split = conc;
+        split.paged_attention = false;
+        split.device.layer_split_gpus = {0, 1};
+        CHECK(!gate_result(split, arch, PlacementBackend::Hip, kvf).empty());
     }
 
     // NemoChonk: non-paged --max-concurrency 1..LUCE_MAX_CONCURRENCY (with/without PFlash) OK,

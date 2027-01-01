@@ -37,6 +37,9 @@ bool kvflash_paged_transfer_gpu(
     bool is_d2h,
     bool * out_unsupported = nullptr,
     std::string * err = nullptr,
-    bool * out_synced = nullptr);
+    bool * out_synced = nullptr,
+    int target_dev = -1,
+    void * fence_stream = nullptr,
+    const uint8_t * host_is_pinned = nullptr);
 
 }  // namespace luce::common

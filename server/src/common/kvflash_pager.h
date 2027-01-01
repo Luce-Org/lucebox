@@ -56,6 +56,7 @@
 #include "kvflash_prefill_reselect.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -66,6 +67,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Async DMA via a dedicated copy stream — enabled when a GPU runtime is
@@ -110,6 +112,30 @@ struct KvFlashStats {
     int64_t fence_points = 0; // block hand-outs that fenced the page stream (a host wait each on HIP when work is queued)
 };
 
+// Shared host-RAM cap for KVFlash archives (concurrent KvSlotResidency and
+// per-slot KvFlashPager budgets). A valid LUCE_KVFLASH_MAX_HOST_MB (positive
+// integer) wins; unset, empty, zero or unparsable falls back to min(3/4 of
+// available memory, 64 GiB). *malformed is set for a rejected non-empty value.
+inline size_t kvflash_host_cap_bytes(const char * env_mb, size_t avail, bool * malformed = nullptr) {
+    if (malformed) *malformed = false;
+    if (env_mb && *env_mb) {
+        char * end = nullptr;
+        const long long mb = std::strtoll(env_mb, &end, 10);
+        if (end && *end == '\0' && mb > 0) return static_cast<size_t>(mb) << 20;
+        if (malformed) *malformed = true;
+    }
+    if (avail == 0) return 0;
+    return std::min<size_t>((avail * 3) / 4, 64ULL << 30);
+}
+
+// Shared host-RAM budget across one or more KvFlashPager instances (e.g.
+// NemoChonk concurrent slots) so total pinned archive backing respects
+// LUCE_KVFLASH_MAX_HOST_MB. max_bytes == 0 means unlimited.
+struct KvFlashHostBudget {
+    size_t max_bytes = 0;
+    std::atomic<size_t> used_bytes{0};
+};
+
 // Refcounted host backing buffer for one KVFlash chunk. Shared copy-on-write
 // between a live KvFlashPager and any captured KvFlashCowSnapshot so evicted
 // chunks cost zero duplicate RAM or memcpy across concurrent prefix checkpoints.
@@ -117,11 +143,15 @@ struct KvFlashHostChunk {
     uint8_t * data   = nullptr;
     size_t    size   = 0;
     bool      pinned = false;
+    std::shared_ptr<KvFlashHostBudget> budget;
 
     KvFlashHostChunk() = default;
     KvFlashHostChunk(const KvFlashHostChunk &) = delete;
     KvFlashHostChunk & operator=(const KvFlashHostChunk &) = delete;
     ~KvFlashHostChunk() {
+        if (budget && size > 0) {
+            budget->used_bytes.fetch_sub(size, std::memory_order_relaxed);
+        }
         if (!data) return;
 #ifdef KVFLASH_HAS_ASYNC_DMA
         if (pinned) {
@@ -136,14 +166,37 @@ struct KvFlashHostChunk {
         std::free(data);
     }
 
-    static std::shared_ptr<KvFlashHostChunk> alloc(size_t bytes, bool want_pinned) {
+    static std::shared_ptr<KvFlashHostChunk> alloc(
+            size_t bytes, bool want_pinned,
+            std::shared_ptr<KvFlashHostBudget> budget = nullptr,
+            size_t reserve_bytes = 0) {
         auto buf = std::make_shared<KvFlashHostChunk>();
         if (bytes == 0) return buf;
+        const bool budgeted = budget && budget->max_bytes > 0;
+        if (!budgeted) budget.reset();
+        if (budgeted) {
+            const size_t limit = budget->max_bytes > reserve_bytes
+                ? (budget->max_bytes - reserve_bytes) : 0;
+            size_t cur = budget->used_bytes.load(std::memory_order_relaxed);
+            while (true) {
+                if (cur > limit || limit - cur < bytes) {
+                    return nullptr;
+                }
+                if (budget->used_bytes.compare_exchange_weak(
+                        cur, cur + bytes, std::memory_order_relaxed)) {
+                    break;
+                }
+            }
+        }
+        auto release_budget = [&]() {
+            if (budgeted) budget->used_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        };
 #ifdef KVFLASH_HAS_ASYNC_DMA
         if (want_pinned) {
             void * p = nullptr;
             const cudaError_t err = cudaMallocHost(&p, bytes);
             if (err != cudaSuccess) {
+                release_budget();
                 std::fprintf(stderr, "[kvflash] cudaMallocHost failed: %s\n",
                              cudaGetErrorString(err));
                 return nullptr;
@@ -151,16 +204,21 @@ struct KvFlashHostChunk {
             buf->data   = static_cast<uint8_t *>(p);
             buf->size   = bytes;
             buf->pinned = true;
+            buf->budget = std::move(budget);
             return buf;
         }
 #else
         (void)want_pinned;
 #endif
         void * p = std::malloc(bytes);
-        if (!p) return nullptr;
+        if (!p) {
+            release_budget();
+            return nullptr;
+        }
         buf->data   = static_cast<uint8_t *>(p);
         buf->size   = bytes;
         buf->pinned = false;
+        buf->budget = std::move(budget);
         return buf;
     }
 };
@@ -193,6 +251,13 @@ struct KvFlashCowSnapshot {
         size_t total = 0;
         for (const auto & c : chunks) {
             if (c.host) total += c.host->size;
+        }
+        return total;
+    }
+    size_t unique_host_bytes(std::unordered_set<const KvFlashHostChunk *> & seen) const {
+        size_t total = 0;
+        for (const auto & c : chunks) {
+            if (c.host && seen.insert(c.host.get()).second) total += c.host->size;
         }
         return total;
     }
@@ -293,6 +358,23 @@ public:
     // before the first page_out/deserialize; each chunk remembers how its own
     // buffer was allocated. No effect on builds without async DMA.
     void set_pinned_host_backing(bool pinned) { pinned_host_ = pinned; }
+    void set_host_budget(std::shared_ptr<KvFlashHostBudget> budget) { host_budget_ = std::move(budget); }
+    const std::shared_ptr<KvFlashHostBudget> & host_budget() const { return host_budget_; }
+    size_t unique_host_bytes(std::unordered_set<const KvFlashHostChunk *> & seen) const {
+        size_t total = 0;
+        for (const auto & st : chunks_) {
+            if (st.host && seen.insert(st.host.get()).second) total += st.host->size;
+        }
+        return total;
+    }
+
+    // Conservative upper bound on serialize(max_chunks) bytes (KVFLASH3 layout:
+    // header + whole chunks + ledger + pool metadata + full free-block list).
+    size_t serialized_bytes_estimate(int max_chunks = -1) const {
+        const int nc = max_chunks >= 0 ? max_chunks : (int)chunks_.size();
+        return kBlobHdr + (size_t)nc * (chunk_bytes_ + kLedgerEntry + kPoolEntry) +
+               kPoolHdr + (size_t)n_blocks_ * sizeof(int32_t);
+    }
 
     // Optional: custom block hand-out order (e.g. shuffled placement in
     // relocation tests). `order[i]` = i-th block to hand out.
@@ -317,8 +399,8 @@ public:
     void reset() {
 #ifdef KVFLASH_HAS_ASYNC_DMA
         sync_page_stream_();
-        for (auto & st : chunks_) free_host_buffer_(st);
 #endif
+        for (auto & st : chunks_) st.host.reset();
         chunks_.clear();
         free_blocks_.clear();
         pending_free_.clear();
@@ -850,6 +932,14 @@ public:
     const KvFlashStats & stats() const { return stats_; }
     size_t chunk_bytes() const { return chunk_bytes_; }
     int resident_blocks() const { return n_blocks_ - (int)free_blocks_.size() - (int)pending_free_.size(); }
+    int free_block_count() const { return (int)free_blocks_.size(); }
+    int resident_row_extent() const {
+        int max_b = -1;
+        for (const auto & st : chunks_) {
+            if (st.block > max_b) max_b = st.block;
+        }
+        return max_b >= 0 ? row_base_ + (max_b + 1) * cfg_.chunk_tokens : 0;
+    }
     int n_chunks() const { return (int)chunks_.size(); }
     int cur_chunk() const { return cur_chunk_; }
     int n_pool_blocks() const { return n_blocks_; }
@@ -935,7 +1025,7 @@ public:
 
         int events = 0;
         for (int c = 0; c < (int)chunks_.size(); c++) {       // out first: frees blocks
-            if (!want[c] && chunks_[c].block >= 0) { page_out_(c, /*lazy_zero=*/true); events++; }
+            if (!want[c] && chunks_[c].block >= 0) { if (page_out_(c, /*lazy_zero=*/true)) events++; }
         }
         // The recalls are one batch on page_stream_ (the block each one reuses was freed on the same stream, so
         // its page-out orders before its page-in), and no graph runs until the wait below: fencing each hand-out
@@ -1268,10 +1358,14 @@ public:
 
         reset();
         chunks_.resize(nc);
+        const bool skip_resident_host =
+            exact && has_tensor_storage() && host_budget_ && host_budget_->max_bytes > 0;
         for (size_t c = 0; c < nc; ++c) {
             ChunkState & st = chunks_[c];
+            const bool resident = lp[c * kLedgerEntry] != 0;
             const bool materialized = lp[c * kLedgerEntry + 1] != 0;
-            if (has_tensor_storage() && materialized) {
+            const bool keep_host = materialized && !(skip_resident_host && resident);
+            if (has_tensor_storage() && keep_host) {
                 const uint8_t * src = kv + c * chunk_bytes_;
                 if (!alloc_host_buffer_(st)) {
                     reset();   // frees the host buffers allocated so far
@@ -1280,12 +1374,12 @@ public:
                 std::memcpy(st.host->data, src, chunk_bytes_);
                 stats_.host_bytes += (int64_t)chunk_bytes_;
             }
-            st.on_host = materialized;   // a hole stays a hole, not recallable zero KV
+            st.on_host = keep_host;   // a hole stays a hole; skipped resident chunks upload directly below
             st.ver = ++ver_seq_;
             std::memcpy(&st.score, lp + c * kLedgerEntry + 4, 4);
             if (exact) continue;
             // slot_for()'s recall branch copies host_data into the new block.
-            if (lp[c * kLedgerEntry] != 0) slot_for_((int64_t)c * cfg_.chunk_tokens, /*write=*/false);
+            if (resident) slot_for_((int64_t)c * cfg_.chunk_tokens, /*write=*/false);
         }
         if (exact) {
             free_blocks_.resize(n_free);
@@ -1297,9 +1391,18 @@ public:
                 std::memcpy(&st.last_use, pe + c * kPoolEntry + 8, 8);
                 if (b < 0) continue;
                 st.block = b;
+                const bool materialized = lp[c * kLedgerEntry + 1] != 0;
                 if (st.on_host) {   // recall into the saved block, as slot_for() would
                     st.dirty = false;
                     copy_chunk((int)c, b, /*to_host=*/false);
+                    stats_.page_ins++;
+                    stats_.moved_bytes += chunk_bytes_;
+#ifdef KVFLASH_HAS_ASYNC_DMA
+                    has_pending_page_in_ = true;
+#endif
+                } else if (has_tensor_storage() && materialized) {
+                    st.dirty = true;
+                    copy_block_(b, const_cast<uint8_t *>(kv + c * chunk_bytes_), /*to_host=*/false);
                     stats_.page_ins++;
                     stats_.moved_bytes += chunk_bytes_;
 #ifdef KVFLASH_HAS_ASYNC_DMA
@@ -1319,24 +1422,69 @@ public:
     // pool layout. Evicted clean chunks share their KvFlashHostChunk with zero
     // copies; resident dirty chunks stream asynchronously D2H with one sync and
     // stay clean on host so subsequent evictions skip D2H.
-    KvFlashCowSnapshot export_cow_snapshot(int max_chunks = -1) {
+    KvFlashCowSnapshot export_cow_snapshot(int max_chunks = -1, size_t reserve_bytes = 0) {
         KvFlashCowSnapshot snap;
         if (!attached()) return snap;
         synchronize_page_stream_();
         const int nc = serialized_chunks_(max_chunks);
         if (has_tensor_storage()) {
+            // Preflight budgeted capacity before allocating or issuing DMA so a
+            // doomed capture cannot evict/starve live paging headroom.
+            if (host_budget_ && host_budget_->max_bytes > 0) {
+                size_t need_bytes = 0;
+                for (int c = 0; c < nc; ++c) {
+                    const ChunkState & st = chunks_[(size_t)c];
+                    if (st.block >= 0 && (st.dirty || !st.on_host || !st.host) &&
+                        (!st.host || st.host.use_count() > 1)) {
+                        need_bytes += chunk_bytes_;
+                    }
+                }
+                if (need_bytes > 0) {
+                    const size_t limit = host_budget_->max_bytes > reserve_bytes
+                        ? (host_budget_->max_bytes - reserve_bytes) : 0;
+                    const size_t used = host_budget_->used_bytes.load(std::memory_order_relaxed);
+                    if (used > limit || need_bytes > limit - used) {
+                        return KvFlashCowSnapshot{};
+                    }
+                }
+            }
+            struct RollbackEntry {
+                int c;
+                std::shared_ptr<KvFlashHostChunk> prev_host;
+                bool prev_on_host;
+                bool prev_dirty;
+                bool had_host;
+                bool exclusive_host;
+            };
+            std::vector<RollbackEntry> touched;
             bool queued = false;
+            int64_t moved_added = 0;
             for (int c = 0; c < nc; ++c) {
                 ChunkState & st = chunks_[(size_t)c];
                 if (st.block >= 0 && (st.dirty || !st.on_host || !st.host)) {
-                    if (!ensure_writable_host_buffer_(st, /*copy_existing=*/false)) {
+                    // Never bump use_count of an exclusively owned buffer or
+                    // ensure_writable_host_buffer_() will clone it unnecessarily.
+                    const bool exclusive_host = st.host && st.host.use_count() == 1;
+                    RollbackEntry rb{c, exclusive_host ? nullptr : st.host,
+                                     st.on_host, st.dirty, st.host != nullptr, exclusive_host};
+                    if (!ensure_writable_host_buffer_(st, /*copy_existing=*/false, reserve_bytes)) {
                         if (queued) synchronize_page_stream_();
+                        for (auto it = touched.rbegin(); it != touched.rend(); ++it) {
+                            ChunkState & r = chunks_[(size_t)it->c];
+                            if (!it->exclusive_host) r.host = std::move(it->prev_host);
+                            r.on_host = it->prev_on_host;
+                            r.dirty   = it->prev_dirty;
+                            if (!it->had_host) stats_.host_bytes -= (int64_t)chunk_bytes_;
+                        }
+                        stats_.moved_bytes -= moved_added;
                         return KvFlashCowSnapshot{};
                     }
+                    touched.push_back(std::move(rb));
                     copy_chunk(c, st.block, /*to_host=*/true);
                     st.on_host = true;
                     st.dirty   = false;
                     stats_.moved_bytes += chunk_bytes_;
+                    moved_added += (int64_t)chunk_bytes_;
                     queued = true;
                 }
             }
@@ -1379,10 +1527,9 @@ public:
         return snap;
     }
 
-    // Restore a copy-on-write snapshot into this pager (bit-exact pool layout).
-    // Evicted chunks re-attach their shared_ptr with zero memcpy; resident
-    // chunks stream asynchronously H2D into their saved blocks with one sync.
-    bool import_cow_snapshot(const KvFlashCowSnapshot & snap) {
+    // Validate a copy-on-write snapshot's geometry, block mapping, and host
+    // chunk payloads without mutating this pager.
+    bool validate_cow_snapshot(const KvFlashCowSnapshot & snap) const {
         if (!attached() || !snap.valid()) return false;
         if (snap.chunk_tokens != cfg_.chunk_tokens || snap.n_head_kv != n_head_kv_ ||
             snap.k_seg_bytes != k_seg_bytes_ || snap.v_seg_bytes != v_seg_bytes_ ||
@@ -1412,6 +1559,15 @@ public:
         for (int32_t b : snap.free_blocks) {
             if (!take(b)) return false;
         }
+        return true;
+    }
+
+    // Restore a copy-on-write snapshot into this pager (bit-exact pool layout).
+    // Evicted chunks re-attach their shared_ptr with zero memcpy; resident
+    // chunks stream asynchronously H2D into their saved blocks with one sync.
+    bool import_cow_snapshot(const KvFlashCowSnapshot & snap) {
+        if (!validate_cow_snapshot(snap)) return false;
+        const size_t nc = snap.chunks.size();
 
         reset();
         chunks_.resize(nc);
@@ -1499,20 +1655,20 @@ private:
         return !v.empty() && page_out_(v[0], /*lazy_zero=*/true) && !free_blocks_.empty();
     }
 
-    bool alloc_host_buffer_(ChunkState & st) {
-        auto buf = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+    bool alloc_host_buffer_(ChunkState & st, size_t reserve_bytes = 0) {
+        auto buf = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_, host_budget_, reserve_bytes);
         if (!buf) return false;
         st.host = std::move(buf);
         return true;
     }
-    bool ensure_writable_host_buffer_(ChunkState & st, bool copy_existing) {
+    bool ensure_writable_host_buffer_(ChunkState & st, bool copy_existing, size_t reserve_bytes = 0) {
         if (!st.host) {
-            if (!alloc_host_buffer_(st)) return false;
+            if (!alloc_host_buffer_(st, reserve_bytes)) return false;
             stats_.host_bytes += (int64_t)chunk_bytes_;
             return true;
         }
         if (st.host.use_count() > 1) {
-            auto fresh = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_);
+            auto fresh = KvFlashHostChunk::alloc(chunk_bytes_, pinned_host_, host_budget_, reserve_bytes);
             if (!fresh) return false;
             if (copy_existing && fresh->data && st.host->data) {
                 std::memcpy(fresh->data, st.host->data, chunk_bytes_);
@@ -1520,9 +1676,6 @@ private:
             st.host = std::move(fresh);
         }
         return true;
-    }
-    void free_host_buffer_(ChunkState & st) {
-        st.host.reset();
     }
 
 #ifdef KVFLASH_HAS_ASYNC_DMA
@@ -1685,7 +1838,7 @@ private:
 
     // Free one chunk's host backing store.
     void release_host_(ChunkState & st) {
-        free_host_buffer_(st);
+        st.host.reset();
         st.on_host = false;
     }
 
@@ -1745,8 +1898,8 @@ private:
         page_work_queued_ = false;
         // Free pinned host buffers unconditionally: page_out() may have
         // allocated them even when stream creation failed (default-stream path).
-        for (auto & st : chunks_) free_host_buffer_(st);
 #endif
+        for (auto & st : chunks_) st.host.reset();
         has_pending_page_in_ = false;
     }
 
@@ -1795,6 +1948,7 @@ private:
 #endif
     bool has_pending_page_in_ = false;
     bool pinned_host_ = true;
+    std::shared_ptr<KvFlashHostBudget> host_budget_;
 };
 
 // ── Shared backend helpers ─────────────────────────────────────────────
@@ -1816,6 +1970,7 @@ struct KvFlashAutoBudget {
     // 1K pool 39.6 tok/s, 4K 38.7; 16K extrapolates to ~31-33, still 1.7-2.4x
     // the full cache at 128-256K. Override: LUCE_KVFLASH_MAX_POOL.
     int     speed_cap_tokens = 16384;
+    int     max_pool_tokens  = 0;  // optional physical per-slot ceiling (0 = uncapped)
 };
 
 // The compatibility gate can reject a fixed KVFlash pool before model setup.
@@ -1839,56 +1994,152 @@ inline bool kvflash_fixed_pool_requested(const char * value) {
 // of useful context); the speed cap keeps decode near the flat optimum.
 // Falls back to max_ctx/4 (scorer expected) or /2 (LRU) when the backend
 // supplies no budget.
+inline int kvflash_auto_speed_cap_tokens(int default_cap = KvFlashAutoBudget{}.speed_cap_tokens) {
+    if (const char * mp = std::getenv("LUCE_KVFLASH_MAX_POOL")) {
+        return std::max(256, std::atoi(mp));
+    }
+    return default_cap;
+}
+
+inline size_t kvflash_snapshot_host_reserve_bytes(size_t max_host_bytes) {
+    return max_host_bytes > 0
+        ? std::min<size_t>(max_host_bytes / 4, static_cast<size_t>(4ULL << 30))
+        : 0;
+}
+
+inline int64_t kvflash_round_up_256(int64_t tokens) {
+    if (tokens <= 0) return 0;
+    return ((tokens + 255) / 256) * 256;
+}
+
 inline int kvflash_pool_from_env(int max_ctx, const KvFlashConfig & cfg = {},
                                  bool scorer_expected = false,
                                  const KvFlashAutoBudget & budget = {}) {
     const char * env = std::getenv("LUCE_KVFLASH");
     if (!env) return 0;
-    int tokens;
+    int64_t tokens;
     if (std::strcmp(env, "auto") == 0) {
-        int speed_cap = budget.speed_cap_tokens;
-        if (const char * mp = std::getenv("LUCE_KVFLASH_MAX_POOL")) {
-            speed_cap = std::max(256, std::atoi(mp));
-        }
+        const int speed_cap = kvflash_auto_speed_cap_tokens(budget.speed_cap_tokens);
         if (budget.bytes_per_token > 0 && budget.free_bytes > 0) {
             const int64_t usable =
                 std::max<int64_t>(0, budget.free_bytes - budget.reserve_bytes) / 2;
             const int64_t vram_tokens = usable / budget.bytes_per_token;
-            tokens = (int)std::min<int64_t>(vram_tokens,
-                                            std::min(max_ctx, speed_cap));
+            tokens = std::min<int64_t>(vram_tokens,
+                                       std::min(max_ctx, speed_cap));
             std::fprintf(stderr,
-                "[kvflash] auto pool: %d tokens (free %.1f GiB - reserve %.1f GiB, "
+                "[kvflash] auto pool: %lld tokens (free %.1f GiB - reserve %.1f GiB, "
                 "%.1f KiB/token, caps: speed %d / max_ctx %d)\n",
-                tokens, budget.free_bytes / 1073741824.0,
+                (long long)tokens, budget.free_bytes / 1073741824.0,
                 budget.reserve_bytes / 1073741824.0,
                 budget.bytes_per_token / 1024.0, speed_cap, max_ctx);
         } else {
             tokens = max_ctx / (scorer_expected ? 4 : 2);
-            std::fprintf(stderr, "[kvflash] auto pool: %d tokens (%d%% of max_ctx %d, "
+            std::fprintf(stderr, "[kvflash] auto pool: %lld tokens (%d%% of max_ctx %d, "
                                  "no VRAM budget supplied)\n",
-                         tokens, scorer_expected ? 25 : 50, max_ctx);
+                         (long long)tokens, scorer_expected ? 25 : 50, max_ctx);
         }
     } else {
         tokens = std::atoi(env);
     }
     if (tokens <= 0) return 0;
-    tokens = ((tokens + 255) / 256) * 256;
-    const int floor_tokens =
-        ((KvFlashPager::min_pool_tokens(cfg) + 255) / 256) * 256;
+    tokens = kvflash_round_up_256(tokens);
+    const int64_t floor_tokens =
+        kvflash_round_up_256(KvFlashPager::min_pool_tokens(cfg));
     if (tokens < floor_tokens) {
-        std::fprintf(stderr, "[kvflash] requested pool %d < minimum %d "
+        std::fprintf(stderr, "[kvflash] requested pool %lld < minimum %lld "
                              "(%d sink + %d tail chunks must leave an "
                              "evictable block); raising\n",
-                     tokens, floor_tokens, cfg.sink_chunks, cfg.tail_window_chunks);
+                     (long long)tokens, (long long)floor_tokens,
+                     cfg.sink_chunks, cfg.tail_window_chunks);
         tokens = floor_tokens;
     }
-    if (tokens > max_ctx) {
-        std::fprintf(stderr, "[kvflash] requested pool %d > max_ctx %d; clamping "
+    if (tokens > (int64_t)max_ctx) {
+        std::fprintf(stderr, "[kvflash] requested pool %lld > max_ctx %d; clamping "
                              "(raise --max-ctx for a larger pool)\n",
-                     tokens, max_ctx);
-        tokens = (max_ctx / 256) * 256;
+                     (long long)tokens, max_ctx);
+        tokens = ((int64_t)max_ctx / 256) * 256;
     }
-    return tokens;
+    return (int)tokens;
+}
+
+// Shared effective KVFlash pool sizing for NemoChonk (used by placement,
+// loader VRAM sizing, backend pool resolution, and cache allocation).
+// `requested_pool`: 0 = off, < 0 = "auto", > 0 = explicit token count.
+inline int nemochonk_effective_kvflash_pool(int max_ctx, int requested_pool,
+                                            const KvFlashAutoBudget & budget = {}) {
+    if (requested_pool == 0 || max_ctx <= 0) return 0;
+    KvFlashConfig pcfg;
+    pcfg.chunk_tokens = 64;
+    pcfg.sink_chunks = 1;
+    pcfg.tail_window_chunks = 4;
+    const int64_t min_cfg_pad = kvflash_round_up_256(KvFlashPager::min_pool_tokens(pcfg));
+    const int64_t floor_tok = std::max<int64_t>({256, min_cfg_pad, max_ctx > 2048 ? 2048 : 256});
+    int64_t tokens = requested_pool;
+    if (tokens < 0) {
+        const int speed_cap = kvflash_auto_speed_cap_tokens(budget.speed_cap_tokens);
+        if (budget.bytes_per_token > 0 && budget.free_bytes > 0) {
+            const int64_t usable = std::max<int64_t>(0, budget.free_bytes - budget.reserve_bytes);
+            const int64_t vram_tokens = (usable / budget.bytes_per_token / 256) * 256;
+            tokens = std::min<int64_t>(vram_tokens, std::min(max_ctx, speed_cap));
+            if (tokens <= 0) tokens = floor_tok;
+        } else {
+            tokens = std::min(max_ctx, speed_cap);
+        }
+    }
+    if (tokens <= 0) return 0;
+    tokens = kvflash_round_up_256(tokens);
+    tokens = std::max(tokens, floor_tok);
+    return tokens < (int64_t)max_ctx ? (int)tokens : 0;
+}
+
+// Shared effective per-slot KVFlash pool sizing for Muse Glimmer (used by
+// both placement estimates and backend pool resolution so rounding matches).
+// `requested_pool`: 0 = off, < 0 = "auto", > 0 = explicit token count.
+inline int muse_effective_kvflash_pool(int max_ctx, int requested_pool,
+                                       const KvFlashAutoBudget & budget = {}) {
+    if (requested_pool == 0 || max_ctx <= 0) return 0;
+    const int64_t floor_tokens =
+        std::max<int64_t>(512, kvflash_round_up_256(KvFlashPager::min_pool_tokens(KvFlashConfig{})));
+    int64_t tokens = requested_pool;
+    if (tokens < 0) {
+        const int speed_cap = kvflash_auto_speed_cap_tokens(budget.speed_cap_tokens);
+        if (budget.bytes_per_token > 0 && budget.free_bytes > 0) {
+            const int64_t usable =
+                std::max<int64_t>(0, budget.free_bytes - budget.reserve_bytes) / 2;
+            const int64_t vram_tokens = usable / budget.bytes_per_token;
+            tokens = std::min<int64_t>(vram_tokens, std::min(max_ctx, speed_cap));
+            if (tokens <= 0) tokens = floor_tokens;
+        } else {
+            tokens = std::min(max_ctx, speed_cap);
+        }
+    }
+    if (tokens <= 0) return 0;
+    tokens = kvflash_round_up_256(tokens);
+    if (budget.max_pool_tokens > 0) {
+        const int64_t ceil_tok = ((int64_t)budget.max_pool_tokens / 64) * 64;
+        tokens = ceil_tok > 0 ? std::min(tokens, ceil_tok) : floor_tokens;
+    }
+    if (tokens < floor_tokens) tokens = floor_tokens;
+    return tokens < (int64_t)max_ctx ? (int)tokens : 0;
+}
+
+// Recall chunks reserved for Muse Glimmer's pool; independent of
+// LUCE_KVFLASH_SELECT_UNIT and bounded only by pool size so per-slot effective
+// preamble pins are enforced dynamically by kvflash_recall_gate().
+inline int muse_kvflash_recall_chunks(int per_slot_tokens, int configured_recall_blocks,
+                                      int chunk_tokens = KvFlashConfig{}.chunk_tokens,
+                                      int recall_unit = 10) {
+    if (per_slot_tokens <= 0 || chunk_tokens <= 0 || recall_unit <= 0) return 0;
+    const int budget_chunks = per_slot_tokens / chunk_tokens;
+    int recall_blocks = configured_recall_blocks;
+    if (recall_blocks <= 0) {
+        const int avail_chunks = std::max(0, budget_chunks - 1);
+        const int64_t denom = (int64_t) recall_unit * 3;
+        recall_blocks = (int) std::max<int64_t>(1, std::min<int64_t>(6, avail_chunks / denom));
+    }
+    const int max_pool_recall = std::max(0, (budget_chunks - 8) / 2);
+    const int64_t want = (int64_t) recall_unit * (int64_t) recall_blocks;
+    return (int) std::min<int64_t>(want, (int64_t) max_pool_recall);
 }
 
 // Residency policy from LUCE_KVFLASH_POLICY (--kvflash-policy): "lru"

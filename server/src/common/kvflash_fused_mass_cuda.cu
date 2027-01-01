@@ -1,9 +1,15 @@
 // See kvflash_fused_mass_cuda.h.
 
 #include "kvflash_cuda_workspace.h"
+#include "ggml-cuda.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -11,10 +17,251 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace luce::common {
 
 namespace {
+
+// ---- DC-Box + mean_v exact outward quantizer (D=256, ct=64, B=16) ----
+constexpr int kDcBlks = 8, kDcBoxes = 4, kDcB = 16, kDcCt = 64;
+constexpr size_t kDcRowBytes = kDcBlks * 34;
+
+__host__ __device__ inline float dcbox_f16_to_f32(uint16_t h) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __half2float(__ushort_as_half(h));
+#else
+    return ggml_fp16_to_fp32(h);
+#endif
+}
+
+__host__ __device__ inline uint16_t dcbox_f32_to_f16_rn_pos(float x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __half_as_ushort(__float2half_rn(x));
+#else
+    return x <= 0.0f ? 0u : (x >= 65504.0f ? 0x7BFFu : ggml_fp32_to_fp16(x));
+#endif
+}
+
+__host__ __device__ inline bool dcbox_isfinite(float x) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+__host__ __device__ inline bool dcbox_q8_val(const uint8_t * bp, int j, float & out) {
+    const uint16_t dh = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+    if (((dh >> 10) & 0x1Fu) == 0x1Fu) return false;
+    out = dcbox_f16_to_f32(dh) * (float)(int8_t)bp[2 + j];
+    return dcbox_isfinite(out);
+}
+
+__host__ __device__ inline bool dcbox_outward_d_h(float amax, uint16_t & out_dh) {
+    if (!(amax >= 0.0f) || !(amax <= 7.0f * 65504.0f)) return false;
+    if (amax == 0.0f) { out_dh = 0u; return true; }
+    uint16_t dh = dcbox_f32_to_f16_rn_pos(amax / 7.0f);
+    if (dh == 0u) dh = 1u;
+    if (dh > 0x7BFFu) dh = 0x7BFFu;
+    while (dh < 0x7BFFu && 7.0f * dcbox_f16_to_f32(dh) < amax) ++dh;
+    const float dv = dcbox_f16_to_f32(dh);
+    if (!(dv > 0.0f) || !dcbox_isfinite(dv) || !(7.0f * dv >= amax)) return false;
+    out_dh = dh;
+    return true;
+}
+
+__host__ __device__ inline bool dcbox_pack_mm(float kmin, float kmax, float dv, uint8_t & out) {
+    if (dv == 0.0f) { out = 0u; return true; }
+    int lo = (int)floorf(kmin / dv), hi = (int)ceilf(kmax / dv);
+    lo = lo < -7 ? -7 : (lo > 7 ? 7 : lo);
+    hi = hi < -7 ? -7 : (hi > 7 ? 7 : hi);
+    while (lo > -7 && dv * (float)lo > kmin) --lo;
+    while (hi <  7 && dv * (float)hi < kmax) ++hi;
+    if (lo < -7 || hi > 7 || lo > hi || !(dv * (float)lo <= kmin) || !(dv * (float)hi >= kmax)) return false;
+    out = (uint8_t)(lo & 0x0F) | (uint8_t)((hi & 0x0F) << 4);
+    return true;
+}
+
+__host__ __device__ inline bool dcbox_v_scale(float amax, uint16_t & out_dh, float & out_dv) {
+    if (!(amax >= 0.0f) || !(amax <= 127.0f * 65504.0f)) return false;
+    if (amax == 0.0f) { out_dh = 0u; out_dv = 0.0f; return true; }
+    out_dh = dcbox_f32_to_f16_rn_pos(amax / 127.0f);
+    if (out_dh == 0u) out_dh = 1u;
+    if (out_dh > 0x7BFFu) out_dh = 0x7BFFu;
+    out_dv = dcbox_f16_to_f32(out_dh);
+    if (127.0f * out_dv > 65504.0f && out_dh > 1u) { --out_dh; out_dv = dcbox_f16_to_f32(out_dh); }
+    return out_dv > 0.0f && dcbox_isfinite(out_dv);
+}
+
+__host__ __device__ inline int8_t dcbox_v_q(float mv, float dv) {
+    if (dv == 0.0f) return 0;
+    const int q = (int)rintf(mv / dv);
+    return (int8_t)(q < -127 ? -127 : (q > 127 ? 127 : q));
+}
+
+__device__ __forceinline__ float dcbox_warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+        v = fmaxf(v, __shfl_xor(v, off));
+#else
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+#endif
+    }
+    return v;
+}
+
+struct DcBoxPagedPtrs {
+    const uint8_t * k[kFusedMaxLayers];
+    const uint8_t * v[kFusedMaxLayers];
+    size_t nb2;
+};
+
+template <int D> struct DcBoxTraits;
+template <> struct DcBoxTraits<128> {
+    using Plane = DcBoxChunkPlane128;
+    static constexpr int kBlks = 4;
+    static constexpr size_t kRowBytes = 4 * 34;
+    __host__ __device__ static void zero_pad(Plane * p) { for (int i = 0; i < 8; ++i) p->pad[i] = 0u; }
+};
+template <> struct DcBoxTraits<256> {
+    using Plane = DcBoxChunkPlane;
+    static constexpr int kBlks = 8;
+    static constexpr size_t kRowBytes = 8 * 34;
+    __host__ __device__ static void zero_pad(Plane *) {}
+};
+
+template <bool PAGED, int D>
+__global__ void quantize_dcbox_kernel(
+        DcBoxPagedPtrs pp, const uint8_t * __restrict__ fk, const uint8_t * __restrict__ fv,
+        const int32_t * __restrict__ phys, int L, int HK,
+        typename DcBoxTraits<D>::Plane * __restrict__ out, uint32_t * __restrict__ err_flag) {
+    using Traits = DcBoxTraits<D>;
+    const int c = blockIdx.x, hk = blockIdx.y, l = blockIdx.z;
+    const int blk = threadIdx.x >> 5, j = threadIdx.x & 31;
+    const size_t plane = (((size_t)c * L + l) * HK + hk);
+    typename Traits::Plane * dst = out + plane;
+    const uint8_t * kbase = PAGED ? (pp.k[l] + (size_t)hk * pp.nb2) : (fk + plane * kDcCt * Traits::kRowBytes);
+    const uint8_t * vbase = PAGED ? (pp.v[l] + (size_t)hk * pp.nb2) : (fv + plane * kDcCt * Traits::kRowBytes);
+    const int32_t * cblks = PAGED ? (phys + c * kDcBoxes) : nullptr;
+    int bad = 0;
+    float vsum = 0.0f;
+#pragma unroll
+    for (int b = 0; b < kDcBoxes; ++b) {
+        const int pb = PAGED ? cblks[b] : 0;
+        if (PAGED && pb < 0) bad = 1;
+        float kmin = INFINITY, kmax = -INFINITY;
+        for (int lt = 0; lt < kDcB; ++lt) {
+            const size_t row = PAGED ? ((size_t)(pb >= 0 ? pb : 0) * kDcB + lt) : (size_t)(b * kDcB + lt);
+            float kv = 0.0f, vv = 0.0f;
+            if (!bad && (!dcbox_q8_val(kbase + row * Traits::kRowBytes + blk * 34, j, kv) ||
+                         !dcbox_q8_val(vbase + row * Traits::kRowBytes + blk * 34, j, vv))) bad = 1;
+            kmin = fminf(kmin, kv); kmax = fmaxf(kmax, kv); vsum += vv;
+        }
+        const int wbad = dcbox_warp_max((float)bad) > 0.0f;
+        const float amax = dcbox_warp_max(wbad ? 0.0f : fmaxf(fabsf(kmin), fabsf(kmax)));
+        uint16_t dh = 0u; uint8_t mm = 0u;
+        if (wbad || !dcbox_outward_d_h(amax, dh) || !dcbox_pack_mm(kmin, kmax, dcbox_f16_to_f32(dh), mm)) bad = 1;
+        if (dcbox_warp_max((float)bad) > 0.0f) { if (j == 0) atomicOr(err_flag, 1u); return; }
+        if (j == 0) dst->boxes[b].d[blk] = dh;
+        dst->boxes[b].min_max[blk * 32 + j] = mm;
+    }
+    const float mv = vsum * (1.0f / (float)kDcCt);
+    if (!isfinite(mv)) bad = 1;
+    const int vbad = dcbox_warp_max((float)bad) > 0.0f;
+    const float vamax = dcbox_warp_max(vbad ? 0.0f : fabsf(mv));
+    uint16_t vdh = 0u; float vdv = 0.0f;
+    if (vbad || !dcbox_v_scale(vamax, vdh, vdv)) { if (j == 0) atomicOr(err_flag, 1u); return; }
+    if (j == 0) dst->mean_v[blk].d = vdh;
+    dst->mean_v[blk].qs[j] = dcbox_v_q(mv, vdv);
+    if (threadIdx.x == 0) Traits::zero_pad(dst);
+}
+
+bool dcbox_gpu_impl(
+        KvFlashFusedWs * ws, bool paged, const DcBoxPagedPtrs & pp,
+        const std::vector<int32_t> * phys_blocks,
+        const std::vector<const uint8_t *> * hk_in, const std::vector<const uint8_t *> * hv_in,
+        int L, int HK, int D, const std::vector<int32_t> & dst_slots,
+        void * dcbox_host, std::string * err, bool * out_synced, void * fence_stream) {
+    if (out_synced) *out_synced = true;
+    auto fail = [&](const char * m) { if (err) *err = m; return false; };
+    const size_t n_chunks = dst_slots.size();
+    if (n_chunks == 0) return true;
+    const size_t cbytes = kvflash_dcbox256_chunk_bytes(L, HK, D);
+    if (!ws || !dcbox_host || L <= 0 || L > kFusedMaxLayers || HK <= 0 || cbytes == 0) return fail("dcbox: invalid args");
+    if (ws->drain_failed) { if (out_synced) *out_synced = false; return fail("dcbox: workspace poisoned"); }
+    for (int32_t d : dst_slots) if (d < 0) return fail("dcbox: negative dst slot");
+
+    const size_t row_bytes = (size_t)(D / 32) * 34u;
+    const size_t plane_q8 = (size_t)L * (size_t)HK * kDcCt * row_bytes;
+    const size_t per_chunk = cbytes + (paged ? 0u : 2u * plane_q8);
+    constexpr size_t kMaxStage = 36ULL << 20;
+    if (per_chunk == 0 || per_chunk > kMaxStage) return fail("dcbox: chunk exceeds staging cap");
+    const size_t bcap = std::min<size_t>(n_chunks, std::min<size_t>(32, kMaxStage / per_chunk));
+    const size_t out_stage = (bcap * cbytes + 255u) & ~size_t(255u);
+    const size_t dev_need = out_stage + (paged ? 0u : 2u * bcap * plane_q8);
+
+    int target_dev = ws->device;
+    if (target_dev < 0 && !kvflash_cuda_check(cudaGetDevice(&target_dev), "dcbox cudaGetDevice", err)) return false;
+    ScopedCudaDevice dev_guard(target_dev);
+    if (!dev_guard.ok) return fail("dcbox: cudaSetDevice failed");
+    if (!ensure_ws_stream(ws, err)) return false;
+    if (paged && !fence_onto_ws_stream(ws, target_dev, fence_stream, err)) return false;
+    try {
+        ws->host_out.resize(1 + (bcap * cbytes + sizeof(float) - 1) / sizeof(float));
+        if (!paged) ws->host_in.resize(2 * bcap * plane_q8);
+    } catch (const std::bad_alloc &) { return fail("dcbox: host staging OOM"); }
+    if (!ws->grow(ws->flat_q8, ws->flat_q8_b, dev_need, err) ||
+        !ws->grow(ws->out, ws->out_b, sizeof(uint32_t), err) ||
+        (paged && !ws->grow(ws->q_phys, ws->q_phys_b, bcap * kDcBoxes * sizeof(int32_t), err))) return false;
+
+    cudaStream_t st = ws->stream;
+    auto drain_fail = [&](const char * m) {
+        const bool d = drain_ws_stream(ws);
+        if (out_synced) *out_synced = d;
+        if (m && err && err->empty()) *err = m;
+        return false;
+    };
+    uint8_t * dst_base = static_cast<uint8_t *>(dcbox_host);
+    auto * d_fk = ws->flat_q8 + out_stage;
+    auto * d_err = reinterpret_cast<uint32_t *>(ws->out);
+    for (size_t b0 = 0; b0 < n_chunks; b0 += bcap) {
+        const size_t bn = std::min(bcap, n_chunks - b0);
+        if (paged) {
+            ws->host_q_phys.assign(phys_blocks->begin() + b0 * kDcBoxes, phys_blocks->begin() + (b0 + bn) * kDcBoxes);
+            if (!kvflash_cuda_check(cudaMemcpyAsync(ws->q_phys, ws->host_q_phys.data(), bn * kDcBoxes * sizeof(int32_t), cudaMemcpyHostToDevice, st), "dcbox h2d phys", err)) return drain_fail(nullptr);
+        } else {
+            for (size_t i = 0; i < bn; ++i) {
+                std::memcpy(ws->host_in.data() + i * plane_q8, (*hk_in)[b0 + i], plane_q8);
+                std::memcpy(ws->host_in.data() + (bn + i) * plane_q8, (*hv_in)[b0 + i], plane_q8);
+            }
+            if (!kvflash_cuda_check(cudaMemcpyAsync(d_fk, ws->host_in.data(), 2 * bn * plane_q8, cudaMemcpyHostToDevice, st), "dcbox h2d kv", err)) return drain_fail(nullptr);
+        }
+        if (!kvflash_cuda_check(cudaMemsetAsync(d_err, 0, sizeof(uint32_t), st), "dcbox memset err", err)) return drain_fail(nullptr);
+        dim3 grid((unsigned int)bn, (unsigned int)HK, (unsigned int)L);
+        if (D == 128) {
+            auto * d_out = reinterpret_cast<DcBoxChunkPlane128 *>(ws->flat_q8);
+            if (paged) quantize_dcbox_kernel<true, 128><<<grid, 128, 0, st>>>(pp, nullptr, nullptr, ws->q_phys, L, HK, d_out, d_err);
+            else       quantize_dcbox_kernel<false, 128><<<grid, 128, 0, st>>>(pp, d_fk, d_fk + bn * plane_q8, nullptr, L, HK, d_out, d_err);
+        } else {
+            auto * d_out = reinterpret_cast<DcBoxChunkPlane *>(ws->flat_q8);
+            if (paged) quantize_dcbox_kernel<true, 256><<<grid, 256, 0, st>>>(pp, nullptr, nullptr, ws->q_phys, L, HK, d_out, d_err);
+            else       quantize_dcbox_kernel<false, 256><<<grid, 256, 0, st>>>(pp, d_fk, d_fk + bn * plane_q8, nullptr, L, HK, d_out, d_err);
+        }
+        const cudaError_t le = cudaGetLastError();
+        const cudaError_t e1 = cudaMemcpyAsync(ws->host_out.data(), d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
+        const cudaError_t e2 = cudaMemcpyAsync(ws->host_out.data() + 1, ws->flat_q8, bn * cbytes, cudaMemcpyDeviceToHost, st);
+        const cudaError_t se = cudaStreamSynchronize(st);
+        const bool drained = (se == cudaSuccess) || drain_ws_stream(ws);
+        if (out_synced) *out_synced = drained;
+        if (!kvflash_cuda_check(le, "dcbox launch", err) || !kvflash_cuda_check(e1, "dcbox d2h err", err) ||
+            !kvflash_cuda_check(e2, "dcbox d2h out", err) || !kvflash_cuda_check(se, "dcbox sync", err)) return false;
+        uint32_t flag = 0; std::memcpy(&flag, ws->host_out.data(), sizeof(flag));
+        if (flag != 0u) return fail("dcbox: nonfinite or out-of-range K/V input");
+        const auto * out_bytes = reinterpret_cast<const uint8_t *>(ws->host_out.data() + 1);
+        for (size_t i = 0; i < bn; ++i) std::memcpy(dst_base + (size_t)dst_slots[b0 + i] * cbytes, out_bytes + i * cbytes, cbytes);
+    }
+    return true;
+}
 
 constexpr int kCpb = 2;        // chunks per block: q registers are reused across them
 constexpr int kTop = 8;        // kExactTopPlanes
@@ -552,7 +799,7 @@ bool kvflash_k2_quantize_paged_q8(
         KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k, size_t pool_nb2,
         int L, int HK, int D, int ct, int block_size,
         const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_k2_slots,
-        void * k2_dev, std::string * err, bool * out_synced) {
+        void * k2_dev, std::string * err, bool * out_synced, void * fence_stream) {
     if (out_synced) *out_synced = true;
     auto fail = [&](const char * m) { if (err) *err = m; return false; };
     const int n_chunks = (int)dst_k2_slots.size();
@@ -576,7 +823,16 @@ bool kvflash_k2_quantize_paged_q8(
     kp.block_size = block_size;
     kp.bpc = bpc;
 
+    int target_dev = ws->device;
+    if (target_dev < 0) {
+        if (!kvflash_cuda_check(cudaGetDevice(&target_dev), "k2_quantize_paged cudaGetDevice", err)) {
+            return false;
+        }
+    }
+    ScopedCudaDevice dev_guard(target_dev);
+    if (!dev_guard.ok) return fail("k2_quantize_paged: cudaSetDevice failed");
     if (!ensure_ws_stream(ws, err)) return false;
+    if (!fence_onto_ws_stream(ws, target_dev, fence_stream, err)) return false;
     if (!ws->grow(ws->q_phys, ws->q_phys_b, phys_blocks.size() * sizeof(int32_t), err) ||
         !ws->grow(ws->q_dst, ws->q_dst_b, dst_k2_slots.size() * sizeof(int32_t), err)) {
         return false;
@@ -785,7 +1041,7 @@ bool kvflash_fused_run_paged(
         !kvflash_cuda_check(cudaMemcpyAsync(ws->qsum, ws->host_qsum.data(), qd_elems * sizeof(float), cudaMemcpyHostToDevice, st), "h2d qsum", err) ||
         !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_k2, ws->host_chunk_k2.data(), (size_t)g.C * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d k2_slot", err) ||
         !kvflash_cuda_check(cudaMemcpyAsync(ws->chunk_blks, ws->host_chunk_blks.data(), (size_t)g.C * bpc * sizeof(int32_t), cudaMemcpyHostToDevice, st), "h2d chunk_blks", err) ||
-        !kvflash_cuda_check(cudaStreamSynchronize(st), "sync up", err)) {
+        (tm && !kvflash_cuda_check(cudaStreamSynchronize(st), "sync up", err))) {
         return drain_fail(nullptr);
     }
     const double t_up = ms(t0, clk::now());
@@ -853,7 +1109,7 @@ bool kvflash_fused_run_paged(
             }
         }
         const cudaError_t part_le = cudaGetLastError();
-        const cudaError_t part_se = cudaStreamSynchronize(st);
+        const cudaError_t part_se = tm ? cudaStreamSynchronize(st) : cudaSuccess;
         if (!kvflash_cuda_check(part_le, "partials paged launch", err) ||
             !kvflash_cuda_check(part_se, "partials paged", err)) {
             return drain_fail(nullptr);
@@ -863,7 +1119,7 @@ bool kvflash_fused_run_paged(
         dim3 g2((g.C + 127) / 128, nqt);
         chunk_aggregate_kernel<<<g2, 128, 0, st>>>(ws->part, ws->mz, g.C, planes, nqt, q0, g.nq, ws->out);
         const cudaError_t red_le = cudaGetLastError();
-        const cudaError_t red_se = cudaStreamSynchronize(st);
+        const cudaError_t red_se = tm ? cudaStreamSynchronize(st) : cudaSuccess;
         if (!kvflash_cuda_check(red_le, "reduce launch", err) ||
             !kvflash_cuda_check(red_se, "reduce", err)) {
             return drain_fail(nullptr);
@@ -888,6 +1144,190 @@ bool kvflash_fused_run_paged(
         tm->partial_bytes = (size_t)tile * per_q; tm->tiles = tiles;
     }
     return true;
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+namespace {
+size_t halo_page_round(size_t bytes) {
+    static const size_t page_sz = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<size_t>(ps) : size_t(4096);
+    }();
+    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (page_sz - 1)) return 0;
+    return (bytes + page_sz - 1) & ~(page_sz - 1);
+}
+}  // namespace
+#endif
+
+uint8_t * kvflash_halo_host_alloc(size_t bytes, const uint8_t ** out_halo_dev_ptr) {
+    if (out_halo_dev_ptr) *out_halo_dev_ptr = nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (bytes == 0) return nullptr;
+    const int halo_dev = ggml_backend_cuda_halo_device();
+    if (halo_dev < 0) return nullptr;
+    ScopedCudaDevice dev_guard(halo_dev);
+    if (!dev_guard.ok) return nullptr;
+    void * hptr = nullptr;
+    void * dptr = nullptr;
+#if defined(__linux__)
+    // Use anonymous 4 KiB pages + hipHostRegister (KFD USERPTR) instead of
+    // hipHostMalloc so amdgpu ttm_pool_alloc never stalls on order=9 (2 MiB)
+    // direct compaction when model files occupy Linux page cache.
+    const size_t alloc_bytes = halo_page_round(bytes);
+    if (alloc_bytes == 0) return nullptr;
+    hptr = mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hptr == MAP_FAILED) return nullptr;
+    (void)madvise(hptr, alloc_bytes, MADV_NOHUGEPAGE);
+    hipError_t err = hipHostRegister(
+        hptr, alloc_bytes, hipHostRegisterMapped | hipHostRegisterPortable);
+    if (err != hipSuccess) {
+        (void)munmap(hptr, alloc_bytes);
+        if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) (void)hipGetLastError();
+        return nullptr;
+    }
+    err = hipHostGetDevicePointer(&dptr, hptr, 0);
+    if (err != hipSuccess) {
+        (void)hipHostUnregister(hptr);
+        (void)munmap(hptr, alloc_bytes);
+        (void)hipGetLastError();
+        return nullptr;
+    }
+#else
+    hipError_t err = hipHostMalloc(&hptr, bytes, hipHostMallocMapped);
+    if (err != hipSuccess) {
+        // ROCm 7 preserves thread-local sticky errors across successful calls; consume expected OOM.
+        if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) (void)hipGetLastError();
+        return nullptr;
+    }
+    err = hipHostGetDevicePointer(&dptr, hptr, 0);
+    if (err != hipSuccess) {
+        (void)hipHostFree(hptr);
+        (void)hipGetLastError();
+        return nullptr;
+    }
+#endif
+    if (out_halo_dev_ptr) *out_halo_dev_ptr = static_cast<const uint8_t *>(dptr);
+    return static_cast<uint8_t *>(hptr);
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
+
+void kvflash_halo_host_free(uint8_t * ptr, size_t bytes) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__linux__)
+    if (!ptr) return;
+    (void)hipHostUnregister(ptr);
+    const size_t alloc_bytes = halo_page_round(bytes);
+    if (alloc_bytes > 0) (void)munmap(ptr, alloc_bytes);
+#elif defined(__HIP_PLATFORM_AMD__)
+    (void)bytes;
+    if (ptr) (void)hipHostFree(ptr);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+template <int D>
+static bool dcbox_cpu_flat_impl(
+        int L, int HK, const std::vector<const uint8_t *> & host_q8_k,
+        const std::vector<const uint8_t *> & host_q8_v,
+        const std::vector<int32_t> & dst_slots, void * dcbox_host, std::string * err) {
+    using Traits = DcBoxTraits<D>;
+    auto fail = [&](const char * m) { if (err) *err = m; return false; };
+    const size_t n = dst_slots.size();
+    const size_t cbytes = kvflash_dcbox256_chunk_bytes(L, HK, D);
+    uint8_t * dst_base = static_cast<uint8_t *>(dcbox_host);
+    for (size_t ci = 0; ci < n; ++ci) {
+        auto * planes = reinterpret_cast<typename Traits::Plane *>(dst_base + (size_t)dst_slots[ci] * cbytes);
+        for (int p = 0; p < L * HK; ++p) {
+            const uint8_t * kp = host_q8_k[ci] + (size_t)p * kDcCt * Traits::kRowBytes;
+            const uint8_t * vp = host_q8_v[ci] + (size_t)p * kDcCt * Traits::kRowBytes;
+            for (int blk = 0; blk < Traits::kBlks; ++blk) {
+                float vsum[32] = {};
+                for (int b = 0; b < kDcBoxes; ++b) {
+                    float kmin[32], kmax[32], amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) { kmin[j] = INFINITY; kmax[j] = -INFINITY; }
+                    for (int lt = 0; lt < kDcB; ++lt) {
+                        const size_t off = (size_t)(b * kDcB + lt) * Traits::kRowBytes + blk * 34;
+                        for (int j = 0; j < 32; ++j) {
+                            float kv = 0.0f, vv = 0.0f;
+                            if (!dcbox_q8_val(kp + off, j, kv) || !dcbox_q8_val(vp + off, j, vv)) return fail("dcbox_flat: nonfinite K/V");
+                            kmin[j] = std::min(kmin[j], kv); kmax[j] = std::max(kmax[j], kv);
+                            amax = std::max(amax, std::max(std::fabs(kmin[j]), std::fabs(kmax[j])));
+                            vsum[j] += vv;
+                        }
+                    }
+                    uint16_t dh = 0u;
+                    if (!dcbox_outward_d_h(amax, dh)) return fail("dcbox_flat: K out of range");
+                    const float dv = dcbox_f16_to_f32(dh);
+                    planes[p].boxes[b].d[blk] = dh;
+                    for (int j = 0; j < 32; ++j) {
+                        if (!dcbox_pack_mm(kmin[j], kmax[j], dv, planes[p].boxes[b].min_max[blk * 32 + j])) return fail("dcbox_flat: box bound violation");
+                    }
+                }
+                float vamax = 0.0f, mv[32];
+                for (int j = 0; j < 32; ++j) {
+                    mv[j] = vsum[j] * (1.0f / (float)kDcCt);
+                    if (!std::isfinite(mv[j])) return fail("dcbox_flat: nonfinite mean_v");
+                    vamax = std::max(vamax, std::fabs(mv[j]));
+                }
+                uint16_t vdh = 0u; float vdv = 0.0f;
+                if (!dcbox_v_scale(vamax, vdh, vdv)) return fail("dcbox_flat: mean_v out of range");
+                planes[p].mean_v[blk].d = vdh;
+                for (int j = 0; j < 32; ++j) planes[p].mean_v[blk].qs[j] = dcbox_v_q(mv[j], vdv);
+            }
+            Traits::zero_pad(&planes[p]);
+        }
+    }
+    return true;
+}
+
+bool kvflash_dcbox256_quantize_paged_q8(
+        KvFlashFusedWs * ws, const std::vector<const uint8_t *> & pool_k,
+        const std::vector<const uint8_t *> & pool_v, size_t pool_nb2,
+        int L, int HK, int ct, int block_size,
+        const std::vector<int32_t> & phys_blocks, const std::vector<int32_t> & dst_slots,
+        void * dcbox_host, std::string * err, bool * out_synced, void * fence_stream, int head_dim) {
+    if (out_synced) *out_synced = true;
+    auto fail = [&](const char * m) { if (err) *err = m; return false; };
+    if ((head_dim != 128 && head_dim != 256) || ct != kDcCt || block_size != kDcB || L <= 0 || L > kFusedMaxLayers || HK <= 0 ||
+        (int)pool_k.size() != L || (int)pool_v.size() != L || phys_blocks.size() != dst_slots.size() * kDcBoxes) {
+        return fail("dcbox_paged: unsupported geometry");
+    }
+    DcBoxPagedPtrs pp{}; pp.nb2 = pool_nb2;
+    for (int l = 0; l < L; ++l) {
+        if (!pool_k[(size_t)l] || !pool_v[(size_t)l]) return fail("dcbox_paged: null pool tensor");
+        pp.k[l] = pool_k[(size_t)l]; pp.v[l] = pool_v[(size_t)l];
+    }
+    for (int32_t pb : phys_blocks) if (pb < 0) return fail("dcbox_paged: evicted physical block");
+    return dcbox_gpu_impl(ws, true, pp, &phys_blocks, nullptr, nullptr, L, HK, head_dim, dst_slots, dcbox_host, err, out_synced, fence_stream);
+}
+
+bool kvflash_dcbox256_quantize_flat_q8(
+        KvFlashFusedWs * ws, int L, int HK, int ct,
+        const std::vector<const uint8_t *> & host_q8_k, const std::vector<const uint8_t *> & host_q8_v,
+        const std::vector<int32_t> & dst_slots, void * dcbox_host, std::string * err, bool * out_synced, int head_dim) {
+    if (out_synced) *out_synced = true;
+    auto fail = [&](const char * m) { if (err) *err = m; return false; };
+    const size_t n = dst_slots.size();
+    if ((head_dim != 128 && head_dim != 256) || ct != kDcCt || L <= 0 || L > kFusedMaxLayers || HK <= 0 ||
+        host_q8_k.size() != n || host_q8_v.size() != n) {
+        return fail("dcbox_flat: unsupported geometry");
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!host_q8_k[i] || !host_q8_v[i] || dst_slots[i] < 0) return fail("dcbox_flat: null ptr or negative slot");
+    }
+    if (ws) {
+        DcBoxPagedPtrs pp{};
+        return dcbox_gpu_impl(ws, false, pp, nullptr, &host_q8_k, &host_q8_v, L, HK, head_dim, dst_slots, dcbox_host, err, out_synced, nullptr);
+    }
+    if (n > 0 && !dcbox_host) return fail("dcbox_flat: null dcbox_host");
+    return head_dim == 128
+        ? dcbox_cpu_flat_impl<128>(L, HK, host_q8_k, host_q8_v, dst_slots, dcbox_host, err)
+        : dcbox_cpu_flat_impl<256>(L, HK, host_q8_k, host_q8_v, dst_slots, dcbox_host, err);
 }
 
 }  // namespace luce::common

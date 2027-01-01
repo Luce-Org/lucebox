@@ -35,6 +35,15 @@ std::string check_feature_compatibility(
                "' (supported: " + supported + ")";
     }
 
+    if (admission.kvflash_requested() && arch_is_muse_glimmer_family(arch)) {
+        if (args.device.is_layer_split() || args.remote_target_shard.enabled()) {
+            return "--kvflash on " + arch + " requires one local target device";
+        }
+        if (!args.paged_attention) {
+            return "--kvflash on " + arch + " requires --paged-attention";
+        }
+    }
+
     if (arch_is_inkling2_family(arch) && target_backend != PlacementBackend::Hip) {
         return arch + " is only supported on AMD ROCm (HIP) backends";
     }
@@ -348,9 +357,11 @@ std::string check_feature_compatibility(
                    "(--max-concurrency > 1)";
         }
         if (admission.fixed_kvflash_requested() &&
+            !arch_is_muse_glimmer_family(arch) &&
             (args.max_concurrency <= 1 || arch != "qwen35")) {
             return "--paged-attention cannot be combined with KVFlash "
-                   "(requires dense Qwen3.5 with --max-concurrency > 1)";
+                   "(requires dense Qwen3.5 with --max-concurrency > 1, "
+                   "or Muse Glimmer)";
         }
         if (arch_is_deepseek4_family(arch)) {
             if (target_backend != PlacementBackend::Hip) {
@@ -386,9 +397,12 @@ std::string check_feature_compatibility(
     if (args.max_concurrency < 1) {
         return "--max-concurrency must be at least 1";
     }
-    if (args.max_concurrency > LUCE_MAX_CONCURRENCY) {
+    const bool halo_conc =
+        args.kvflash_halo && (arch == "qwen35" || arch_is_muse_glimmer_family(arch));
+    const int max_conc = halo_conc ? LUCE_HALO_MAX_CONCURRENCY : LUCE_MAX_CONCURRENCY;
+    if (args.max_concurrency > max_conc) {
         return "--max-concurrency must be at most " +
-               std::to_string(LUCE_MAX_CONCURRENCY);
+               std::to_string(max_conc);
     }
     if (args.max_concurrency > 1) {
         // Concurrent serving compresses on the scheduler's PFlash thread,

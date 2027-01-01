@@ -209,8 +209,11 @@ static int64_t concurrent_fixed_cache_bytes(
     const int64_t recurrent =
         state_per_layer * n_delta * (int64_t)n_slots;
     // Must match the target ring allocated in create_target_cache_partial.
-    const int64_t target_feat_cap = luce::common::dflash_feature_ring_cap(
+    int64_t target_feat_cap = luce::common::dflash_feature_ring_cap(
         max_ctx, has_drafter && w.is_moe);
+    if (fixed_chain && n_slots > LUCE_MAX_CONCURRENCY) {
+        target_feat_cap = std::min<int64_t>(target_feat_cap, 512);
+    }
     const int64_t target_feat =
         (int64_t)w.n_capture_layers * w.n_embd *
         (fixed_chain ? target_feat_cap * n_slots + 1 : target_feat_cap) *
@@ -287,6 +290,7 @@ KvFlashAutoBudget Qwen35Backend::make_kvflash_budget(const TargetWeights & w,
     // (avoids double-counting colocated PFlash and over-reserving when scoring
     // on an off-target GPU such as hip:1).
     const bool drafter_on_target =
+        !cfg_.kvflash_halo &&
         !kvflash_drafter_path_.empty() &&
         kvflash_drafter_gpu() == cfg_.device.gpu &&
         cfg_.kv_pool_reserve_bytes == 0;
@@ -705,8 +709,11 @@ bool Qwen35Backend::init() {
     // The deep feature history is a qwen35moe-specific fix. Dense Qwen 27B
     // does not exhibit the history cliff and pays a large VRAM/latency tax for
     // it, so preserve its established 4K ring.
-    const int target_feat_cap = luce::common::dflash_feature_ring_cap(
+    int target_feat_cap = luce::common::dflash_feature_ring_cap(
         cfg_.device.max_ctx, cfg_.draft_path && w_.is_moe);
+    if (fixed_chain.enabled && n_slots > LUCE_MAX_CONCURRENCY) {
+        target_feat_cap = std::min(target_feat_cap, 512);
+    }
     if (!create_target_cache(w_, cfg_.device.max_ctx, max_verify_tokens, target_backend_, cache_,
                              /*prefill_only=*/true, ctx_alloc,
                              cfg_.paged_attention, n_slots,
@@ -1235,7 +1242,7 @@ ModelBackend::KvFlashStatus Qwen35Backend::kvflash_status() const {
         : kvflash_tokens_;
     st.mode = kvflash_prefill_reselect_;
     st.think_rewind = batch_engine_ ? batch_engine_->kvflash_think_rewind_tokens() : 0;
-    if (kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty()) {
+    if (kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty() && !cfg_.kvflash_halo) {
         st.scorer_gpu = kvflash_drafter_gpu();
     }
     return st;

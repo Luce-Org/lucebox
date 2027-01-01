@@ -87,6 +87,7 @@ struct Qwen35Config {
     int64_t      kv_pool_reserve_bytes = 0;
     // Device index for the Mode 5 KVFlash residency drafter (-1 = target GPU).
     int          kvflash_drafter_gpu = -1;
+    bool kvflash_halo = false;
 
     // Draft
     int          draft_block_size = 0;  // 0 = use drafter metadata
@@ -221,6 +222,9 @@ public:
     // one request at a time through generate().
     BatchEngine * batch_engine() override;
     KvFlashStatus kvflash_status() const override;
+    bool supports_coop_kvflash_scores() const override {
+        return kvflash_active() && kvflash_prefill_reselect_ == 5;
+    }
 
     // EOS identity of the loaded weights. Model-level, so it stays on the
     // backend and is shared by the AR decode path and the engine.

@@ -89,4 +89,39 @@ private:
     bool   toks_failed_ = false;
 };
 
+// KvFlashCrossTokPFlash2Scorer — Mode 5 PFlash v3 recall scorer for targets
+// that do NOT share the drafter's tokenizer (e.g. Muse Glimmer). Decodes the
+// target tokens to text with exact byte offsets, re-tokenizes with the drafter,
+// parses chat turns via target markers, runs drafter_score_and_compress(), and
+// maps candidate lifts back to target chunks by byte offset. Falls back to
+// tail-attention scoring if chat markers or PFlash2 fail.
+class KvFlashCrossTokPFlash2Scorer : public KvFlashScorer {
+public:
+    KvFlashCrossTokPFlash2Scorer(DrafterContext * ctx,
+                                 std::string target_gguf,
+                                 std::string drafter_gguf)
+        : ctx_(ctx), target_gguf_(std::move(target_gguf)),
+          drafter_gguf_(std::move(drafter_gguf)) {}
+    ~KvFlashCrossTokPFlash2Scorer() override;
+    KvFlashCrossTokPFlash2Scorer(const KvFlashCrossTokPFlash2Scorer &) = delete;
+    KvFlashCrossTokPFlash2Scorer & operator=(const KvFlashCrossTokPFlash2Scorer &) = delete;
+
+    bool score_chunks(const std::vector<int32_t> & ids, int chunk_tokens,
+                      std::vector<float> & out) override;
+
+    const PFlashScoringStats & last_stats() const { return stats_; }
+    int last_segments() const { return segments_; }
+
+private:
+    bool ensure_tokenizers();
+
+    DrafterContext * ctx_;
+    std::string target_gguf_, drafter_gguf_;
+    struct Toks;
+    Toks * toks_ = nullptr;
+    bool   toks_failed_ = false;
+    PFlashScoringStats stats_;
+    int segments_ = 0;
+};
+
 } // namespace luce::common

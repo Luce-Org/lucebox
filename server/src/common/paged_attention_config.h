@@ -17,6 +17,8 @@ namespace luce::common {
 constexpr int PAGED_BLOCK_SIZE = 16;
 // Unified maximum concurrent decode slots across all model architectures.
 inline constexpr int LUCE_MAX_CONCURRENCY = 10;
+// Extended ceiling for KVFlash 4.0 Halo split attention (qwen35 / muse_glimmer).
+inline constexpr int LUCE_HALO_MAX_CONCURRENCY = 32;
 inline constexpr int DEEPSEEK4_MAX_PAGED_SEQUENCES = LUCE_MAX_CONCURRENCY;
 // Streamed-expert mailbox width; caps concurrent paged DeepSeek4 slots when
 // cold experts stream from storage (verified against MoeStreamedMailbox::kMaxTokens).

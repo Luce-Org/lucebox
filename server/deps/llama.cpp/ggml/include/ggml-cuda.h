@@ -149,6 +149,116 @@ GGML_BACKEND_API void ggml_backend_cuda_set_mmq_splitk_scope(bool on);
 // Scoped RDNA4 small_m_qgemm WMMA for Q4_K decode/verify (T in [9, 16], all M).
 GGML_BACKEND_API void ggml_backend_cuda_set_small_m_qgemm_q4k_scope(bool on);
 
+typedef struct HaloQ8Block {
+    ggml_fp16_t d;
+    int8_t      qs[32];
+} HaloQ8Block;
+
+typedef struct DcBox16 {
+    ggml_fp16_t d[8];
+    uint8_t     min_max[256]; // low nibble signed [-7,7] min, high nibble signed [-7,7] max (-8 invalid)
+} DcBox16;
+
+typedef struct DcBoxChunkPlane {
+    DcBox16     boxes[4];     // 4 x 16 = 64 tokens
+    HaloQ8Block mean_v[8];    // 8 x 32 = 256 dims (explicitly approximate mean V)
+} DcBoxChunkPlane;
+
+typedef struct DcBox16_128 {
+    ggml_fp16_t d[4];
+    uint8_t     min_max[128]; // low nibble signed [-7,7] min, high nibble signed [-7,7] max (-8 invalid)
+} DcBox16_128;
+
+typedef struct DcBoxChunkPlane128 {
+    DcBox16_128 boxes[4];     // 4 x 16 = 64 tokens
+    HaloQ8Block mean_v[4];    // 4 x 32 = 128 dims
+    uint8_t     pad[8];       // 16B alignment (688 B = 43 x uint4)
+} DcBoxChunkPlane128;
+
+typedef struct HaloPackedQ {
+    int8_t qs[256];
+    float  d_log2[8];         // (amax / 127.0f) * (scale * LOG2E)
+} HaloPackedQ;
+
+enum ggml_halo_status_bits {
+    GGML_HALO_STATUS_ACTIVE    = 1u << 0,
+    GGML_HALO_STATUS_CERTIFIED = 1u << 1,
+    GGML_HALO_STATUS_SATURATED = 1u << 2,
+    GGML_HALO_STATUS_ERROR     = 1u << 3,
+};
+
+typedef struct HaloStepHeader {
+    uint64_t generation;
+    uint64_t step_id;
+    int32_t  n_layers, n_heads, n_kv_heads, n_rows;
+    int32_t  active_row_begin, active_row_end;
+    int32_t  n_slots, total_chunks;
+    int32_t  row_cap, slot_cap, chunk_cap;
+    float    epsilon;
+
+    const uint8_t * const * chunk_ptrs;
+    const void * const *    dcbox_chunk_ptrs;
+    const int32_t *                 row_slot_ids;
+    const int32_t *                 slot_chunk_offsets;
+    const int32_t *                 slot_chunk_counts;
+    const int32_t *                 slot_chunk_ids;
+    int32_t                         total_slot_chunks;
+
+    HaloPackedQ * packed_q;
+    int32_t     * zoom_idx;
+    int32_t     * zoom_cnt;
+    float       * residual_ub;
+    uint32_t    * status;
+    uint32_t    * any_zoom;
+
+    ggml_fp16_t * zoom_acc;
+    ggml_fp16_t * bg_acc;
+    float       (*zoom_meta)[2];
+    float       (*bg_meta)[2];
+
+    uint64_t    * completed_step;
+    uint32_t    * error;
+} HaloStepHeader;
+
+struct ggml_halo_split_attn_desc {
+    int32_t n_layers;
+    int32_t n_kv_heads;
+    int32_t chunk_tokens;
+    int32_t head_dim;
+    size_t  plane_chunk_bytes;
+    size_t  v_chunk_offset;
+    const void * const * layer_k_ptrs;
+    const int32_t * row_slot_ids;
+    int32_t n_rows;
+    int32_t active_row_begin;
+    int32_t active_row_end;
+    int32_t n_slots;
+    int32_t total_chunks;
+    const uint8_t * const * chunk_ptrs;
+    const int32_t * slot_chunk_offsets;
+    const int32_t * slot_chunk_counts;
+    uint64_t step_id;
+    int32_t * step_failed;
+    int32_t * layers_merged;
+    const void * const * dcbox_chunk_ptrs;
+    struct HaloStepHeader * step;
+};
+#ifdef __cplusplus
+static_assert(sizeof(HaloQ8Block) == 34 && alignof(HaloQ8Block) == 2, "HaloQ8Block ABI mismatch");
+static_assert(sizeof(DcBox16) == 272 && alignof(DcBox16) == 2, "DcBox16 ABI mismatch");
+static_assert(sizeof(DcBoxChunkPlane) == 1360 && alignof(DcBoxChunkPlane) == 2 &&
+              offsetof(DcBoxChunkPlane, mean_v) == 1088, "DcBoxChunkPlane ABI mismatch");
+static_assert(sizeof(DcBox16_128) == 136 && alignof(DcBox16_128) == 2, "DcBox16_128 ABI mismatch");
+static_assert(sizeof(DcBoxChunkPlane128) == 688 && alignof(DcBoxChunkPlane128) == 2 &&
+              offsetof(DcBoxChunkPlane128, mean_v) == 544, "DcBoxChunkPlane128 ABI mismatch");
+static_assert(sizeof(HaloPackedQ) == 288 && alignof(HaloPackedQ) == 4, "HaloPackedQ ABI mismatch");
+static_assert(sizeof(void *) != 8 || (sizeof(HaloStepHeader) == 216 && alignof(HaloStepHeader) == 8),
+              "HaloStepHeader ABI mismatch");
+#endif
+GGML_BACKEND_API int ggml_backend_cuda_halo_device(void);
+GGML_BACKEND_API void ggml_backend_cuda_set_halo_split_attn(const struct ggml_halo_split_attn_desc * desc);
+GGML_BACKEND_API void ggml_backend_cuda_release_halo_split_attn(void);
+
 // Calling-thread launch counters for the scalar and grouped-column GDN
 // kernels. Focused qualification tests use these to reject silent fallback.
 GGML_BACKEND_API size_t ggml_backend_cuda_get_gdn_scalar_launch_count(void);

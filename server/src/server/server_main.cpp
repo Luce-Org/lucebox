@@ -47,6 +47,9 @@
 #include "placement/kfd_topology.h"
 #include "kvflash_pager.h"
 #include "kv_quant.h"
+#ifdef GGML_USE_HIP
+#include "ggml-cuda.h"
+#endif
 #include "swap_group.h"
 #ifdef LUCE_MOSS_IMAGE
 #include "moss_image/image_server.h"
@@ -363,7 +366,7 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-policy <policy>     drafter (default), lru, or halo (HIP qwen35 batched Q8_0)\n"
         "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
@@ -1174,9 +1177,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
+                std::strcmp(argv[i], "halo") != 0) {
                 std::fprintf(stderr,
-                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    "--kvflash-policy expects 'drafter', 'lru' or 'halo', got '%s'\n",
                     argv[i]);
                 return 1;
             }
@@ -1482,6 +1486,17 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             bargs.paged_attention = true;
         }
     }
+    // KVFlash on monolithic Muse Glimmer runs over the paged full-attention pool.
+    if (!bargs.paged_attention &&
+        !bargs.device.is_layer_split() && !bargs.remote_target_shard.enabled()) {
+        const char * raw_kvf = !model.kvflash_pool.empty()
+            ? model.kvflash_pool.c_str()
+            : std::getenv("LUCE_KVFLASH");
+        if (kvflash_pool_requested(raw_kvf) &&
+            arch_is_muse_glimmer_family(inspect_gguf_model_info(bargs.model_path.c_str()).arch)) {
+            bargs.paged_attention = true;
+        }
+    }
     // --max-ctx auto starts from the trained context; the backend lowers it to what its devices hold.
     if (bargs.device.fit_ctx) {
         const GgufMetadata meta = read_gguf_metadata(bargs.model_path, false);
@@ -1592,6 +1607,8 @@ static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
             const char * recall_env = std::getenv("LUCE_Q4_INDEXER_RECALL");
             opts.kvflash_recall = !(recall_env && std::strcmp(recall_env, "0") == 0);
         }
+    } else if (arch_is_muse_glimmer_family(arch)) {
+        opts.kvflash_pool = qwen4exp_kvflash_pool(model);
     }
     if (model.bargs.draft_path) opts.draft_path = *model.bargs.draft_path;
     opts.verify_width = model.bargs.verify_width;
@@ -1993,6 +2010,22 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
     // Apply shipped KVFlash recall defaults first, then CLI overrides, and
     // render the startup banner from the final resolved configuration.
+    if (model.kvflash_policy == "halo") {
+#ifdef GGML_USE_HIP
+        const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
+        const bool halo_arch = (arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer");
+        if (model.kvflash_pool.empty() || model.bargs.max_concurrency < 2 ||
+            ggml_backend_cuda_halo_device() < 0 || !halo_arch) {
+            std::fprintf(stderr, "[kvflash] halo requires a separate integrated HIP device, qwen35/muse_glimmer, --kvflash and concurrency >= 2\n");
+            return 2;
+        }
+        model.bargs.kvflash_halo = true;
+        model.kvflash_policy = "drafter";  // Rank cold chunks using the existing scorer.
+#else
+        std::fprintf(stderr, "[kvflash] halo requires HIP\n");
+        return 2;
+#endif
+    }
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
         const bool preselect_from_env = [] {
@@ -2339,6 +2372,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         : kvflash_pool_requested(kvflash_config)
             ? KvFlashRequest::Auto
             : KvFlashRequest::Off;
+    // Resolve KVFlash's implicit drafter GPU before prepare_backend() snapshots
+    // BackendArgs into BackendPlan so Muse/Qwen3.5 agree with PFlash placement.
+    if (!sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
+        const DevicePlacement eff_drafter =
+            pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device);
+        if (resolved_placement_backend(bargs.device.backend) ==
+                resolved_placement_backend(eff_drafter.backend) &&
+            eff_drafter.gpu >= 0) {
+            bargs.kvflash_drafter_gpu = eff_drafter.gpu;
+        }
+    }
     // --pflash auto: a launch PFlash cannot combine with (paged attention without concurrency, tensor
     // parallelism, ...) is admitted with PFlash off instead of refused.
     const bool pflash_auto = sconfig.pflash && !model.pflash_set;
@@ -2471,10 +2515,6 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
-    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
-        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
-        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
-    }
     {
         std::vector<int> target_gpus = backend_placement.target.is_multi_device()
             ? backend_placement.target.layer_split_gpus
@@ -2677,13 +2717,15 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
         sconfig.kvflash_think_rewind = ks.think_rewind;
         sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
-        if (ks.mode > 0) {
-            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
-        }
-    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
+        sconfig.kvflash_recall_mode = ks.mode_string();
+    } else if ((arch == "qwen35" || arch_is_muse_glimmer_family(arch)) &&
+               !backend_placement.target.is_layer_split()) {
         sconfig.kvflash_enabled = false;
         sconfig.kvflash_pool_tokens = 0;
         sconfig.kvflash_per_slot_tokens = 0;
+        sconfig.kvflash_think_rewind = 0;
+        sconfig.kvflash_scorer_gpu = -1;
+        sconfig.kvflash_recall_mode.clear();
     }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
