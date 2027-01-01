@@ -1137,7 +1137,7 @@ bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
                     kvflash_prefill_reselect_ = 0;
                 }
             }
-            scorer_expected = kvf_requested && kvflash_prefill_reselect_ == 5 &&
+            scorer_expected = !cfg_.kvflash_halo && kvf_requested && kvflash_prefill_reselect_ == 5 &&
                 !kvflash_drafter_path_.empty() && kvflash_drafter_gpu() == cfg_.device.gpu;
         }
 
@@ -2096,7 +2096,7 @@ ModelBackend::KvFlashStatus MuseGlimmerBackend::kvflash_status() const {
                              !kvflash_drafter_failed_.load(std::memory_order_acquire);
     st.mode = (kvflash_prefill_reselect_ == 5) ? (mode5_ready ? 5 : 0) : kvflash_prefill_reselect_;
     st.think_rewind = 0;
-    if (mode5_ready) {
+    if (mode5_ready && !cfg_.kvflash_halo) {
         st.scorer_gpu = kvflash_drafter_gpu();
     }
     return st;

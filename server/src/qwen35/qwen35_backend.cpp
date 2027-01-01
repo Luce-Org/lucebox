@@ -290,6 +290,7 @@ KvFlashAutoBudget Qwen35Backend::make_kvflash_budget(const TargetWeights & w,
     // (avoids double-counting colocated PFlash and over-reserving when scoring
     // on an off-target GPU such as hip:1).
     const bool drafter_on_target =
+        !cfg_.kvflash_halo &&
         !kvflash_drafter_path_.empty() &&
         kvflash_drafter_gpu() == cfg_.device.gpu &&
         cfg_.kv_pool_reserve_bytes == 0;
@@ -1241,7 +1242,7 @@ ModelBackend::KvFlashStatus Qwen35Backend::kvflash_status() const {
         : kvflash_tokens_;
     st.mode = kvflash_prefill_reselect_;
     st.think_rewind = batch_engine_ ? batch_engine_->kvflash_think_rewind_tokens() : 0;
-    if (kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty()) {
+    if (kvflash_prefill_reselect_ == 5 && !kvflash_drafter_path_.empty() && !cfg_.kvflash_halo) {
         st.scorer_gpu = kvflash_drafter_gpu();
     }
     return st;

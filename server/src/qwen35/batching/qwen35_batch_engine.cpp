@@ -1584,7 +1584,8 @@ bool Qwen35BatchEngine::upload_block_table_delta(
 void Qwen35BatchEngine::kvflash_start_scorer_thread(bool preload_drafter) {
     if (!kvflash_ || kvflash_scorer_.enabled()) return;
     const int drafter_gpu = b_.kvflash_drafter_gpu();
-    if (b_.kvflash_prefill_reselect_ != 5 ||
+    if (b_.cfg_.kvflash_halo ||
+        b_.kvflash_prefill_reselect_ != 5 ||
         drafter_gpu == b_.cfg_.device.gpu ||
         (preload_drafter && !b_.kvflash_load_drafter())) {
         return;
@@ -1864,7 +1865,10 @@ void Qwen35BatchEngine::kvflash_arm_mode5_slot(
     kvflash_skip_drafter_[(size_t)slot] = eff_skip ? 1 : 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_tr_slots_[(size_t)slot].clear();
-    if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
+    if (kvflash_mode5_should_arm(b_.kvflash_prefill_reselect_, b_.cfg_.kvflash_halo,
+                                 have_coop,
+                                 !b_.kvflash_drafter_path_.empty() || kvflash_think_rewind_n_ > 0) &&
+        kvflash_->config().recall_chunks > 0 &&
         (int)prompt.size() > min_r_pos) {
         const int ct = kvflash_->chunk_tokens();
         const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
@@ -2027,7 +2031,7 @@ void Qwen35BatchEngine::stage_prefill_chunk(
                         kvflash_precomputed_scores_[(size_t)slot].clear();
                         segs = (int)scores.size();
                         have_scores = !scores.empty();
-                    } else {
+                    } else if (!b_.cfg_.kvflash_halo) {
                         have_scores = kvflash_scorer_.enabled()
                             ? kvflash_take_score(slot, scores, ms, segs)
                             : b_.kvflash_score_pflash2(seq.sample_history, ct, scores, ms, segs);

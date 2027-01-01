@@ -468,7 +468,8 @@ void MuseGlimmerBatchEngine::reset_slot_state(int slot) {
 
 void MuseGlimmerBatchEngine::kvflash_start_scorer_thread() {
     if (!kvflash_ || kvflash_scorer_.enabled()) return;
-    if (b_.kvflash_prefill_reselect_ != 5 || b_.kvflash_drafter_path_.empty() ||
+    if (b_.cfg_.kvflash_halo ||
+        b_.kvflash_prefill_reselect_ != 5 || b_.kvflash_drafter_path_.empty() ||
         b_.kvflash_drafter_gpu() == b_.cfg_.device.gpu) {
         return;
     }
@@ -512,8 +513,8 @@ void MuseGlimmerBatchEngine::kvflash_arm_mode5_slot(
         kvflash_precomputed_scores_[(size_t)slot].clear();
     }
     const bool have_coop = !kvflash_precomputed_scores_[(size_t)slot].empty();
-    if (b_.kvflash_prefill_reselect_ == 5 &&
-        (have_coop || !b_.kvflash_drafter_path_.empty()) &&
+    if (kvflash_mode5_should_arm(b_.kvflash_prefill_reselect_, b_.cfg_.kvflash_halo,
+                                 have_coop, !b_.kvflash_drafter_path_.empty()) &&
         kvflash_->config().recall_chunks > 0 && (int)prompt.size() > min_r_pos) {
         int pre_end = 0, r_raw = -1, terminal_cut = (int)prompt.size();
         b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw, &terminal_cut);
@@ -2030,7 +2031,7 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
                         kvflash_precomputed_scores_[(size_t)ps.slot].clear();
                         segs = (int)scores.size();
                         have_scores = !scores.empty();
-                    } else {
+                    } else if (!b_.cfg_.kvflash_halo) {
                         have_scores = kvflash_scorer_.enabled()
                             ? kvflash_take_score(ps.slot, scores, ms, segs)
                             : b_.kvflash_score_pflash2(s.sample_history, ct, scores, ms, segs);
