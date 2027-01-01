@@ -164,6 +164,10 @@ bool EngineCheckpoints::restorable(Checkpoint checkpoint, int tokens) const {
     return engine_.prefix_checkpoint_restorable(ref(checkpoint, tokens));
 }
 
+void EngineCheckpoints::drain_invalidated(std::vector<int> & out_slots) {
+    engine_.drain_invalidated_prefix_slots(out_slots);
+}
+
 void EngineCheckpoints::discard(PrefixStoreRef ref) {
     engine_.discard_prefix_store(ref);
 }

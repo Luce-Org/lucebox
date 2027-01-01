@@ -1,6 +1,7 @@
 #include "kvflash_drafter_scorer.h"
 
 #include "common/kvflash_pflash_map.h"
+#include "pflash_chat_turn.h"
 #include "qwen35_drafter.h"
 #include "server/tokenizer.h"
 
@@ -95,6 +96,46 @@ std::vector<int32_t> fold_to_drafter_vocab(const std::vector<int32_t> & ids, int
         }
     }
     return out;
+}
+
+bool score_cross_tok_tail_attention(
+        DrafterContext & ctx,
+        const DecodedPrompt & tgt,
+        const Tokenizer & drf_tok,
+        const std::vector<int32_t> & dids,
+        int chunk_tokens,
+        std::vector<float> & out) {
+    const int S = (int) tgt.token_begin.size();
+    const int D = (int) dids.size();
+    if (S <= 0 || D < kLookahead + 1 || chunk_tokens <= 0) return false;
+    std::vector<float> dmid((size_t) D);
+    std::vector<int32_t> one(1);
+    size_t pos = 0;
+    for (int i = 0; i < D; i++) {
+        one[0] = dids[(size_t) i];
+        const size_t len = drf_tok.decode(one).size();
+        dmid[(size_t) i] = (float) pos + (float) len * 0.5f;
+        pos += len;
+    }
+    std::vector<float> dscore;
+    if (!score_tokens_resilient(ctx, dids, dscore)) return false;
+
+    const int n_chunks = (S + chunk_tokens - 1) / chunk_tokens;
+    out.assign((size_t) n_chunks, 0.0f);
+    std::vector<int> counts((size_t) n_chunks, 0);
+    int d = 0;
+    for (int c = 0; c < n_chunks; c++) {
+        const int end_tok = std::min(S, (c + 1) * chunk_tokens);
+        const float span_end = (float) (end_tok < S ? tgt.token_begin[(size_t) end_tok]
+                                                    : tgt.text.size());
+        while (d < D && dmid[(size_t) d] < span_end) {
+            out[(size_t) c] += dscore[(size_t) d];
+            counts[(size_t) c]++;
+            d++;
+        }
+        if (counts[(size_t) c] > 0) out[(size_t) c] /= (float) counts[(size_t) c];
+    }
+    return true;
 }
 
 } // namespace
@@ -195,58 +236,89 @@ bool KvFlashCrossTokScorer::score_chunks(const std::vector<int32_t> & ids,
     if (!ctx_ || !ctx_->loaded || S < kLookahead + 1 || chunk_tokens <= 0) return false;
     if (!ensure_tokenizers()) return false;
 
-    // 1) Target ids -> text, recording each target token's char end offset.
-    //    Byte-level BPE pieces concatenate exactly, so per-id decode gives
-    //    exact spans; special/template tokens may decode empty (their chunk
-    //    contribution then comes from neighboring text, which is fine).
-    std::string text;
-    text.reserve((size_t)S * 4);
-    std::vector<int32_t> tgt_end((size_t)S);
-    std::vector<int32_t> one(1);
-    for (int i = 0; i < S; i++) {
-        one[0] = ids[(size_t)i];
-        text += toks_->target.decode(one);
-        tgt_end[(size_t)i] = (int32_t)text.size();
-    }
+    const DecodedPrompt tgt = decode_prompt_with_offsets(toks_->target, ids);
+    const std::vector<int32_t> dids = toks_->drafter.encode(tgt.text);
+    return score_cross_tok_tail_attention(*ctx_, tgt, toks_->drafter, dids, chunk_tokens, out);
+}
 
-    // 2) Text -> drafter ids, with each drafter token's char midpoint.
-    const std::vector<int32_t> dids = toks_->drafter.encode(text);
-    const int D = (int)dids.size();
-    if (D < kLookahead + 1) return false;
-    std::vector<float> dmid((size_t)D);
-    {
-        size_t pos = 0;
-        for (int i = 0; i < D; i++) {
-            one[0] = dids[(size_t)i];
-            const size_t len = toks_->drafter.decode(one).size();
-            dmid[(size_t)i] = (float)pos + (float)len * 0.5f;
-            pos += len;
-        }
-    }
+// ── KvFlashCrossTokPFlash2Scorer ────────────────────────────────────────
 
-    // 3) Same tail-attention forward as the same-tokenizer scorer.
-    std::vector<float> dscore;
-    if (!score_tokens_resilient(*ctx_, dids, dscore)) return false;
+struct KvFlashCrossTokPFlash2Scorer::Toks {
+    Tokenizer target;
+    Tokenizer drafter;
+    ChatMarkers markers;
+    bool markers_ok = false;
+};
 
-    // 4) Map drafter-token scores onto target chunks by char span: a chunk's
-    //    score is the mean of drafter tokens whose midpoint falls inside the
-    //    chunk's text span. Empty spans (pure template tokens) stay at 0,
-    //    i.e. z-score-neutral.
-    const int n_chunks = (S + chunk_tokens - 1) / chunk_tokens;
-    out.assign((size_t)n_chunks, 0.0f);
-    std::vector<int> counts((size_t)n_chunks, 0);
-    int d = 0;
-    for (int c = 0; c < n_chunks; c++) {
-        const int last_tok_idx = std::min(S, (c + 1) * chunk_tokens) - 1;
-        const float span_end = (float)tgt_end[(size_t)last_tok_idx];
-        while (d < D && dmid[(size_t)d] < span_end) {
-            out[(size_t)c] += dscore[(size_t)d];
-            counts[(size_t)c]++;
-            d++;
-        }
-        if (counts[(size_t)c] > 0) out[(size_t)c] /= (float)counts[(size_t)c];
+KvFlashCrossTokPFlash2Scorer::~KvFlashCrossTokPFlash2Scorer() { delete toks_; }
+
+bool KvFlashCrossTokPFlash2Scorer::ensure_tokenizers() {
+    if (toks_) return true;
+    if (toks_failed_) return false;
+    auto * t = new Toks();
+    if (!t->target.load_from_gguf(target_gguf_.c_str()) ||
+        !t->drafter.load_from_gguf(drafter_gguf_.c_str())) {
+        std::fprintf(stderr, "[kvflash] cross-tok pflash2 scorer: tokenizer load "
+                             "failed (%s / %s)\n",
+                     target_gguf_.c_str(), drafter_gguf_.c_str());
+        delete t;
+        toks_failed_ = true;
+        return false;
     }
+    t->markers_ok = resolve_chat_markers(t->target, t->markers);
+    toks_ = t;
     return true;
+}
+
+bool KvFlashCrossTokPFlash2Scorer::score_chunks(const std::vector<int32_t> & ids,
+                                                int chunk_tokens,
+                                                std::vector<float> & out) {
+    const int S = (int) ids.size();
+    out.clear();
+    segments_ = 0;
+    stats_ = {};
+    if (!ctx_ || !ctx_->loaded || S < kLookahead + 1 || chunk_tokens <= 0) return false;
+    if (!ensure_tokenizers()) return false;
+
+    const DecodedPrompt tgt = decode_prompt_with_offsets(toks_->target, ids);
+    const std::vector<int32_t> dids = toks_->drafter.encode(tgt.text);
+    const int D = (int) dids.size();
+    const int64_t n_vocab = ctx_->state ? ctx_->state->weights.embedder.n_vocab : 0;
+    std::string err;
+    if (D >= kPflash2Lookahead + 1 && kvflash_pflash2_ids_fit(dids, n_vocab, err) &&
+        toks_->markers_ok) {
+        const PflashChatTurnSpan turn =
+            pflash_chat_query_turn(toks_->target, toks_->markers, toks_->drafter, dids);
+        const PFlashRequestMessages msgs = kvflash_chat_turn_request_messages(turn);
+        const int query_end = kvflash_message_query_end(msgs);
+        if (msgs.all_error.empty() && query_end > 0) {
+            const std::vector<int32_t> kept = drafter_score_and_compress(
+                *ctx_, dids, /*keep_ratio=*/1.0f, /*chunk_size=*/256,
+                /*n_lookahead=*/kPflash2Lookahead, /*pool_kernel=*/1,
+                query_end, {}, /*query_suffix_candidates=*/true, {}, {-1, -1}, &msgs);
+            const auto & lifts = pflash_last_candidate_lifts();
+            if (!kept.empty() && !lifts.empty()) {
+                const DecodedPrompt drf = decode_prompt_with_offsets(toks_->drafter, dids);
+                std::vector<PFlashTokenSpan> drf_spans, tgt_spans;
+                std::vector<double> drf_dens, tgt_dens;
+                drf_spans.reserve(lifts.size());
+                drf_dens.reserve(lifts.size());
+                for (const auto & l : lifts) {
+                    drf_spans.push_back(l.span);
+                    drf_dens.push_back(kvflash_pflash_rank_score(l.lift, l.rank_score));
+                }
+                kvflash_map_drafter_spans_to_target(
+                    drf_spans, drf_dens, drf, tgt, tgt_spans, tgt_dens);
+                out = kvflash_pflash_chunk_scores(tgt_spans, tgt_dens, S, chunk_tokens);
+                if (!out.empty()) {
+                    stats_ = pflash_last_scoring_stats();
+                    segments_ = (int) tgt_spans.size();
+                    return true;
+                }
+            }
+        }
+    }
+    return score_cross_tok_tail_attention(*ctx_, tgt, toks_->drafter, dids, chunk_tokens, out);
 }
 
 } // namespace luce::common

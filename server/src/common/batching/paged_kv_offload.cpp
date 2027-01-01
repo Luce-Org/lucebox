@@ -1,5 +1,8 @@
 #include "paged_kv_offload.h"
+#include "common/kvflash_pager.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <utility>
@@ -22,6 +25,19 @@ size_t auto_kv_offload_budget(size_t pool_bytes, size_t available_bytes,
     const size_t allowance = available_bytes / 4;
     return auto_models ? std::min(pool_bytes,
         (allowance - std::min(allowance, explicit_bytes)) / auto_models) : 0;
+}
+
+size_t kvflash_resolve_host_cap_bytes(const char * tag) {
+    bool bad_cap = false;
+    const auto avail = available_kv_offload_memory();
+    const size_t cap = kvflash_host_cap_bytes(
+        std::getenv("LUCE_KVFLASH_MAX_HOST_MB"), avail ? *avail : 0, &bad_cap);
+    if (bad_cap) {
+        std::fprintf(stderr,
+            "%s LUCE_KVFLASH_MAX_HOST_MB must be a positive integer; using auto cap\n",
+            (tag && *tag) ? tag : "[kvflash]");
+    }
+    return cap;
 }
 
 std::optional<size_t> available_kv_offload_memory(const char * proc_root, const char * cgroup_root) {
