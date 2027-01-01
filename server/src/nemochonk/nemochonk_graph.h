@@ -22,7 +22,7 @@ constexpr int kNemochonkGraphNodes = 32768;
 // prefill shrinks the chunk width to keep them within this budget; short
 // context keeps the configured chunk. Override with NEMOCHONK_PREFILL_MEM_MB
 // (0 disables adaptive chunking).
-size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu);
+size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu, bool wide_prefill);
 
 // Effective chunk width for a chunk starting at absolute position `pos0`,
 // bounded by `want`. Depends on `pos0`, `want`, and the cache geometry, so

@@ -27,7 +27,7 @@
 
 namespace luce::common {
 
-size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu) {
+size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu, bool wide_prefill) {
     static const std::optional<size_t> override_budget = []() -> std::optional<size_t> {
         const char * v = std::getenv("NEMOCHONK_PREFILL_MEM_MB");
         if (v && v[0]) {
@@ -40,7 +40,8 @@ size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu) {
         }
         return std::nullopt;
     }();
-    return override_budget.value_or((size_t) (strix_single_gpu ? 384 : 96) << 20);
+    const size_t default_mib = wide_prefill ? 4096 : strix_single_gpu ? 384 : 96;
+    return override_budget.value_or(default_mib << 20);
 }
 
 int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad, size_t budget) {
@@ -581,6 +582,15 @@ struct Builder {
         return finish_moe(x, L, il, ml);
     }
 
+    ggml_tensor * select_indexer_rows(ggml_tensor * scores) const {
+        ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
+        if (strix && scores->ne[1] >= 128) {
+            // Attention and mask scatter consume only the set of row IDs.
+            ggml_set_op_params_i32(topk, 1, 1);
+        }
+        return topk;
+    }
+
     ggml_tensor * attend_mqa(ggml_tensor * q3, ggml_tensor * k_cache, ggml_tensor * v_cache,
                              ggml_tensor * base_mask, ggml_tensor * topk, int width) const {
         const int D = w.n_embd_head_k;
@@ -700,7 +710,7 @@ struct Builder {
                     ? ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, kq_mask_base, 1)
                     : ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, kq_mask_base, 0, 1))
                 : ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1);
-            topk = ggml_top_k(c, scores, w.indexer_top_k);
+            topk = select_indexer_rows(scores);
         }
         return mm(L.wo, attend_mqa(q3, k_cache, v_cache, kq_mask_base, topk, kv_pad));
     }
@@ -803,7 +813,7 @@ struct Builder {
                 ggml_tensor * scores = verify
                     ? ggml_ds4_indexer_score_tokenwise(c, q_idx_s, hw_s, keys, mask_s, 1)
                     : ggml_ds4_indexer_score_masked(c, q_idx_s, hw_s, keys, mask_s, 0, 1);
-                topk = ggml_top_k(c, scores, w.indexer_top_k);
+                topk = select_indexer_rows(scores);
             }
             attn_parts.push_back(attend_mqa(q3_s, ca.k[il], ca.v[il], mask_s, topk, kvp));
         }
@@ -1537,11 +1547,20 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     const size_t top_t_bytes = want_top_k ? (sizeof(int32_t) + sizeof(float)) * (size_t) top_k * logit_rows : 0;
     const size_t hidden_bytes = want_hidden ? sizeof(float) * (size_t) w.n_embd * (size_t) n_tokens : 0;
 
-    std::vector<float> mask((size_t) kv_pad * (size_t) n_tokens, -INFINITY);
-    for (int t = 0; t < n_tokens; ++t) {
-        const int visible = pos0 + t + 1;
-        float * row = mask.data() + (size_t) t * kv_pad;
-        for (int col = 0; col < visible; ++col) row[col] = 0.0f;
+    bool mask_on_device = false;
+#if defined(LUCE_BACKEND_HIP)
+    if (!stable && !expert_backend && ggml_backend_cuda_qwen4exp_supported(target_backend)) {
+        mask_on_device = ggml_backend_cuda_fill_causal_mask(target_backend, kq_mask_base, pos0);
+    }
+#endif
+    std::vector<float> mask;
+    if (!mask_on_device) {
+        mask.resize((size_t) kv_pad * n_tokens, -INFINITY);
+        for (int t = 0; t < n_tokens; ++t) {
+            const int visible = pos0 + t + 1;
+            float * row = mask.data() + (size_t) t * kv_pad;
+            std::fill_n(row, visible, 0.0f);
+        }
     }
     std::vector<int64_t> idx;
     if (pos_idx) {
@@ -1567,7 +1586,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         if (pos_idx) cache.io_stage.set(target_backend, pos_idx, idx.data(), 0, pos_bytes);
     } else {
         ggml_backend_tensor_set(inp_embed, embed, 0, embed_bytes);
-        ggml_backend_tensor_set(kq_mask_base, mask.data(), 0, mask_bytes);
+        if (!mask_on_device) ggml_backend_tensor_set(kq_mask_base, mask.data(), 0, mask_bytes);
         if (pos_idx) ggml_backend_tensor_set(pos_idx, idx.data(), 0, pos_bytes);
     }
     const auto t_profile_upload = std::chrono::steady_clock::now();

@@ -12180,6 +12180,39 @@ void * ggml_backend_cuda_enter_stream(ggml_backend_t backend) {
     return (void *) ggml_cuda_enter_stream((ggml_backend_cuda_context *) backend->context);
 }
 
+static __global__ void ggml_cuda_fill_causal_mask_kernel(
+        float * mask, const int64_t n_kv, const int64_t past) {
+    const int64_t query = blockIdx.x;
+    const int64_t visible = past + query + 1;
+    const int64_t tile = (int64_t) blockIdx.y * blockDim.x * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t key = tile + i * blockDim.x + threadIdx.x;
+        if (key < n_kv) {
+            mask[query * n_kv + key] = key < visible ? 0.0f : -INFINITY;
+        }
+    }
+}
+
+bool ggml_backend_cuda_fill_causal_mask(ggml_backend_t backend, ggml_tensor * mask, int64_t past) {
+    if (!ggml_backend_is_cuda(backend) || !mask || !mask->data || !mask->buffer ||
+        mask->type != GGML_TYPE_F32 || ggml_is_empty(mask) || !ggml_is_contiguous(mask) ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || past < 0 ||
+        past > mask->ne[0] - mask->ne[1] || mask->ne[1] > INT_MAX ||
+        mask->ne[0] > 65535 * 1024) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (mask->buffer->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    const dim3 grid(mask->ne[1], (mask->ne[0] + 1023) / 1024);
+    ggml_cuda_fill_causal_mask_kernel<<<grid, 256, 0, ggml_cuda_enter_stream(ctx)>>>(
+        static_cast<float *>(mask->data), mask->ne[0], past);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 int ggml_backend_cuda_get_device_id(ggml_backend_t backend) {
     if (!ggml_backend_is_cuda(backend)) {
         return -1;
