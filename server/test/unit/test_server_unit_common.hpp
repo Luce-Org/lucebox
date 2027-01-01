@@ -1940,6 +1940,8 @@ struct MockUnifiedBackendT : Base {
     bool keep_scored_only = false;   // kept_spans = the candidates scored above 1 (the selection keeps only them)
     std::string probe_pin_text;      // non-empty: the request probe pins its last occurrence in the input
     bool fail = false;               // the drafter pass fails
+    bool coop_kvflash_scores = false;
+    bool supports_coop_kvflash_scores() const override { return coop_kvflash_scores; }
     std::function<double(const std::string &, const std::string &)> score;
     int compress_calls = 0;
     ModelBackend::CompressRequest last_request;
@@ -2056,6 +2058,7 @@ struct UnifiedOptions {
     std::function<void(size_t)> before_turn;    // runs before each turn (after a restart)
     std::string codec = "qwen3.5";              // chat codec used to render and parse the session
     std::vector<std::string> control_tokens;    // target tokenizer control tokens (empty = default Qwen)
+    bool coop_kvflash_scores = false;
 };
 
 // One server with the unified view, the turns in order. By default one fixture tokenizer is target and drafter, so
@@ -2132,6 +2135,7 @@ inline UnifiedRun run_unified_session(const std::vector<json> & turns, const jso
         backend->keep_scored_only = options.keep_scored_only;
         backend->probe_pin_text = options.probe_pin_text;
         backend->fail = options.drafter_fails;
+        backend->coop_kvflash_scores = options.coop_kvflash_scores;
         backend->score = score;
         compress_calls = [mock = backend.get()] { return mock->compress_calls; };
         backend_owner = std::move(backend);

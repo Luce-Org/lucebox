@@ -2339,6 +2339,17 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         : kvflash_pool_requested(kvflash_config)
             ? KvFlashRequest::Auto
             : KvFlashRequest::Off;
+    // Resolve KVFlash's implicit drafter GPU before prepare_backend() snapshots
+    // BackendArgs into BackendPlan so Muse/Qwen3.5 agree with PFlash placement.
+    if (!sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
+        const DevicePlacement eff_drafter =
+            pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device);
+        if (resolved_placement_backend(bargs.device.backend) ==
+                resolved_placement_backend(eff_drafter.backend) &&
+            eff_drafter.gpu >= 0) {
+            bargs.kvflash_drafter_gpu = eff_drafter.gpu;
+        }
+    }
     // --pflash auto: a launch PFlash cannot combine with (paged attention without concurrency, tensor
     // parallelism, ...) is admitted with PFlash off instead of refused.
     const bool pflash_auto = sconfig.pflash && !model.pflash_set;
@@ -2471,10 +2482,6 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
-    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
-        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
-        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
-    }
     {
         std::vector<int> target_gpus = backend_placement.target.is_multi_device()
             ? backend_placement.target.layer_split_gpus
@@ -2677,13 +2684,14 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.kvflash_per_slot_tokens = ks.per_slot_tokens;
         sconfig.kvflash_think_rewind = ks.think_rewind;
         sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
-        if (ks.mode > 0) {
-            sconfig.kvflash_recall_mode = "prefill-reselect=" + std::to_string(ks.mode);
-        }
+        sconfig.kvflash_recall_mode = ks.mode_string();
     } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
         sconfig.kvflash_enabled = false;
         sconfig.kvflash_pool_tokens = 0;
         sconfig.kvflash_per_slot_tokens = 0;
+        sconfig.kvflash_think_rewind = 0;
+        sconfig.kvflash_scorer_gpu = -1;
+        sconfig.kvflash_recall_mode.clear();
     }
     if (cluster_cfg.is_worker()) {
         // Ranks >= 1 serve no HTTP: they replay what rank 0 broadcasts.
