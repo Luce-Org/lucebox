@@ -257,7 +257,7 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
             reachable_from, checkpoints_.restore_point_spacing(), query.learned_cut,
             lease.using_restore ? lease.restore_kv.cache_slot() : -1,
             /*boundaries=*/nullptr, /*credit_superseded=*/true, query.background,
-            checkpoints_.restore_point_first());
+            /*first_point=*/false);  // single-sequence: no follow-up, keep last boundary
         lease.snap = Checkpoint::of_cache_slot(lease.snap_reservation.slot());
         lease.snap_cut = lease.snap_reservation.target_cut();
     };

@@ -2632,6 +2632,45 @@ TEST_CASE(ServerUnitFixture, test_prefix_cache_first_point_targets_first_spaced_
     unlink(path.c_str());
 }
 
+// first_point skips a spaced point below the capture floor instead of
+// reserving it and being rejected.
+TEST_CASE(ServerUnitFixture, test_prefix_cache_first_point_skips_below_floor) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(4, tokenizer);
+    cache.set_min_capture_tokens(512);
+    std::vector<int32_t> prompt = {1, 100, 3};
+    prompt.insert(prompt.end(), 600, 101);
+    prompt.push_back(4);
+    prompt.insert(prompt.end(), 600, 101);
+    prompt.push_back(3);
+    const std::vector<int> boundaries = find_all_boundaries(prompt, cache.chat_markers());
+    TEST_ASSERT(boundaries.size() >= 2);
+    TEST_ASSERT(boundaries.front() < 512);
+    auto r = cache.reserve_inline_snap(prompt, 0, false, 0, -1, {}, 0, 2, false, -1, nullptr, true, false, true);
+    TEST_ASSERT(r.active());
+    TEST_ASSERT(r.target_cut() >= 512);
+    r.cancel();
+    unlink(path.c_str());
+}
+
+// first_point must not override an explicit forced cut.
+TEST_CASE(ServerUnitFixture, test_prefix_cache_first_point_preserves_forced_cut) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(4, tokenizer);
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4, 102, 3};
+    const std::vector<int> boundaries = find_all_boundaries(prompt, cache.chat_markers());
+    TEST_ASSERT(boundaries.size() >= 3);
+    auto r = cache.reserve_inline_snap(prompt, 0, false, boundaries[1], -1, {}, 0, 2, false, -1, nullptr, true, false, true);
+    TEST_ASSERT(r.active());
+    TEST_ASSERT(r.target_cut() == boundaries[1]);
+    r.cancel();
+    unlink(path.c_str());
+}
+
 // Concurrent requests each capture their own prefix at once: a capture in
 // flight holds its slot and bytes, and the same prefix is not captured twice.
 TEST_CASE(ServerUnitFixture, test_inline_captures_in_flight_hold_their_slots) {

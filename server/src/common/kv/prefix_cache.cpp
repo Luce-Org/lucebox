@@ -860,14 +860,16 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
             candidates, restored_prefix_len, prefer_head, floor);
     }
     if (restore_point_spacing > 0 && target_cut > 0 &&
-        (first_point || target_cut != candidates.back())) {
+        ((first_point && !forced) || target_cut != candidates.back())) {
         int point = 0;
-        if (first_point) {
+        if (first_point && !forced) {
             // Chain captures from the first spaced point past the restored
             // prefix (followups deepen to the last boundary), so a stop
-            // mid-prefill keeps the deepest landed checkpoint.
+            // mid-prefill keeps the deepest landed checkpoint. Skip points
+            // below the capture floor, or the reservation is rejected and
+            // nothing lands.
             for (int p : spaced_restore_points(candidates, restore_point_spacing))
-                if (p > restored_prefix_len && p >= reachable_from && p <= target_cut) {
+                if (p > restored_prefix_len && p >= floor && p <= target_cut) {
                     point = p;
                     break;
                 }
