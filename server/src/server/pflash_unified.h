@@ -252,6 +252,8 @@ struct Piece {
                                          // recall_text, chat_view, generation
     int region = -1;
     int turn = -1;
+    int unit_begin = -1;                 // recall_text source unit range [unit_begin, unit_end)
+    int unit_end = -1;
 };
 
 struct View {
@@ -266,6 +268,7 @@ struct View {
     int view_gen_begin = -1;
     std::vector<Region> regions;
     std::vector<Piece> pieces;
+    std::vector<float> pflash_chunk_scores;  // cooperative Mode 5 chunk-64 scores for view_tokens (optional)
     int turns = 0;
     size_t bytes() const;
 };

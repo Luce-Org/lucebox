@@ -7242,14 +7242,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph, bool halo_segmented = false) {
+    return halo_segmented
+        ? reinterpret_cast<const void *>(reinterpret_cast<uintptr_t>(cgraph->nodes[0]) | uintptr_t(1))
+        : cgraph->nodes[0];
 }
 
-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const void * graph_key) {
     bool res = false;
 
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     bool has_lutvq = false;
@@ -11260,8 +11261,9 @@ extern "C" size_t ggml_backend_cuda_release_device(ggml_backend_t backend) {
     return freed;
 }
 
-static enum ggml_status ggml_backend_cuda_graph_compute_impl(
-        ggml_backend_t backend, ggml_cgraph * cgraph, bool early_submit) {
+static enum ggml_status ggml_backend_cuda_graph_compute_one(
+        ggml_backend_t backend, ggml_cgraph * cgraph, bool early_submit,
+        bool force_eager_override, bool halo_segmented) {
     GGML_UNUSED(early_submit);
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -11275,7 +11277,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(
     ggml_cuda_backend_entry(cuda_ctx);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool force_eager = (attempt > 0);
+        const bool force_eager = force_eager_override || (attempt > 0);
 #if defined(GGML_USE_HIP)
     // Drop last graph's mmb activation cache: keyed by raw data pointers the pool recycles.
     // Empty containers are left alone: graphs without the qwen4exp profile never fill them,
@@ -11442,7 +11444,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    graph_key = ggml_cuda_graph_get_key(cgraph, halo_segmented);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
@@ -11492,7 +11494,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(
                                            && same_graph_generation;
             const bool properties_changed = can_skip_props_check
                                           ? false
-                                          : ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+                                          : ggml_cuda_graph_update_required(cuda_ctx, cgraph, graph_key);
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -11623,13 +11625,44 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(
         continue;
     }
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
-    cuda_ctx->tail_clean_key = (use_cuda_graph && cuda_ctx->copy_tail && !graph->early_submit && !graph->has_lutvq)
+    cuda_ctx->tail_clean_key = (use_cuda_graph && !halo_segmented && cuda_ctx->copy_tail && !graph->early_submit && !graph->has_lutvq)
         ? graph_key : nullptr;
 #endif
     break;
     }
 
     return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(
+        ggml_backend_t backend, ggml_cgraph * cgraph, bool early_submit) {
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cgraph->n_nodes > 0 &&
+        ggml_backend_cuda_halo_split_attn_active() &&
+        !ggml_cuda_graphs_disabled_override &&
+        !ggml_cuda_graphs_disabled_for_device(cuda_ctx->device)) {
+        int first = 0;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i]->op != GGML_OP_PAGED_ATTN || ggml_get_op_params_i32(cgraph->nodes[i], 6) != 0) continue;
+            if (first < i) {
+                ggml_cgraph seg = ggml_graph_view(cgraph, first, i);
+                const enum ggml_status st = ggml_backend_cuda_graph_compute_one(backend, &seg, false, false, true);
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+            ggml_cgraph pa = ggml_graph_view(cgraph, i, i + 1);
+            const enum ggml_status st = ggml_backend_cuda_graph_compute_one(backend, &pa, false, true, true);
+            if (st != GGML_STATUS_SUCCESS) return st;
+            first = i + 1;
+        }
+        if (first < cgraph->n_nodes) {
+            ggml_cgraph seg = ggml_graph_view(cgraph, first, cgraph->n_nodes);
+            return ggml_backend_cuda_graph_compute_one(backend, &seg, false, false, true);
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+#endif
+    return ggml_backend_cuda_graph_compute_one(backend, cgraph, early_submit, false, false);
 }
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {

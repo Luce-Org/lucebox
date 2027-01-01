@@ -137,6 +137,7 @@ public:
     size_t estimate_state_bytes(int tokens) const;
     bool drop_kv(Checkpoint checkpoint, int tokens);
     bool restorable(Checkpoint checkpoint, int tokens) const;
+    void drain_invalidated(std::vector<int> & out_slots);
 
     static PrefixStoreRef ref(Checkpoint checkpoint, int tokens) {
         return {checkpoint.id, tokens};
