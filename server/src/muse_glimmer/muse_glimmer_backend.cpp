@@ -934,7 +934,8 @@ bool MuseGlimmerBackend::alloc_paged_target_feat(bool reinstate_mode) {
         feat_cap = frozen_.paged_feat_cap;
         feat_type = frozen_.feat_type;
     } else {
-        const int default_cap = paged_cache_.n_slots >= 4 ? 2048 : 4096;
+        const int default_cap = paged_cache_.n_slots > LUCE_MAX_CONCURRENCY
+            ? 512 : (paged_cache_.n_slots >= 4 ? 2048 : 4096);
         feat_cap = std::min({cfg_.device.max_ctx, default_cap, std::max(cfg_.draft_ctx_max, default_cap)});
         if (const char * s = std::getenv("LUCE_FEAT_RING_CAP"))
             if (const int e = std::atoi(s); e > 0 && e < feat_cap) feat_cap = e;
@@ -1053,13 +1054,15 @@ bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
             return false;
         }
     } else {
-        n_slots = std::clamp(cfg_.max_concurrency, 1, LUCE_MAX_CONCURRENCY);
+        const int max_conc = cfg_.kvflash_halo ? LUCE_HALO_MAX_CONCURRENCY : LUCE_MAX_CONCURRENCY;
+        n_slots = std::clamp(cfg_.max_concurrency, 1, max_conc);
         max_ctx = cfg_.device.max_ctx;
         n_layer = w_.n_layer;
         D = w_.head_dim;
         Hk = w_.n_head_kv;
         const bool hybrid = std::getenv("LUCE_MUSE_KV_HYBRID")
-            ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0) : (w_.compute_type == GGML_TYPE_Q8_0);
+            ? (std::atoi(std::getenv("LUCE_MUSE_KV_HYBRID")) != 0)
+            : (!(cfg_.kvflash_halo && n_slots > LUCE_MAX_CONCURRENCY) && w_.compute_type == GGML_TYPE_Q8_0);
         full_type = w_.compute_type;
         swa_type = hybrid ? GGML_TYPE_F16 : w_.compute_type;
 
@@ -1080,7 +1083,7 @@ bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
             + ((int64_t)n_slots * tree_stride + PAGED_BLOCK_SIZE) * full_bytes_per_tok
             + ((int64_t)max_blocks_per_seq * n_slots + (int64_t)swa_ring_blocks * n_slots + n_slots) * 4;
         if (has_spec) {
-            const int feat_cap = std::min(max_ctx, n_slots >= 4 ? 2048 : 4096);
+            const int feat_cap = std::min(max_ctx, n_slots > LUCE_MAX_CONCURRENCY ? 512 : (n_slots >= 4 ? 2048 : 4096));
             const ggml_type ft = std::getenv("LUCE_MUSE_FEAT_F32") ? GGML_TYPE_F32 : GGML_TYPE_BF16;
             fixed_bytes += ((int64_t)n_slots * feat_cap + (int64_t)n_slots * tree_stride + 1)
                            * ggml_row_size(ft, (int64_t)dw_.n_target_layers * w_.n_embd)
@@ -1134,7 +1137,7 @@ bool MuseGlimmerBackend::allocate_paged_cache(bool reinstate_mode) {
                     kvflash_prefill_reselect_ = 0;
                 }
             }
-            scorer_expected = kvf_requested && kvflash_prefill_reselect_ == 5 &&
+            scorer_expected = !cfg_.kvflash_halo && kvf_requested && kvflash_prefill_reselect_ == 5 &&
                 !kvflash_drafter_path_.empty() && kvflash_drafter_gpu() == cfg_.device.gpu;
         }
 
@@ -2093,7 +2096,7 @@ ModelBackend::KvFlashStatus MuseGlimmerBackend::kvflash_status() const {
                              !kvflash_drafter_failed_.load(std::memory_order_acquire);
     st.mode = (kvflash_prefill_reselect_ == 5) ? (mode5_ready ? 5 : 0) : kvflash_prefill_reselect_;
     st.think_rewind = 0;
-    if (mode5_ready) {
+    if (mode5_ready && !cfg_.kvflash_halo) {
         st.scorer_gpu = kvflash_drafter_gpu();
     }
     return st;

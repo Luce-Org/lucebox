@@ -55,6 +55,7 @@ struct MuseGlimmerBackendConfig {
     int64_t         kv_pool_tokens = 0;
     size_t          kv_pool_reserve_bytes = 0;
     int             kvflash_drafter_gpu = -1;
+    bool            kvflash_halo = false;
     std::string     mmproj_path;
     int             mmproj_gpu = -1;
     size_t          max_request_images = MAX_REQUEST_IMAGES;

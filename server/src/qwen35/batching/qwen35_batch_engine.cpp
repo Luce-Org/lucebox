@@ -13,6 +13,7 @@
 #include "prefill_helpers.h"
 #include "common/blocking_row_pool.h"
 #include "common/batching/chain_spec_shapes.h"
+#include "common/batching/halo_split_attn_scope.h"
 #include "common/dflash/dflash2_head.h"
 #include "common/kvflash_query_capture.h"
 #include "common/sampled_verify.h"
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -98,6 +100,16 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         slots_.set_max_resident_tokens(kvflash_tokens);
         KvSlotResidency::Config kcfg;
         kcfg.per_slot_tokens = kvflash_tokens;
+        kcfg.force_halo_mapped = b_.cfg_.kvflash_halo;
+        if (b_.cfg_.kvflash_halo) {
+            kcfg.archive_format = KvSlotResidency::ArchiveFormat::DCBOX256;
+            kcfg.max_k2_device_bytes = 2ULL << 30;
+            const int halo_mixed_cap = std::max(64, (1024 - n_slots) & ~63);
+            limits_cfg_.idle_prefill_chunk        = std::min(limits_cfg_.idle_prefill_chunk, 1024);
+            limits_cfg_.idle_prefill_tokens       = std::min(limits_cfg_.idle_prefill_tokens, 1024);
+            limits_cfg_.mixed_prefill_tokens      = std::min(limits_cfg_.mixed_prefill_tokens, halo_mixed_cap);
+            limits_cfg_.long_mixed_prefill_tokens = std::min(limits_cfg_.long_mixed_prefill_tokens, halo_mixed_cap);
+        }
         kcfg.chunk_tokens = KvFlashConfig{}.chunk_tokens;
         const char * pre_env = std::getenv("LUCE_KVFLASH_PREAMBLE_ROWS");
         int pre_reserve = b_.kvflash_preamble_reserve_;
@@ -134,14 +146,20 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         kvflash_slot_r_.assign(static_cast<size_t>(n_slots), -1);
         kvflash_recalled_.assign(static_cast<size_t>(n_slots), 0);
         kvflash_skip_drafter_.assign(static_cast<size_t>(n_slots), 0);
+        kvflash_precomputed_scores_.resize(static_cast<size_t>(n_slots));
         kvflash_tr_slots_.resize(static_cast<size_t>(n_slots));
         if (b_.kvflash_prefill_reselect_ == 5) {
             if (const char * tr_env = std::getenv("LUCE_KVFLASH_THINK_REWIND"); tr_env && *tr_env) {
                 kvflash_think_rewind_n_ = std::max(0, std::atoi(tr_env));
             }
         }
-        // Only configure the device K2 archive when TF-Rewind GPU scoring is active.
-        if (kvflash_think_rewind_n_ > 0) {
+        if (b_.cfg_.kvflash_halo && kvflash_think_rewind_n_ > 0) {
+            std::fprintf(stderr, "[kvflash] halo overrides TF-Rewind (tr=%d -> 0)\n",
+                         kvflash_think_rewind_n_);
+            kvflash_think_rewind_n_ = 0;
+        }
+        // Configure geometry for TF-Rewind GPU scoring or DC-Box Halo archiving.
+        if (kvflash_think_rewind_n_ > 0 || b_.cfg_.kvflash_halo) {
             kvflash_->configure_k2(
                 static_cast<int>(backend.cache_.attn_k.size()),
                 backend.w_.n_head_kv, backend.w_.n_embd_head_k);
@@ -217,7 +235,7 @@ Qwen35BatchEngine::Qwen35BatchEngine(
         }
     }
 
-    if (fixed_chain_ready_ && n_slots <= 10 && fixed_chain_.width == 8) {
+    if (fixed_chain_ready_ && n_slots <= LUCE_HALO_MAX_CONCURRENCY && fixed_chain_.width == 8) {
         bool draft_states_ready = true;
         for (int slot = 0; slot < n_slots; ++slot) {
             draft_states_ready =
@@ -345,6 +363,13 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
     }
     dummy_draft_kv_.clear();
     free_slot_feature_mirrors();
+    if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+        halo_worker_poisoned_ = true;
+        if (kvflash_) kvflash_->quarantine_external_failure();
+        error = "qwen35: failed to drain Halo worker before release";
+        return false;
+    }
+    ggml_backend_cuda_release_halo_split_attn();
     if (kvflash_ && !kvflash_->detach_tensors()) {
         error = "qwen35: failed to drain KVFlash K2 GPU workspace before release";
         return false;
@@ -354,6 +379,7 @@ bool Qwen35BatchEngine::release_device_state(std::string & error) {
 }
 
 bool Qwen35BatchEngine::reinstate_device_state(std::string & error) {
+    halo_bump_generation();
     auto planes = qwen_paged_kv_planes(b_.cache_, pool_.block_size());
     offload_.rebind_tensors(b_.target_backend_, planes);
     if (kvflash_) {
@@ -363,11 +389,13 @@ bool Qwen35BatchEngine::reinstate_device_state(std::string & error) {
         std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
         std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
         std::fill(kvflash_skip_drafter_.begin(), kvflash_skip_drafter_.end(), 0);
+        for (auto & sc : kvflash_precomputed_scores_) sc.clear();
         // Short requests after a swap do not need the residency drafter.
         // The worker loads it on the first recall that actually needs scoring.
         kvflash_start_scorer_thread(/*preload_drafter=*/false);
     }
     if (fixed_chain_ready_ && !init_slot_feature_mirrors()) {
+        ggml_backend_cuda_release_halo_split_attn();
         error = "qwen35: failed to rebuild slot feature mirrors on reinstate";
         return false;
     }
@@ -392,6 +420,11 @@ Qwen35BatchEngine::~Qwen35BatchEngine() {
         if (st) draft_kv_free(*st);
     }
     free_slot_feature_mirrors();
+    if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+        halo_worker_poisoned_ = true;
+        if (kvflash_) kvflash_->quarantine_external_failure();
+    }
+    ggml_backend_cuda_release_halo_split_attn();
 }
 
 void Qwen35BatchEngine::release_target_graphs() {
@@ -531,7 +564,7 @@ bool Qwen35BatchEngine::chain_spec_input_capable(
     // resident set: when verifying eff_width tokens would cross a chunk boundary
     // requiring eviction, let this single step run AR so eviction happens before
     // the target forward (exact parity with AR residency).
-    if (kvflash_ && kvflash_->would_evict(input.slot, slot.cur_pos, eff_width)) {
+    if (kvflash_ && !kvflash_->halo_mapped_requested() && kvflash_->would_evict(input.slot, slot.cur_pos, eff_width)) {
         return false;
     }
     return true;
@@ -809,7 +842,8 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_cold(
         uint64_t request_id,
         const std::vector<int32_t> & prompt,
         const SamplerCfg & sampler,
-        bool skip_mode5_drafter) {
+        bool skip_mode5_drafter,
+        const std::vector<float> * pflash_scores) {
     AdmitResult result = slots_.admit(request_id, prompt, sampler);
     while (short_of_blocks(result) && evict_one_gpu_prefix()) {
         result = slots_.admit(request_id, prompt, sampler);
@@ -822,7 +856,7 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_cold(
         clear_slot_images(result.slot);
         reset_recurrent_slot(b_.cache_, result.slot);
         reset_slot_draft_kv(result.slot);
-        kvflash_init_slot(result.slot, prompt, 0, skip_mode5_drafter);
+        kvflash_init_slot(result.slot, prompt, 0, skip_mode5_drafter, pflash_scores);
     }
     return result;
 }
@@ -1170,6 +1204,8 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_with_prefix(
     if (result.status != AdmitResult::Status::admitted) return result;
     clear_slot_images(result.slot);
 
+    const std::vector<float> * coop_scores =
+        !plan.pflash_chunk_scores.empty() ? &plan.pflash_chunk_scores : nullptr;
     const int slot = result.slot;
     slots_.slot(slot).pending_capture = {};
     bool restored = false;
@@ -1201,7 +1237,7 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_with_prefix(
             if (restored) {
                 kvflash_arm_mode5_slot(
                     slot, prompt, /*res_tokens=*/0, /*min_r_pos=*/plan.restore.tokens,
-                    plan.skip_mode5_drafter);
+                    plan.skip_mode5_drafter, coop_scores);
                 int res_tok = 0, pre_tok = 0;
                 restored = kvflash_sync_slot_table(slot, plan.restore.tokens, -1, res_tok, pre_tok);
             }
@@ -1241,7 +1277,7 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_with_prefix(
         }
         if (restored && !kvf_snap_restore) {
             restored = kvflash_init_slot(
-                slot, prompt, plan.restore.tokens, plan.skip_mode5_drafter);
+                slot, prompt, plan.restore.tokens, plan.skip_mode5_drafter, coop_scores);
         }
         const uint64_t restore_elapsed_us =
             (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1251,7 +1287,7 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_with_prefix(
             discard_prefix_store(plan.restore);
             kvflash_clear_slot(slot);
             slots_.retire(slot);
-            result = admit_cold(request_id, prompt, sampler, plan.skip_mode5_drafter);
+            result = admit_cold(request_id, prompt, sampler, plan.skip_mode5_drafter, coop_scores);
             result.prefix_store.invalidated = plan.restore;
             if (result.status != AdmitResult::Status::admitted) {
                 result.error =
@@ -1288,7 +1324,7 @@ BatchEngine::AdmitResult Qwen35BatchEngine::admit_with_prefix(
     } else {
         reset_restored_kv_slot(slot);
         reset_recurrent_slot(b_.cache_, slot);
-        kvflash_init_slot(slot, prompt, 0, plan.skip_mode5_drafter);
+        kvflash_init_slot(slot, prompt, 0, plan.skip_mode5_drafter, coop_scores);
     }
 
     const int admitted_slot = result.slot;
@@ -1562,7 +1598,8 @@ bool Qwen35BatchEngine::upload_block_table_delta(
 void Qwen35BatchEngine::kvflash_start_scorer_thread(bool preload_drafter) {
     if (!kvflash_ || kvflash_scorer_.enabled()) return;
     const int drafter_gpu = b_.kvflash_drafter_gpu();
-    if (b_.kvflash_prefill_reselect_ != 5 ||
+    if (b_.cfg_.kvflash_halo ||
+        b_.kvflash_prefill_reselect_ != 5 ||
         drafter_gpu == b_.cfg_.device.gpu ||
         (preload_drafter && !b_.kvflash_load_drafter())) {
         return;
@@ -1690,11 +1727,10 @@ Qwen35BatchEngine::TrOutcome Qwen35BatchEngine::kvflash_tr_evaluate(int slot, bo
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> m4_scores;
-    KvFlashFusedTiming ftm{};
     std::string gpu_err;
     if (!kvflash_->score_exact_mass_gpu(
             slot, sealed, n_layers, n_q_heads, n_kv_heads, head_dim,
-            qs, m4_scores, &ftm, &gpu_err)) {
+            qs, m4_scores, nullptr, &gpu_err)) {
         if (!kvflash_->k2_ws_healthy()) {
             return TrOutcome::Failed;
         }
@@ -1799,6 +1835,7 @@ void Qwen35BatchEngine::kvflash_clear_slot(int slot) {
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_recalled_[(size_t)slot] = 0;
     kvflash_skip_drafter_[(size_t)slot] = 0;
+    kvflash_precomputed_scores_[(size_t)slot].clear();
     if (slot < (int)kvflash_tr_slots_.size()) {
         const auto & p1 = kvflash_tr_slots_[(size_t)slot].pass1_capture;
         if (p1.status == PrefixStoreEvent::Status::saved && p1.ticket.checkpoint.valid()) {
@@ -1827,15 +1864,25 @@ void Qwen35BatchEngine::invalidate_restored_kv_checkpoint(int checkpoint, int al
 
 void Qwen35BatchEngine::kvflash_arm_mode5_slot(
         int slot, const std::vector<int32_t> & prompt,
-        int res_tokens, int min_r_pos, bool skip_drafter) {
+        int res_tokens, int min_r_pos, bool skip_drafter,
+        const std::vector<float> * pflash_scores) {
     kvflash_uploaded_epoch_[(size_t)slot] = 0;
     kvflash_res_tokens_[(size_t)slot] = res_tokens;
     kvflash_recalled_[(size_t)slot] = 0;
-    const bool eff_skip = skip_drafter && kvflash_tr_request_eligible(slot, (int)prompt.size());
+    if (pflash_scores && !pflash_scores->empty()) {
+        kvflash_precomputed_scores_[(size_t)slot] = *pflash_scores;
+    } else {
+        kvflash_precomputed_scores_[(size_t)slot].clear();
+    }
+    const bool have_coop = !kvflash_precomputed_scores_[(size_t)slot].empty();
+    const bool eff_skip = !have_coop && skip_drafter && kvflash_tr_request_eligible(slot, (int)prompt.size());
     kvflash_skip_drafter_[(size_t)slot] = eff_skip ? 1 : 0;
     kvflash_slot_r_[(size_t)slot] = -1;
     kvflash_tr_slots_[(size_t)slot].clear();
-    if (b_.kvflash_prefill_reselect_ == 5 && kvflash_->config().recall_chunks > 0 &&
+    if (kvflash_mode5_should_arm(b_.kvflash_prefill_reselect_, b_.cfg_.kvflash_halo,
+                                 have_coop,
+                                 !b_.kvflash_drafter_path_.empty() || kvflash_think_rewind_n_ > 0) &&
+        kvflash_->config().recall_chunks > 0 &&
         (int)prompt.size() > min_r_pos) {
         const int ct = kvflash_->chunk_tokens();
         const int pin_res = kvflash_->effective_pin_reserve_chunks(slot);
@@ -1849,7 +1896,7 @@ void Qwen35BatchEngine::kvflash_arm_mode5_slot(
             const KvFlashRecallGate gate = kvflash_recall_gate(
                 /*turn_found=*/true, r_pos, (int)prompt.size(), ct,
                 kvflash_->budget_chunks(), pin_res, kvflash_->config().recall_chunks);
-            if (gate.skip == KvFlashRecallSkip::None && kvflash_scorer_.enabled() && !eff_skip) {
+            if (gate.skip == KvFlashRecallSkip::None && kvflash_scorer_.enabled() && !eff_skip && !have_coop) {
                 kvflash_enqueue_score(slot, prompt);
             }
         }
@@ -1858,13 +1905,14 @@ void Qwen35BatchEngine::kvflash_arm_mode5_slot(
 
 bool Qwen35BatchEngine::kvflash_init_slot(
         int slot, const std::vector<int32_t> & prompt,
-        int shared_tokens, bool skip_drafter) {
+        int shared_tokens, bool skip_drafter,
+        const std::vector<float> * pflash_scores) {
     if (!kvflash_ || slot < 0 || slot >= (int)kvflash_uploaded_epoch_.size()) return true;
     const int preamble_end = kvflash_->config().preamble_reserve_tokens > 0
         ? kvflash_preamble_end(prompt, b_.w_.im_start_id, b_.w_.system_id, b_.w_.user_id) : 0;
     kvflash_->init_slot(slot, slots_.slot(slot).handle, preamble_end, shared_tokens);
     kvflash_arm_mode5_slot(
-        slot, prompt, /*res_tokens=*/shared_tokens, /*min_r_pos=*/shared_tokens, skip_drafter);
+        slot, prompt, /*res_tokens=*/shared_tokens, /*min_r_pos=*/shared_tokens, skip_drafter, pflash_scores);
     if (shared_tokens > 0) {
         int res = 0, pre = 0;
         if (!kvflash_sync_slot_table(slot, shared_tokens, -1, res, pre)) {
@@ -1964,9 +2012,10 @@ void Qwen35BatchEngine::stage_prefill_chunk(
                 kvflash_->budget_chunks(),
                 kvflash_->effective_pin_reserve_chunks(slot),
                 kvflash_->config().recall_chunks);
-            const bool skip_m5 = kvflash_skip_drafter_[(size_t)slot] != 0;
+            const bool have_coop = !kvflash_precomputed_scores_[(size_t)slot].empty();
+            const bool skip_m5 = !have_coop && kvflash_skip_drafter_[(size_t)slot] != 0;
             if (gate.skip == KvFlashRecallSkip::None && b_.kvflash_prefill_reselect_ == 5 &&
-                !skip_m5 && kvflash_scorer_.enabled() && allow_defer_score && kvflash_score_pending(slot)) {
+                !have_coop && !skip_m5 && kvflash_scorer_.enabled() && allow_defer_score && kvflash_score_pending(slot)) {
                 // Async drafter job is still running; yield this slot so other
                 // ready decode/prefill lanes do not stall behind the FIFO worker.
                 stage.deferred = true;
@@ -1990,9 +2039,17 @@ void Qwen35BatchEngine::stage_prefill_chunk(
                     std::vector<float> scores;
                     double ms = 0.0;
                     int segs = 0;
-                    const bool have_scores = kvflash_scorer_.enabled()
-                        ? kvflash_take_score(slot, scores, ms, segs)
-                        : b_.kvflash_score_pflash2(seq.sample_history, ct, scores, ms, segs);
+                    bool have_scores = false;
+                    if (have_coop) {
+                        scores = std::move(kvflash_precomputed_scores_[(size_t)slot]);
+                        kvflash_precomputed_scores_[(size_t)slot].clear();
+                        segs = (int)scores.size();
+                        have_scores = !scores.empty();
+                    } else if (!b_.cfg_.kvflash_halo) {
+                        have_scores = kvflash_scorer_.enabled()
+                            ? kvflash_take_score(slot, scores, ms, segs)
+                            : b_.kvflash_score_pflash2(seq.sample_history, ct, scores, ms, segs);
+                    }
                     const double wait_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_wait).count();
                     if (have_scores) {
@@ -2020,9 +2077,9 @@ void Qwen35BatchEngine::stage_prefill_chunk(
                             if (kvflash_mutated) *kvflash_mutated = true;
                             kvflash_tr_arm_at_r(slot, r_pos, seq.prompt_len, picked);
                             std::fprintf(stderr,
-                                "[parallel-kvflash] slot=%d mode=5 R=%d end=%d segs=%d "
+                                "[parallel-kvflash] slot=%d mode=%s R=%d end=%d segs=%d "
                                 "picked=%zu units (score=%.1fms wait=%.1fms, res=%d/%d chunks)\n",
-                                slot, r_pos, seq.prompt_len, segs, picked.size(), ms, wait_ms,
+                                slot, have_coop ? "5-coop" : "5", r_pos, seq.prompt_len, segs, picked.size(), ms, wait_ms,
                                 kvflash_->resident_chunks(slot), kvflash_->budget_chunks());
                         } else {
                             fail_prefill(
@@ -2056,6 +2113,10 @@ void Qwen35BatchEngine::stage_prefill_chunk(
             1, (kvflash_->budget_chunks() - kvflash_->pinned_chunks(slot) -
                 kvflash_->config().tail_window_chunks - 1) * kvflash_->chunk_tokens());
         stage.chunk = std::min(stage.chunk, max_evict_tok);
+        if (kvflash_->halo_mapped_requested()) {
+            const int rem = seq.prompt_len - stage.kv_pos;
+            if (rem > 128) stage.chunk = std::min(stage.chunk, rem - 128);
+        }
     }
     if (stage.chunk <= 0) {
         if (stage.tr_pushed) slots_.pop_prefill_token(slot);
@@ -2789,8 +2850,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step_chain_spec(
     // lane keeps the unsplit kernels. The launches happen inside
     // graph_compute, so the scope closes after it.
     ggml_backend_cuda_set_mmq_splitk_scope(spec_count >= 2);
-    const ggml_status verify_status =
-        ggml_backend_graph_compute(b_.target_backend_, graph.gf);
+    const ggml_status verify_status = compute_with_halo(
+        b_.target_backend_, graph.gf, kvflash_.get(), b_.cache_.attn_k, b_.cache_.attn_v,
+        slot_count(), chain_query_slots_, 0, (int)chain_query_slots_.size(),
+        &halo_worker_poisoned_);
     ggml_backend_cuda_set_mmq_splitk_scope(false);
     if (verify_status != GGML_STATUS_SUCCESS) {
         ggml_backend_synchronize(b_.target_backend_);
@@ -3583,6 +3646,12 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     } else {
         for (size_t pi = 0; pi < plan.prefills.size(); ++pi) prefill_order.push_back(pi);
     }
+    if (kvflash_ && kvflash_->halo_mapped_requested() && prefill_order.size() > 1) {
+        std::stable_partition(prefill_order.begin(), prefill_order.end(), [&](size_t pi) {
+            const auto & sl = plan.prefills[pi]; const Qwen35Slot & sq = slots_.slot(sl.slot);
+            return std::min(sl.max_tokens, sq.prompt_len - sq.cur_pos) > 128;
+        });
+    }
     bool armed_commit_claimed = false;
     int think_staged = 0;
     const int live_count = (int)live_tokens_.size();
@@ -4124,7 +4193,10 @@ BatchEngine::StepResult Qwen35BatchEngine::step(const StepPlan & plan) {
     {
         const Qwen35RoctxRange roctx_compute(
             "qwen35.graph_compute", roctx_metadata);
-        st = ggml_backend_graph_compute(b_.target_backend_, sg.gf);
+        st = compute_with_halo(b_.target_backend_, sg.gf, kvflash_.get(), b_.cache_.attn_k, b_.cache_.attn_v,
+                               slot_count(), with_prefill ? query_slot_ids_ : active_slot_ids_,
+                               0, with_prefill ? (n_prefill + live_count) : live_count,
+                               &halo_worker_poisoned_);
     }
     if (st != GGML_STATUS_SUCCESS) {
         // The pinned embedding rows may still be in flight.

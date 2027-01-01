@@ -374,14 +374,17 @@ private:
     AdmitResult admit_cold(uint64_t request_id,
                            const std::vector<int32_t> & prompt,
                            const SamplerCfg & sampler,
-                           bool skip_mode5_drafter);
+                           bool skip_mode5_drafter,
+                           const std::vector<float> * pflash_scores = nullptr);
     bool upload_block_table_delta(int slot, int first_block,
                                   const int32_t * blocks, size_t count,
                                   PinnedStage * stage = nullptr);
     bool kvflash_init_slot(int slot, const std::vector<int32_t> & prompt,
-                           int shared_tokens = 0, bool skip_drafter = false);
+                           int shared_tokens = 0, bool skip_drafter = false,
+                           const std::vector<float> * pflash_scores = nullptr);
     void kvflash_arm_mode5_slot(int slot, const std::vector<int32_t> & prompt,
-                                int res_tokens, int min_r_pos, bool skip_drafter);
+                                int res_tokens, int min_r_pos, bool skip_drafter,
+                                const std::vector<float> * pflash_scores = nullptr);
     void reset_restored_kv_slot(int slot);
     void invalidate_restored_kv_checkpoint(int checkpoint, int also_slot = -1);
     bool kvflash_sync_slot_table(int slot, int cur_pos, int chunk_start_pos,
@@ -492,6 +495,7 @@ private:
     std::vector<int>      kvflash_slot_r_;
     std::vector<uint8_t>  kvflash_recalled_;
     std::vector<uint8_t>  kvflash_skip_drafter_;
+    std::vector<std::vector<float>> kvflash_precomputed_scores_;
     std::vector<int32_t>  kvflash_active_blocks_;
     enum class TrPhase : uint8_t { Inactive = 0, ArmedAtR, CapturingThink, Done };
     struct ThinkRewindSlot {
@@ -760,6 +764,7 @@ private:
     std::vector<PendingSample>           need_full_scratch_;
     std::vector<size_t>                  step_pooled_scratch_;
     std::vector<size_t>                  step_on_thread_scratch_;
+    bool                                 halo_worker_poisoned_ = false;
 };
 
 }  // namespace luce::common

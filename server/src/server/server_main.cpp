@@ -47,6 +47,9 @@
 #include "placement/kfd_topology.h"
 #include "kvflash_pager.h"
 #include "kv_quant.h"
+#ifdef GGML_USE_HIP
+#include "ggml-cuda.h"
+#endif
 #include "swap_group.h"
 #ifdef LUCE_MOSS_IMAGE
 #include "moss_image/image_server.h"
@@ -363,7 +366,7 @@ static void print_usage(const char * prog) {
         "                         Default: per model family (laguna q8_0, else q4_0)\n"
 #endif
         "  --kvflash <tokens|auto>       Enable bounded KV residency\n"
-        "  --kvflash-policy <policy>     drafter or lru (default: drafter; mode 5 PFlash v3 on qwen35)\n"
+        "  --kvflash-policy <policy>     drafter (default), lru, or halo (HIP qwen35 batched Q8_0)\n"
         "  --kvflash-tau <N>             Non-qwen35 drafter-policy decode reselect interval (default: 64)\n"
         "\n"
         "PFlash (speculative prefill compression):\n"
@@ -1174,9 +1177,10 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             model.kvflash_pool = argv[i];
         } else if (std::strcmp(argv[i], "--kvflash-policy") == 0 && i + 1 < argc) {
             ++i;
-            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0) {
+            if (std::strcmp(argv[i], "drafter") != 0 && std::strcmp(argv[i], "lru") != 0 &&
+                std::strcmp(argv[i], "halo") != 0) {
                 std::fprintf(stderr,
-                    "--kvflash-policy expects 'drafter' or 'lru' (standalone 'qk' is retired), got '%s'\n",
+                    "--kvflash-policy expects 'drafter', 'lru' or 'halo', got '%s'\n",
                     argv[i]);
                 return 1;
             }
@@ -2006,6 +2010,22 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         set_environment_variable("LUCE_ADAPTIVE_K_TAU", model.adaptive_experts_tau.c_str(), false);
     // Apply shipped KVFlash recall defaults first, then CLI overrides, and
     // render the startup banner from the final resolved configuration.
+    if (model.kvflash_policy == "halo") {
+#ifdef GGML_USE_HIP
+        const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
+        const bool halo_arch = (arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer");
+        if (model.kvflash_pool.empty() || model.bargs.max_concurrency < 2 ||
+            ggml_backend_cuda_halo_device() < 0 || !halo_arch) {
+            std::fprintf(stderr, "[kvflash] halo requires a separate integrated HIP device, qwen35/muse_glimmer, --kvflash and concurrency >= 2\n");
+            return 2;
+        }
+        model.bargs.kvflash_halo = true;
+        model.kvflash_policy = "drafter";  // Rank cold chunks using the existing scorer.
+#else
+        std::fprintf(stderr, "[kvflash] halo requires HIP\n");
+        return 2;
+#endif
+    }
     if (!model.kvflash_pool.empty()) {
         const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
         const bool preselect_from_env = [] {

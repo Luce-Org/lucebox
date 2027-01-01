@@ -63,6 +63,18 @@ BackendPreparation BackendPlanBuilder::resolve(
                                  args.cache_type_k, args.cache_type_v);
     }
 
+    const bool is_muse = (model.arch == "muse_glimmer" || model.arch == "muse-glimmer");
+    if (args.kvflash_halo && is_muse) {
+        if (args.cache_type_k == GGML_TYPE_COUNT) args.cache_type_k = GGML_TYPE_Q8_0;
+        if (args.cache_type_v == GGML_TYPE_COUNT) args.cache_type_v = GGML_TYPE_Q8_0;
+    }
+
+    if (args.kvflash_halo && ((model.arch != "qwen35" && !is_muse) || args.device.is_multi_device() ||
+            args.device.gpu != 0 || args.cache_type_k != GGML_TYPE_Q8_0 || args.cache_type_v != GGML_TYPE_Q8_0)) {
+        return failure(BackendPreparationError::FeatureCompatibility,
+            "KVFlash halo requires a single qwen35/muse_glimmer target on hip:0 with Q8_0 K and V");
+    }
+
     if (args.specla_mode && !args.ddtree_tau_explicit) {
         args.ddtree_tau = 6.0f;
     }
@@ -149,6 +161,7 @@ BackendPreparation BackendPlanBuilder::resolve(
     plan.cache_.kv_pool_tokens = args.kv_pool_tokens;
     plan.cache_.kv_pool_reserve_bytes = args.kv_pool_reserve_bytes;
     plan.cache_.kvflash_drafter_gpu = args.kvflash_drafter_gpu;
+    plan.cache_.kvflash_halo = args.kvflash_halo;
     plan.cache_.pflash_reserve_gpu = args.pflash_reserve_gpu;
     plan.cache_.pflash_reserve_bytes = args.pflash_reserve_bytes;
     plan.cache_.pflash_reserve_bytes_per_token = args.pflash_reserve_bytes_per_token;

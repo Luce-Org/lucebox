@@ -3,6 +3,7 @@
 
 #include "muse_glimmer_batch_engine.h"
 #include "muse_glimmer_backend.h"
+#include "common/batching/halo_split_attn_scope.h"
 #include "common/cuda_graph_overrides.h"
 #include "common/ddtree.h"
 #include "common/kvflash_pager.h"
@@ -131,10 +132,15 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
     host_full_bt_.assign((size_t)max_blocks_per_seq_ * (size_t)n_slots, -1);
     host_kv_lens_.assign((size_t)n_slots, 0);
     host_full_kv_lens_.assign((size_t)n_slots, 0);
+    rebuild_kv_planes();
     if (kvflash_per_slot_tokens > 0) {
         slots_.set_max_resident_tokens(kvflash_per_slot_tokens);
         KvSlotResidency::Config kcfg;
         kcfg.per_slot_tokens = kvflash_per_slot_tokens;
+        kcfg.force_halo_mapped = b_.cfg_.kvflash_halo;
+        if (b_.cfg_.kvflash_halo) {
+            kcfg.archive_format = KvSlotResidency::ArchiveFormat::DCBOX256;
+        }
         kcfg.chunk_tokens = KvFlashConfig{}.chunk_tokens;
         kcfg.preamble_reserve_tokens = b_.kvflash_preamble_reserve_;
         // Total recall capacity is independent of LUCE_KVFLASH_SELECT_UNIT
@@ -144,11 +150,14 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
             kvflash_per_slot_tokens, b_.kvflash_recall_blocks_,
             kcfg.chunk_tokens, kKvFlashRecallUnit);
         kcfg.tail_window_chunks = 4;
-        kcfg.max_k2_device_bytes = 0;  // TF-Rewind deferred for Muse Glimmer (F16 default full KV)
+        kcfg.max_k2_device_bytes = b_.cfg_.kvflash_halo ? (2ULL << 30) : 0;
         kcfg.max_host_bytes = kvflash_resolve_host_cap_bytes("[muse-glimmer][kvflash]");
         kcfg.snapshot_host_reserve_bytes = kvflash_snapshot_host_reserve_bytes(kcfg.max_host_bytes);
         kvflash_ = std::make_unique<KvSlotResidency>(
             pool, backend.backend_, std::move(offload_tensors), kcfg);
+        if (b_.cfg_.kvflash_halo) {
+            kvflash_->configure_k2((int)halo_full_k_.size(), b_.w_.n_head_kv, b_.w_.head_dim);
+        }
         kvflash_uploaded_epoch_.assign((size_t)n_slots, 0);
         kvflash_res_tokens_.assign((size_t)n_slots, 0);
         kvflash_slot_r_.assign((size_t)n_slots, -1);
@@ -180,9 +189,14 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
     limits_cfg_.prefill_quantum = 512;
     limits_cfg_.mixed_prefill_time_share = 0.5;
     limits_cfg_.time_share_prompt_tokens = 8192;
+    if (kvflash_ && b_.cfg_.kvflash_halo) {
+        const int halo_mixed_cap = std::max(64, (1024 - n_slots) & ~63);
+        limits_cfg_.idle_prefill_chunk        = std::min(limits_cfg_.idle_prefill_chunk, 1024);
+        limits_cfg_.idle_prefill_tokens       = std::min(limits_cfg_.idle_prefill_tokens, 1024);
+        limits_cfg_.mixed_prefill_tokens      = std::min(limits_cfg_.mixed_prefill_tokens, halo_mixed_cap);
+        limits_cfg_.long_mixed_prefill_tokens = std::min(limits_cfg_.long_mixed_prefill_tokens, halo_mixed_cap);
+    }
     sampled_verify_on_ = sampled_verify_switch(/*default_on=*/true);
-
-    rebuild_kv_planes();
 
     if (spec_enabled()) {
         (void)init_spec_device_state();
@@ -194,6 +208,41 @@ MuseGlimmerBatchEngine::~MuseGlimmerBatchEngine() {
     unpin_all_gpu_prefixes();
     release_draft_graphs();
     release_target_graphs();
+    if (b_.cfg_.kvflash_halo) {
+        if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+            halo_worker_poisoned_ = true;
+            if (kvflash_) kvflash_->quarantine_external_failure();
+        }
+        ggml_backend_cuda_release_halo_split_attn();
+    }
+}
+
+bool MuseGlimmerBatchEngine::detach_offload_tensors() {
+    if (b_.cfg_.kvflash_halo) {
+        if (halo_worker_poisoned_ || !halo_probe_drain_ok()) {
+            halo_worker_poisoned_ = true;
+            if (kvflash_) kvflash_->quarantine_external_failure();
+            return false;
+        }
+        ggml_backend_cuda_release_halo_split_attn();
+    }
+    if (kvflash_ && !kvflash_->detach_tensors()) return false;
+    offload_.detach_tensors();
+    return true;
+}
+
+void MuseGlimmerBatchEngine::rebind_offload_tensors(
+        ggml_backend_t backend, std::vector<PagedKvTensor> tensors) {
+    halo_bump_generation();
+    if (kvflash_) kvflash_->rebind_tensors(backend, tensors);
+    offload_.rebind_tensors(backend, std::move(tensors));
+    if (kvflash_) {
+        std::fill(kvflash_uploaded_epoch_.begin(), kvflash_uploaded_epoch_.end(), 0);
+        std::fill(kvflash_res_tokens_.begin(), kvflash_res_tokens_.end(), 0);
+        std::fill(kvflash_slot_r_.begin(), kvflash_slot_r_.end(), -1);
+        std::fill(kvflash_recalled_.begin(), kvflash_recalled_.end(), 0);
+        for (auto & sc : kvflash_precomputed_scores_) sc.clear();
+    }
 }
 
 bool MuseGlimmerBatchEngine::init_spec_device_state() {
@@ -218,6 +267,8 @@ bool MuseGlimmerBatchEngine::init_spec_device_state() {
 }
 
 void MuseGlimmerBatchEngine::rebuild_kv_planes() {
+    halo_full_k_.clear();
+    halo_full_v_.clear();
     full_planes_.clear();
     swa_planes_.clear();
     full_plane_rb_ = 0;
@@ -232,6 +283,10 @@ void MuseGlimmerBatchEngine::rebuild_kv_planes() {
             : ((il < (int)b_.frozen_.layer_is_swa.size())
                 ? (b_.frozen_.layer_is_swa[(size_t)il] != 0)
                 : (il % 4 != 3));
+        if (!is_swa) {
+            halo_full_k_.push_back(pc.k[il]);
+            halo_full_v_.push_back(pc.v[il]);
+        }
         auto & dst = is_swa ? swa_planes_ : full_planes_;
         (is_swa ? swa_plane_rb_ : full_plane_rb_) = pc.k[il]->nb[1];
         for (int h = 0; h < Hk; ++h) {
@@ -260,6 +315,8 @@ bool MuseGlimmerBatchEngine::release_device_state(std::string & error) {
         error = "muse-glimmer: KVFlash GPU drain failed during release_device_state";
         return false;
     }
+    halo_full_k_.clear();
+    halo_full_v_.clear();
     full_planes_.clear();
     swa_planes_.clear();
     full_plane_rb_ = 0;
@@ -411,7 +468,8 @@ void MuseGlimmerBatchEngine::reset_slot_state(int slot) {
 
 void MuseGlimmerBatchEngine::kvflash_start_scorer_thread() {
     if (!kvflash_ || kvflash_scorer_.enabled()) return;
-    if (b_.kvflash_prefill_reselect_ != 5 || b_.kvflash_drafter_path_.empty() ||
+    if (b_.cfg_.kvflash_halo ||
+        b_.kvflash_prefill_reselect_ != 5 || b_.kvflash_drafter_path_.empty() ||
         b_.kvflash_drafter_gpu() == b_.cfg_.device.gpu) {
         return;
     }
@@ -455,8 +513,8 @@ void MuseGlimmerBatchEngine::kvflash_arm_mode5_slot(
         kvflash_precomputed_scores_[(size_t)slot].clear();
     }
     const bool have_coop = !kvflash_precomputed_scores_[(size_t)slot].empty();
-    if (b_.kvflash_prefill_reselect_ == 5 &&
-        (have_coop || !b_.kvflash_drafter_path_.empty()) &&
+    if (kvflash_mode5_should_arm(b_.kvflash_prefill_reselect_, b_.cfg_.kvflash_halo,
+                                 have_coop, !b_.kvflash_drafter_path_.empty()) &&
         kvflash_->config().recall_chunks > 0 && (int)prompt.size() > min_r_pos) {
         int pre_end = 0, r_raw = -1, terminal_cut = (int)prompt.size();
         b_.kvflash_find_chat_bounds(prompt, pre_end, r_raw, &terminal_cut);
@@ -1851,7 +1909,9 @@ bool MuseGlimmerBatchEngine::compute_paged_graph(
     {
         ScopedCudaGraphOverrides scope(ng, 0, !ng && sg->gf && sg->gf->uid != 0);
         if (smq) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
-        st = ggml_backend_graph_compute(b_.backend_, sg->gf);
+        st = compute_with_halo(b_.backend_, sg->gf, kvflash_.get(), halo_full_k_, halo_full_v_,
+                               slot_count(), step_active_slots_, 0, n_tokens,
+                               &halo_worker_poisoned_);
         if (smq) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
     }
     if (st != GGML_STATUS_SUCCESS) return false;
@@ -1985,7 +2045,7 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
                         kvflash_precomputed_scores_[(size_t)ps.slot].clear();
                         segs = (int)scores.size();
                         have_scores = !scores.empty();
-                    } else {
+                    } else if (!b_.cfg_.kvflash_halo) {
                         have_scores = kvflash_scorer_.enabled()
                             ? kvflash_take_score(ps.slot, scores, ms, segs)
                             : b_.kvflash_score_pflash2(s.sample_history, ct, scores, ms, segs);
@@ -2039,6 +2099,10 @@ bool MuseGlimmerBatchEngine::run_ragged_step(const StepPlan & plan, StepResult &
                    kvflash_->config().tail_window_chunks - partial_chunk);
             const int max_evict_tok = std::max(1, rem_in_cur + max_new_chunks * ct);
             chunk = std::min(chunk, max_evict_tok);
+            if (kvflash_->halo_mapped_requested()) {
+                const int rem = s.prompt_len - s.cur_pos;
+                if (rem > 128) chunk = std::min(chunk, rem - 128);
+            }
         }
         if (chunk <= 0) {
             result.prefills.clear();
