@@ -63,15 +63,16 @@ on:
         type: boolean
         default: false
 
-# Single in-flight build per ref. PR pushes cancel the previous run so we
-# don't queue 30-min compiles on every force-push. Main publishes QUEUE
-# instead: with cancel-in-progress on main, any merge during the ~2 h
-# fat-binary build kills the in-flight publish, and on an active merge day
-# no publish ever completes (and the layer cache, written only on success,
-# never lands) — the rolling tags starve. A queued main run is superseded
-# by the next queued one, so at most one stale publish runs to completion.
+# Single in-flight build per PR or per ref. PR events (including `closed`) use
+# a PR-scoped group with cancel-in-progress so force-pushes and merges cancel
+# stale PR builds without colliding with `refs/heads/main` on PR close. Main
+# publishes QUEUE instead: with cancel-in-progress on main, any merge during
+# the ~2 h fat-binary build kills the in-flight publish, and on an active merge
+# day no publish ever completes (and the layer cache, written only on success,
+# never lands) — the rolling tags starve. A queued main run is superseded by
+# the next queued one, so at most one stale publish runs to completion.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
