@@ -411,19 +411,23 @@ struct KvflashRecallProfile {
     static constexpr int          think_rewind     = 64;     // TF-Rewind buffered <think> queries; the qualified config (needs >1 slot)
 };
 
+inline bool kvflash_recall_profile_arch(std::string_view arch) {
+    return arch == "qwen35" || arch == "muse_glimmer" || arch == "muse-glimmer";
+}
+
 // Startup line for the recall profile, rendered from the resolved environment
 // (after CLI --kvflash-policy overrides and profile defaults are applied).
 inline std::string kvflash_recall_banner(std::string_view arch,
                                          const std::function<std::string(const char *)> & get,
                                          bool concurrent = true) {
-    if (arch != "qwen35") return "recall profile not applied (it is qwen35-only)";
+    if (!kvflash_recall_profile_arch(arch)) return "recall profile not applied (it is qwen35/muse_glimmer-only)";
     const std::string policy = get("LUCE_KVFLASH_POLICY");
     if (policy == "lru") return "recall profile: off (--kvflash-policy lru)";
     const std::string preset = get("LUCE_KVFLASH_PREFILL_RESELECT");
     const int mode = preset.empty() ? KvflashRecallProfile::prefill_reselect
                                     : std::atoi(preset.c_str());
     const std::string tr = get("LUCE_KVFLASH_THINK_REWIND");
-    const int tr_n = (concurrent && mode == 5 && !tr.empty())
+    const int tr_n = (arch == "qwen35" && concurrent && mode == 5 && !tr.empty())
         ? std::max(0, std::atoi(tr.c_str())) : 0;
     const std::string tr_suffix = tr_n > 0
         ? " + TF-Rewind(" + std::to_string(tr_n) + ")"
@@ -439,22 +443,25 @@ inline std::string kvflash_recall_banner(std::string_view arch,
 }
 
 inline std::vector<LaunchProfileEnv> kvflash_recall_env(std::string_view arch) {
-    if (arch != "qwen35") return {};
+    if (!kvflash_recall_profile_arch(arch)) return {};
     using P = KvflashRecallProfile;
-    return {
+    std::vector<LaunchProfileEnv> env = {
         {"LUCE_KVFLASH_PREFILL_RESELECT", std::to_string(P::prefill_reselect)},
         {"LUCE_KVFLASH_RECALL_BLOCKS", std::to_string(P::recall_blocks)},
         {"LUCE_KVFLASH_SELECT_UNIT", std::to_string(P::select_unit)},
         {"LUCE_KVFLASH_PREAMBLE_ROWS", std::to_string(P::preamble_rows)},
-        {"LUCE_KVFLASH_THINK_REWIND", std::to_string(P::think_rewind)},
     };
+    if (arch == "qwen35") {
+        env.push_back({"LUCE_KVFLASH_THINK_REWIND", std::to_string(P::think_rewind)});
+    }
+    return env;
 }
 
-// /props.kvflash.mode: the reselect mode the qwen35 backend resolves from LUCE_KVFLASH_PREFILL_RESELECT
+// /props.kvflash.mode: the reselect mode the backend resolves from LUCE_KVFLASH_PREFILL_RESELECT
 // and LUCE_KVFLASH_POLICY. Empty = recall off.
 inline std::string kvflash_recall_mode(std::string_view arch, const std::string & reselect,
                                        const std::string & policy) {
-    const int mode = arch == "qwen35"
+    const int mode = kvflash_recall_profile_arch(arch)
         ? luce::common::kvflash_reselect_mode(std::atoi(reselect.c_str()), policy != "lru", nullptr) : 0;
     return mode ? "prefill-reselect=" + std::to_string(mode) : "";
 }

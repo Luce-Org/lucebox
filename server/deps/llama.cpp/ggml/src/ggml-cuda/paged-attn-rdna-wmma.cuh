@@ -889,16 +889,13 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
     const dim3 block(32, nwarps);
 
     const int64_t output_rows = (int64_t) n_rows * n_head;
-    ggml_cuda_pool_alloc<half>   acc_scratch(ctx.pool());
-    ggml_cuda_pool_alloc<float2> meta_scratch(ctx.pool());
-    half   * partial_acc  = nullptr;
-    float2 * partial_meta = nullptr;
-    if (n_partitions > 1) {
-        const size_t partial_rows = (size_t) output_rows * n_partitions;
-        partial_acc  = acc_scratch.alloc(partial_rows * (size_t) head_dim);
-        partial_meta = meta_scratch.alloc(partial_rows);
-    }
-    const int32_t write_partials = (n_partitions > 1) ? 1 : 0;
+    const HaloLayerDispatch halo_disp = (swa_window == 0) ? halo_begin_layer(ctx, q, k, v, scale) : HaloLayerDispatch{};
+    const bool use_partials = (n_partitions > 1) || halo_disp.active;
+
+    PagedAttnPartials partials(ctx, use_partials ? output_rows * n_partitions : 0, head_dim);
+    auto * partial_acc = partials.acc.ptr;
+    auto * partial_meta = partials.meta.ptr;
+    const int32_t write_partials = use_partials ? 1 : 0;
 
     auto launch = [&](auto d_tag, auto q8_tag, auto sd_tag, auto ng_tag, auto tree_tag) {
         constexpr int  D    = decltype(d_tag)::value;
@@ -957,14 +954,13 @@ static bool try_launch_paged_attn_rdna_wmma(ggml_backend_cuda_context & ctx, ggm
         else         dispatch_cfg(std::false_type{}, std::false_type{});
     }
 
-    if (n_partitions > 1) {
-        const dim3 combine_grid((unsigned int) n_head, (unsigned int) n_rows, 1);
+    if (use_partials) {
         if (is_d128) {
-            paged_attn_combine<128><<<combine_grid, dim3(128, 1, 1), 0, ctx.stream()>>>(
-                partial_acc, partial_meta, (char *) dst->data, dst->nb[1], dst->nb[2], n_partitions);
+            launch_paged_attn_combine<128>(ctx, dst, partial_acc, partial_meta, n_partitions,
+                                           n_head, n_rows, halo_disp);
         } else {
-            paged_attn_combine<256><<<combine_grid, dim3(256, 1, 1), 0, ctx.stream()>>>(
-                partial_acc, partial_meta, (char *) dst->data, dst->nb[1], dst->nb[2], n_partitions);
+            launch_paged_attn_combine<256>(ctx, dst, partial_acc, partial_meta, n_partitions,
+                                           n_head, n_rows, halo_disp);
         }
     }
 

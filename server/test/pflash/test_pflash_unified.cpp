@@ -660,6 +660,15 @@ TEST_CASE(PFlashUnifiedFixture, unified_view_json_round_trip_fails_closed) {
     REQUIRE(back.regions[0].layout.inline_units);
     in_line.regions[0].layout.inline_units = false;
     REQUIRE(!view_from_json(view_to_json(in_line), back, error));
+    // Optional cooperative KVFlash chunk scores round-trip and fail closed on bad size or value.
+    View with_scores = v;
+    with_scores.pflash_chunk_scores = {0.75f};
+    REQUIRE(with_scores.bytes() == v.bytes() + sizeof(float));
+    REQUIRE(view_from_json(view_to_json(with_scores), back, error));
+    REQUIRE(back.pflash_chunk_scores == with_scores.pflash_chunk_scores);
+    REQUIRE(view_to_json(back) == view_to_json(with_scores));
+    REQUIRE(broken([] (nlohmann::json & j) { j["pflash_chunk_scores"] = {0.5f, 0.5f}; }));
+    REQUIRE(broken([] (nlohmann::json & j) { j["pflash_chunk_scores"] = {-0.1f}; }));
 }
 
 TEST_CASE(PFlashUnifiedFixture, unified_view_stores_name_the_lineages_a_prompt_continues) {

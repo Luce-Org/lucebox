@@ -35,6 +35,15 @@ std::string check_feature_compatibility(
                "' (supported: " + supported + ")";
     }
 
+    if (admission.kvflash_requested() && arch_is_muse_glimmer_family(arch)) {
+        if (args.device.is_layer_split() || args.remote_target_shard.enabled()) {
+            return "--kvflash on " + arch + " requires one local target device";
+        }
+        if (!args.paged_attention) {
+            return "--kvflash on " + arch + " requires --paged-attention";
+        }
+    }
+
     if (arch_is_inkling2_family(arch) && target_backend != PlacementBackend::Hip) {
         return arch + " is only supported on AMD ROCm (HIP) backends";
     }
@@ -348,9 +357,11 @@ std::string check_feature_compatibility(
                    "(--max-concurrency > 1)";
         }
         if (admission.fixed_kvflash_requested() &&
+            !arch_is_muse_glimmer_family(arch) &&
             (args.max_concurrency <= 1 || arch != "qwen35")) {
             return "--paged-attention cannot be combined with KVFlash "
-                   "(requires dense Qwen3.5 with --max-concurrency > 1)";
+                   "(requires dense Qwen3.5 with --max-concurrency > 1, "
+                   "or Muse Glimmer)";
         }
         if (arch_is_deepseek4_family(arch)) {
             if (target_backend != PlacementBackend::Hip) {

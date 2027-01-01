@@ -23,6 +23,16 @@ inline int kvflash_reselect_mode(int env_mode, bool recall_policy, std::string *
     return 0;
 }
 
+// Under Halo 4.0, cold chunks on hip:1 are attended every step via certified
+// Zoom + Fold (never dropped), so Mode 5 only arms when cooperative HTTP PFlash
+// scores are already available (0ms); standalone drafter scoring is skipped in
+// favor of 0ms recency residency.
+inline bool kvflash_mode5_should_arm(int reselect_mode, bool halo_active,
+                                     bool have_coop_scores, bool have_standalone_drafter) {
+    if (reselect_mode != 5) return false;
+    return have_coop_scores || (!halo_active && have_standalone_drafter);
+}
+
 // Startup refusal for a launcher that still pins a retired standalone mode (1-4) in
 // LUCE_KVFLASH_PREFILL_RESELECT: those modes now mean "recall off", so refuse instead of
 // running without the recall the launcher asked for. Empty = accepted.

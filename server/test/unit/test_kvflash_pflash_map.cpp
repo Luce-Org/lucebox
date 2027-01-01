@@ -3,6 +3,7 @@
 #include "CppUnitTestFramework.hpp"
 
 #include "kvflash_pflash_map.h"
+#include "pflash/pflash_chat_turn.h"
 
 #include <map>
 #include <set>
@@ -190,4 +191,46 @@ TEST_CASE(KvflashPflashMapFixture, literal_chat_markers_inside_a_message_do_not_
     const auto m2 = kvflash_message_map(ids2, kChat);
     REQUIRE(m2.all_spans.size() == 1);
     CHECK((m2.all_spans[0].begin == 3 && m2.all_spans[0].end == 7));
+}
+
+TEST_CASE(KvflashPflashMapFixture, chat_turn_request_messages_and_cross_tok_span_mapping) {
+    // Muse-style decoded text with empty special token and straddling "|><|" merge on drafter side.
+    PflashChatTurnSpan turn;
+    turn.turns = {
+        {0, 1, 3, 4, "system", false},
+        {4, 5, 7, 8, "user", false},
+        {8, 9, 9, 10, "assistant", false}, // empty content -> {0,0}
+        {10, 11, 13, 14, "user", false},
+    };
+    const auto msgs = kvflash_chat_turn_request_messages(turn);
+    CHECK(msgs.all_error.empty());
+    CHECK((msgs.all_roles == std::vector<std::string>{"system", "user", "assistant", "user"}));
+    REQUIRE(msgs.all_spans.size() == 4);
+    CHECK((msgs.all_spans[2].begin == 0 && msgs.all_spans[2].end == 0));
+    REQUIRE(msgs.human.size() == 2);
+    CHECK((msgs.human_index == std::vector<int>{3, 1}));
+    CHECK(kvflash_message_query_end(msgs) == 13);
+    CHECK(!kvflash_chat_turn_request_messages(PflashChatTurnSpan{}).all_error.empty());
+
+    // Target tokens: ["<|eot|>"(0B), "<|start|>"(9B), "user"(4B), "hello"(5B), " world"(6B)]
+    // Total text: "<|start|>userhello world" (24B)
+    DecodedPrompt tgt;
+    tgt.text = "<|start|>userhello world";
+    tgt.token_begin = {0, 0, 9, 13, 18};
+    // Drafter merges boundary into "|><|" across [6,10): ["<|sta"(0..5), "rt|><|"(5..11), "userhe"(11..17), "llo world"(17..26)]
+    DecodedPrompt drf;
+    drf.text = tgt.text;
+    drf.token_begin = {0, 5, 11, 17};
+
+    std::vector<PFlashTokenSpan> tgt_spans;
+    std::vector<double> tgt_dens;
+    kvflash_map_drafter_spans_to_target(
+        {{1, 2}, {2, 4}, {3, 3}}, {3.0, 7.5, 99.0}, drf, tgt, tgt_spans, tgt_dens);
+    REQUIRE(tgt_spans.size() == 2);
+    CHECK((tgt_spans[0].begin == 1 && tgt_spans[0].end == 3)); // [5,11) overlaps token 1 [0,9) and token 2 [9,13)
+    CHECK(tgt_dens[0] == 3.0);
+    CHECK((tgt_spans[1].begin == 2 && tgt_spans[1].end == 5)); // [11,24) covers tokens 2,3,4
+    CHECK(tgt_dens[1] == 7.5);
+    const auto cs = kvflash_pflash_chunk_scores(tgt_spans, tgt_dens, 8, 4);
+    CHECK((cs == std::vector<float>{7.5f, 7.5f}));
 }
