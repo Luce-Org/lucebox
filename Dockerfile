@@ -41,7 +41,25 @@ RUN printf 'force-unsafe-io\n' > /etc/dpkg/dpkg.cfg.d/99-unsafe-io \
         lld \
         ninja-build \
         pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ "$(uname -m)" = "x86_64" ]; then \
+           url="https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.xz"; \
+           sha="d553fac006ed93a37342cee9228cf4e13dd66690fa1a8075c54c7bace9b72ae6"; \
+           curl --fail --silent --show-error --location --retry 3 "$url" -o /tmp/ccache.tar.xz; \
+           echo "$sha  /tmp/ccache.tar.xz" | sha256sum -c -; \
+           tar -xJf /tmp/ccache.tar.xz -C /tmp; \
+           install -m 0755 /tmp/ccache-4.14.3-linux-x86_64-musl-static/ccache /usr/local/bin/ccache; \
+           rm -rf /tmp/ccache.tar.xz /tmp/ccache-4.14.3-linux-x86_64-musl-static; \
+       fi \
+    && mkdir -p /opt/luce-deps/nlohmann-json-3.11.3 \
+    && curl --fail --silent --show-error --location --retry 3 \
+        https://codeload.github.com/nlohmann/json/tar.gz/9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03 \
+        -o /tmp/nlohmann-json.tar.gz \
+    && echo "0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a  /tmp/nlohmann-json.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/nlohmann-json.tar.gz --strip-components=1 -C /opt/luce-deps/nlohmann-json-3.11.3 \
+    && rm -f /tmp/nlohmann-json.tar.gz \
+    && ccache --version | head -n 1
 
 # CUDA driver stub so libggml-cuda.so links against libcuda.so.1 at build time;
 # at runtime the host NVIDIA driver supplies the real libcuda.so.1 via --gpus.
@@ -72,6 +90,7 @@ RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
            CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-3.5G}" \
            CCACHE_COMPRESS=1 \
            CCACHE_NOHASHDIR=true \
+           CCACHE_COMPILERCHECK=content \
            CCACHE_SLOPPINESS=time_macros,include_file_mtime \
     && nvcc_threads="${LUCE_NVCC_THREADS}" \
     && jobs="${LUCE_BUILD_JOBS:-0}" \
@@ -88,6 +107,8 @@ RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
         -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
         -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
+        -DFETCHCONTENT_SOURCE_DIR_JSON=/opt/luce-deps/nlohmann-json-3.11.3 \
+        -DCMAKE_DISABLE_FIND_PACKAGE_nlohmann_json=ON \
         -DGGML_CCACHE=OFF \
         -DLUCE_TESTS=OFF \
         -DLUCE_SERVER=ON \

@@ -208,15 +208,32 @@ jobs:
             echo "LD_LIBRARY_PATH=$RUNNER_TEMP/cuda-stubs:/usr/local/cuda-12.8/targets/x86_64-linux/lib/stubs:/usr/local/cuda-12.8/lib64"
           } >> "$GITHUB_ENV"
 
-      - name: Cache image codec sources
+      - name: Cache build dependency sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/image-codecs-cache
-          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+          key: build-deps-v1-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
 
       - name: Build luce (smoke + server)
         run: |
           command -v ld.lld >/dev/null || sudo apt-get install -y --no-install-recommends lld
+          deps_cache="$RUNNER_TEMP/image-codecs-cache"
+          mkdir -p "$deps_cache"
+          json_dir="$deps_cache/nlohmann-json-3.11.3"
+          if [ ! -f "$json_dir/CMakeLists.txt" ]; then
+            url="https://codeload.github.com/nlohmann/json/tar.gz/9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03"
+            sha="0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a"
+            tmp="$RUNNER_TEMP/nlohmann-json.tar.gz"
+            stage="$deps_cache/.nlohmann-json-3.11.3.stage.$$"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            curl -fsSL "$url" -o "$tmp"
+            echo "$sha  $tmp" | sha256sum -c -
+            tar -xzf "$tmp" --strip-components=1 -C "$stage"
+            rm -rf "$json_dir"
+            mv "$stage" "$json_dir"
+            rm -f "$tmp"
+          fi
           ccache -z
           cd server
           gen=()
@@ -228,7 +245,8 @@ jobs:
             -DLUCE_ENABLE_BSA=OFF \
             -DLUCE_FA_ALL_QUANTS=OFF \
             -DGGML_CCACHE=OFF \
-            -DLUCE_IMAGE_CODECS_CACHE_DIR="$RUNNER_TEMP/image-codecs-cache" \
+            -DFETCHCONTENT_SOURCE_DIR_JSON="$json_dir" \
+            -DLUCE_IMAGE_CODECS_CACHE_DIR="$deps_cache" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
@@ -1014,6 +1032,15 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
+      - name: Exclude CI build paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:RUNNER_TEMP, $env:GITHUB_WORKSPACE
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
+
       - name: Install ccache 4.14.3
         # ccache 4.14.3 adds automatic depend mode for nvcc on Windows and avoids
         # sccache's nvcc decomposition overhead and daemon crashes on heavy CUDA TUs.
@@ -1058,11 +1085,34 @@ jobs:
           # packages used by the hosted Ubuntu job above.
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
 
-      - name: Cache image codec sources
+      - name: Cache build dependency sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/image-codecs-cache
-          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+          key: build-deps-v1-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+
+      - name: Prepare cached nlohmann/json sources
+        shell: pwsh
+        run: |
+          $depsCache = "$env:RUNNER_TEMP\image-codecs-cache"
+          New-Item -ItemType Directory -Force -Path $depsCache | Out-Null
+          $jsonDir = "$depsCache\nlohmann-json-3.11.3"
+          if (-not (Test-Path "$jsonDir\CMakeLists.txt")) {
+            $url = "https://codeload.github.com/nlohmann/json/tar.gz/9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03"
+            $sha = "0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a"
+            $tgz = "$env:RUNNER_TEMP\nlohmann-json.tar.gz"
+            Invoke-WebRequest -Uri $url -OutFile $tgz
+            $actual = (Get-FileHash -Path $tgz -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $sha) { throw "nlohmann/json SHA256 mismatch: expected $sha, got $actual" }
+            $stage = "$depsCache\.nlohmann-json-stage"
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            tar -xzf $tgz --strip-components=1 -C $stage
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force $jsonDir -ErrorAction SilentlyContinue
+            Move-Item $stage $jsonDir
+            Remove-Item -Force $tgz -ErrorAction SilentlyContinue
+          }
 
       - name: Configure (cmake)
         working-directory: server
@@ -1076,6 +1126,7 @@ jobs:
             -DLUCE_ENABLE_BSA=OFF ^
             -DLUCE_FA_ALL_QUANTS=OFF ^
             -DGGML_CCACHE=OFF ^
+            -DFETCHCONTENT_SOURCE_DIR_JSON="%CODECS_CACHE%/nlohmann-json-3.11.3" ^
             -DLUCE_IMAGE_CODECS_CACHE_DIR="%CODECS_CACHE%" ^
             -DCMAKE_C_COMPILER_LAUNCHER=ccache ^
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
@@ -1142,6 +1193,15 @@ jobs:
       CCACHE_SLOPPINESS: time_macros,include_file_mtime
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Exclude CI build paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:RUNNER_TEMP, $env:GITHUB_WORKSPACE
+          } catch {
+            Write-Host "Defender exclusion skipped: $_"
+          }
 
       - name: Install ccache 4.14.3
         shell: pwsh
@@ -1217,24 +1277,44 @@ jobs:
           (Join-Path $root "bin") >> $env:GITHUB_PATH
           "$llvm\bin" >> $env:GITHUB_PATH
 
-      - name: Cache image codec sources
+      - name: Cache build dependency sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/image-codecs-cache
-          key: image-codecs-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
+          key: build-deps-v1-${{ runner.os }}-${{ hashFiles('server/cmake/ImageCodecs.cmake') }}
 
       - name: Configure (cmake)
         # On Windows ggml compiles its HIP sources as C++ through hip::device, which
         # takes its --offload-arch from GPU_TARGETS; unset, it falls back to gfx906.
         # ggml's HIP CMake finds hip, hipBLAS and rocBLAS from ROCM_PATH. The SDK's
         # own nlohmann_json package points at a missing nlohmann_json.natvis, so
-        # the build skips it and downloads the pinned copy it uses everywhere else.
+        # the build skips it and uses the cached pinned copy.
         shell: pwsh
         run: |
           ccache -z
+          $depsCache = "$env:RUNNER_TEMP\image-codecs-cache"
+          New-Item -ItemType Directory -Force -Path $depsCache | Out-Null
+          $jsonDir = "$depsCache\nlohmann-json-3.11.3"
+          if (-not (Test-Path "$jsonDir\CMakeLists.txt")) {
+            $url = "https://codeload.github.com/nlohmann/json/tar.gz/9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03"
+            $sha = "0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a"
+            $tgz = "$env:RUNNER_TEMP\nlohmann-json.tar.gz"
+            Invoke-WebRequest -Uri $url -OutFile $tgz
+            $actual = (Get-FileHash -Path $tgz -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $sha) { throw "nlohmann/json SHA256 mismatch: expected $sha, got $actual" }
+            $stage = "$depsCache\.nlohmann-json-stage"
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            tar -xzf $tgz --strip-components=1 -C $stage
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force $jsonDir -ErrorAction SilentlyContinue
+            Move-Item $stage $jsonDir
+            Remove-Item -Force $tgz -ErrorAction SilentlyContinue
+          }
           $clang = "$env:LLVM_BIN\clang.exe" -replace '\\', '/'
           $clangxx = "$env:LLVM_BIN\clang++.exe" -replace '\\', '/'
           $codecsCache = "$env:RUNNER_TEMP/image-codecs-cache" -replace '\\', '/'
+          $jsonDirCmake = "$codecsCache/nlohmann-json-3.11.3"
           cmake -S server -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DLUCE_GPU_BACKEND=hip `
@@ -1242,6 +1322,7 @@ jobs:
             -DGPU_TARGETS="$env:HIP_ARCH" `
             -DLUCE_FA_ALL_QUANTS=OFF `
             -DGGML_CCACHE=OFF `
+            -DFETCHCONTENT_SOURCE_DIR_JSON="$jsonDirCmake" `
             -DLUCE_IMAGE_CODECS_CACHE_DIR="$codecsCache" `
             -DCMAKE_C_COMPILER_LAUNCHER=ccache `
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
