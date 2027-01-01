@@ -1482,6 +1482,17 @@ static int parse_model_options(int argc, char ** argv, ModelOptions & model,
             bargs.paged_attention = true;
         }
     }
+    // KVFlash on monolithic Muse Glimmer runs over the paged full-attention pool.
+    if (!bargs.paged_attention &&
+        !bargs.device.is_layer_split() && !bargs.remote_target_shard.enabled()) {
+        const char * raw_kvf = !model.kvflash_pool.empty()
+            ? model.kvflash_pool.c_str()
+            : std::getenv("LUCE_KVFLASH");
+        if (kvflash_pool_requested(raw_kvf) &&
+            arch_is_muse_glimmer_family(inspect_gguf_model_info(bargs.model_path.c_str()).arch)) {
+            bargs.paged_attention = true;
+        }
+    }
     // --max-ctx auto starts from the trained context; the backend lowers it to what its devices hold.
     if (bargs.device.fit_ctx) {
         const GgufMetadata meta = read_gguf_metadata(bargs.model_path, false);
@@ -1592,6 +1603,8 @@ static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
             const char * recall_env = std::getenv("LUCE_Q4_INDEXER_RECALL");
             opts.kvflash_recall = !(recall_env && std::strcmp(recall_env, "0") == 0);
         }
+    } else if (arch_is_muse_glimmer_family(arch)) {
+        opts.kvflash_pool = qwen4exp_kvflash_pool(model);
     }
     if (model.bargs.draft_path) opts.draft_path = *model.bargs.draft_path;
     opts.verify_width = model.bargs.verify_width;
@@ -2685,7 +2698,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         sconfig.kvflash_think_rewind = ks.think_rewind;
         sconfig.kvflash_scorer_gpu = ks.scorer_gpu;
         sconfig.kvflash_recall_mode = ks.mode_string();
-    } else if (arch == "qwen35" && !backend_placement.target.is_layer_split()) {
+    } else if ((arch == "qwen35" || arch_is_muse_glimmer_family(arch)) &&
+               !backend_placement.target.is_layer_split()) {
         sconfig.kvflash_enabled = false;
         sconfig.kvflash_pool_tokens = 0;
         sconfig.kvflash_per_slot_tokens = 0;
