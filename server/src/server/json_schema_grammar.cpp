@@ -1056,7 +1056,8 @@ public:
     }
 
     std::string _resolve_ref(const std::string & ref) {
-        std::string ref_name = ref.substr(ref.find_last_of('/') + 1);
+        // "#" is the whole schema; it has no last segment to name its rule after.
+        std::string ref_name = ref == "#" ? "whole-schema" : ref.substr(ref.find_last_of('/') + 1);
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
             _refs_being_resolved.insert(ref);
             json resolved = _refs[ref];
@@ -1233,7 +1234,7 @@ public:
                             if (ref.find('#') == std::string::npos || ref.substr(ref.find('#') + 1).empty()) {
                                 return;
                             }
-                        } else if (ref.find("#/") == 0) {
+                        } else if (ref == "#" || ref.find("#/") == 0) {
                             target = schema;
                             n["$ref"] = url + ref;
                             ref = url + ref;

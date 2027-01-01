@@ -709,6 +709,47 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_skips_data_keywords_but_resolv
     CHECK(!matches(grammar, R"({"default": {"x": 7}, "$ref": 123})"));
 }
 
+// "#" is the whole schema. Zod 4 writes it for a recursive type.
+TEST_CASE(OutputConstraintFixture, schema_grammar_resolves_refs_to_the_whole_schema) {
+    const auto node = nlohmann::ordered_json::parse(R"({
+        "type": "object",
+        "properties": {
+            "value": {"type": "string"},
+            "children": {"type": "array", "items": {"$ref": "#"}}
+        },
+        "required": ["value", "children"],
+        "additionalProperties": false
+    })");
+    const std::vector<std::string> openers = {"<tool_call>"};
+    for (const auto & grammar : {json_schema_to_grammar(node),
+                                 http_detail::output_constraint_grammar(node, {}),
+                                 http_detail::output_constraint_grammar(node, openers)}) {
+        CHECK(matches(grammar, R"({"value": "a", "children": []})"));
+        CHECK(matches(grammar, R"({"value": "a", "children": [{"value": "b", "children": [
+            {"value": "c", "children": []}]}, {"value": "d", "children": []}]})"));
+        CHECK(!matches(grammar, R"({"value": "a", "children": [1]})"));
+        CHECK(!matches(grammar, R"({"value": "a", "children": [{"value": "b"}]})"));
+        CHECK(!matches(grammar, R"({"value": "a", "children": [{"value": "b", "children": [1]}]})"));
+        // The reference is the schema alone, not the tool call a reply may be instead.
+        CHECK(!matches(grammar, R"({"value": "a", "children": [<tool_call>]})"));
+    }
+
+    // Next to an ordinary reference, and through a nullable property.
+    const auto list = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
+        "type": "object",
+        "properties": {
+            "tag": {"$ref": "#/$defs/Tag"},
+            "next": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}
+        },
+        "required": ["tag", "next"],
+        "$defs": {"Tag": {"type": "object", "properties": {"owner": {"$ref": "#"}}}}
+    })"));
+    CHECK(matches(list, R"({"tag": {}, "next": {"tag": {}, "next": null}})"));
+    CHECK(matches(list, R"({"tag": {"owner": {"tag": {}, "next": null}}, "next": null})"));
+    CHECK(!matches(list, R"({"tag": {}, "next": {"tag": {}}})"));
+    CHECK(!matches(list, R"({"tag": {"owner": 1}, "next": null})"));
+}
+
 // Merging several components copies the referenced properties in, so a model
 // that reaches the same allOf again has no finite grammar: refuse it.
 TEST_CASE(OutputConstraintFixture, schema_grammar_refuses_a_recursive_allof_merge) {
