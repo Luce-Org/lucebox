@@ -733,6 +733,7 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_resolves_refs_to_the_whole_sch
         // The reference is the schema alone, not the tool call a reply may be instead.
         CHECK(!matches(grammar, R"({"value": "a", "children": [<tool_call>]})"));
     }
+    CHECK(matches(http_detail::output_constraint_grammar(node, openers), "<tool_call>"));
 
     // Next to an ordinary reference, and through a nullable property.
     const auto list = json_schema_to_grammar(nlohmann::ordered_json::parse(R"({
@@ -748,6 +749,22 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_resolves_refs_to_the_whole_sch
     CHECK(matches(list, R"({"tag": {"owner": {"tag": {}, "next": null}}, "next": null})"));
     CHECK(!matches(list, R"({"tag": {}, "next": {"tag": {}}})"));
     CHECK(!matches(list, R"({"tag": {"owner": 1}, "next": null})"));
+
+    // Whatever the definitions are called, "#" keeps its own rule.
+    for (const char * name : {"whole-schema", "whole_schema", "whole"}) {
+        const auto schema = nlohmann::ordered_json::parse(R"({
+            "type": "object",
+            "properties": {"next": {"$ref": "#"}, "id": {"$ref": "#/$defs/)" + std::string(name) + R"("}},
+            "required": ["id"],
+            "$defs": {")" + std::string(name) + R"(": {"type": "object", "properties": {"schema": {"type": "integer"}}}}
+        })");
+        for (const auto & grammar : {json_schema_to_grammar(schema), http_detail::output_constraint_grammar(schema, {})}) {
+            CHECK(matches(grammar, R"({"id": {"schema": 1}, "next": {"id": {"schema": 2}, "next": {"id": {}}}})"));
+            CHECK(!matches(grammar, R"({"id": {}, "next": {"schema": 1}})"));
+            CHECK(!matches(grammar, R"({"id": {}, "next": {"id": {}, "next": 1}})"));
+            CHECK(!matches(grammar, R"({"id": {"id": {}}})"));
+        }
+    }
 }
 
 // Merging several components copies the referenced properties in, so a model

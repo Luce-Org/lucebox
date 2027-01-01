@@ -720,6 +720,7 @@ public:
     std::map<std::string, std::string> _rules;
     std::unordered_map<std::string, json> _refs;
     std::unordered_set<std::string> _refs_being_resolved;
+    std::string _whole_schema_rule;
     std::unordered_set<std::string> _allof_being_merged;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
@@ -1055,9 +1056,28 @@ public:
         return out.str();
     }
 
+    // The rule for "#", the whole schema. It has no last segment to be named after,
+    // so its name is one no other rule or reference uses, held while it is built.
+    std::string _whole_schema_ref_rule() {
+        if (_whole_schema_rule.empty()) {
+            std::string name = "whole-schema";
+            const auto is_taken = [&] {
+                return _rules.count(name) > 0 || std::any_of(_refs.begin(), _refs.end(), [&](const auto & ref) {
+                    return ref.first.substr(ref.first.find_last_of('/') + 1) == name;
+                });
+            };
+            while (is_taken()) name += "-";
+            _whole_schema_rule = name;
+            _rules[name] = "";
+            const json schema = _refs["#"];
+            _rules[name] = visit(schema, name);
+        }
+        return _whole_schema_rule;
+    }
+
     std::string _resolve_ref(const std::string & ref) {
-        // "#" is the whole schema; it has no last segment to name its rule after.
-        std::string ref_name = ref == "#" ? "whole-schema" : ref.substr(ref.find_last_of('/') + 1);
+        if (ref == "#") return _whole_schema_ref_rule();
+        std::string ref_name = ref.substr(ref.find_last_of('/') + 1);
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
             _refs_being_resolved.insert(ref);
             json resolved = _refs[ref];
