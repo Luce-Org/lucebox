@@ -795,7 +795,8 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
         int restore_kv_slot,
         const std::vector<int> * precomputed_boundaries,
         bool credit_superseded,
-        bool background) {
+        bool background,
+        bool first_point) {
     if (disabled_ || (resident_budget_bounded_ && max_resident_bytes_ == 0)) return {};
     // The rows this request restores with stay where they are while it is
     // planned: slot_reserved() answers for them until the plan is made.
@@ -859,10 +860,23 @@ PrefixCache::InlineReservation PrefixCache::reserve_inline_snap(
             candidates, restored_prefix_len, prefer_head, floor);
     }
     if (restore_point_spacing > 0 && target_cut > 0 &&
-        target_cut != candidates.back()) {
+        ((first_point && !forced) || target_cut != candidates.back())) {
         int point = 0;
-        for (int p : spaced_restore_points(candidates, restore_point_spacing))
-            if (p <= target_cut) point = p;
+        if (first_point && !forced) {
+            // Chain captures from the first spaced point past the restored
+            // prefix (followups deepen to the last boundary), so a stop
+            // mid-prefill keeps the deepest landed checkpoint. Skip points
+            // below the capture floor, or the reservation is rejected and
+            // nothing lands.
+            for (int p : spaced_restore_points(candidates, restore_point_spacing))
+                if (p > restored_prefix_len && p >= floor && p <= target_cut) {
+                    point = p;
+                    break;
+                }
+        } else {
+            for (int p : spaced_restore_points(candidates, restore_point_spacing))
+                if (p <= target_cut) point = p;
+        }
         if (point != target_cut) forced = false;
         target_cut = point > restored_prefix_len && point >= reachable_from ? point : 0;
     }

@@ -163,9 +163,11 @@ public:
     size_t snapshot_allowance_bytes() const override { return SIZE_MAX; }
     MemoryReport memory_report() const override;
     // NemoChonk chunked forwards depend on chunk width, so cold and restored
-    // prefills cut at the same restore points (every chat boundary).
+    // prefills cut at the same restore points: chat boundaries spaced 2048
+    // tokens apart (restore_point_first chains captures from the first).
     bool prefill_cuts_at_restore_points() const override { return true; }
-    int  restore_point_spacing() const override { return 0; }
+    int  restore_point_spacing() const override { return 2048; }
+    bool restore_point_first() const override { return true; }
 
     bool park(ParkTarget target) override;
     bool unpark(ParkTarget target) override;

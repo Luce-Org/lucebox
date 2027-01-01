@@ -29,6 +29,7 @@ public:
     // prefill_cuts_at_restore_points.
     virtual int granularity() const = 0;
     virtual int restore_point_spacing() const = 0;
+    virtual bool restore_point_first() const { return false; }
     virtual bool prefill_cuts_at_restore_points() const = 0;
     // System-memory bytes a checkpoint of the first `tokens` positions
     // holds; 0 when the store cannot tell.
@@ -70,6 +71,7 @@ public:
 
     int granularity() const override;
     int restore_point_spacing() const override;
+    bool restore_point_first() const override;
     bool prefill_cuts_at_restore_points() const override;
     size_t estimate_bytes(int tokens) const override;
     size_t estimate_state_bytes(int tokens) const override;
