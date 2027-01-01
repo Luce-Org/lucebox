@@ -928,6 +928,18 @@ struct Builder {
                 beta_raw = ggml_view_2d(c, proj, beta_rows, T, proj->nb[1],
                     (size_t) (qk_rows + wg_rows + alpha_rows) * 4);
             }
+        } else if (strix && w.ssm_d_conv == 4 && v <= 128) {
+            // Mixed-quant projections still use the fused convolution and output gate.
+            ggml_tensor * qp = mm(L.wq, x);
+            ggml_tensor * kp = mm(L.wk, x);
+            ggml_tensor * vp = mm(L.wv, x);
+            ggml_tensor * spec_conv = (verify && il < (int) cache.spec_conv.size())
+                ? cache.spec_conv[il] : nullptr;
+            mixed = ggml_nemo_gdn_conv_split(c, ggml_concat(c, qp, kp, 0), vp,
+                L.ssm_conv1d, cache.conv[il], h * d, h * d * r, h * v * r, spec_conv);
+            beta_raw = mm(L.ssm_beta, x);
+            alpha_raw = mm(L.ssm_alpha, x);
+            wg_proj = mm(L.wg, x);
         } else {
             ggml_tensor * qp = mm(L.wq, x);  // [h*d, T]
             ggml_tensor * kp = mm(L.wk, x);  // [h*d*r, T]
@@ -992,7 +1004,7 @@ struct Builder {
             }
         }
 
-        if (L.fused_gdn && wg_proj) {
+        if (wg_proj) {
             ggml_tensor * out = ggml_nemo_gdn_post(c, gdn, wg_proj, L.ssm_norm,
                 h, v, r, w.rms_eps);
             return mm(L.wo, out);
