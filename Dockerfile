@@ -26,9 +26,10 @@ ARG LUCE_NVCC_THREADS=1
 ARG LUCE_BUILD_JOBS=0
 # Compressed ccache limit; keep bounded so rolling Docker caches fit comfortably
 # alongside hosted CI caches inside the 10 GB GHA repo cache quota.
-ARG LUCE_CCACHE_MAXSIZE=3G
+ARG LUCE_CCACHE_MAXSIZE=3.5G
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN printf 'force-unsafe-io\n' > /etc/dpkg/dpkg.cfg.d/99-unsafe-io \
+    && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         ccache \
@@ -37,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         git-lfs \
         libcurl4-openssl-dev \
+        lld \
         ninja-build \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -67,7 +69,7 @@ RUN test -f /src/server/deps/llama.cpp/ggml/CMakeLists.txt \
 # embeds $ORIGIN-relative rpaths so the binary finds its ggml .so files in runtime.
 RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
     export CCACHE_DIR=/root/.ccache \
-           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-3G}" \
+           CCACHE_MAXSIZE="${LUCE_CCACHE_MAXSIZE:-3.5G}" \
            CCACHE_COMPRESS=1 \
            CCACHE_NOHASHDIR=true \
            CCACHE_SLOPPINESS=time_macros,include_file_mtime \
@@ -84,6 +86,8 @@ RUN --mount=type=cache,id=lucebox-ccache-cuda12,target=/root/.ccache \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+        -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
         -DGGML_CCACHE=OFF \
         -DLUCE_TESTS=OFF \
         -DLUCE_SERVER=ON \

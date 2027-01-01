@@ -66,8 +66,16 @@ for head_size_kq in HEAD_SIZES_KQ:
     with open(f"fattn-tile-instance-dkq{head_size_kq}-dv{head_size_v}.cu", "w") as f:
         f.write(SOURCE_FATTN_TILE.format(head_size_kq=head_size_kq, head_size_v=head_size_v))
 
+# fattn.cu only dispatches TQ3_0 with {F16, BF16, Q4_0, Q8_0, TQ3_0}.
+# Skip the 6 undispatched (TQ3_0, Q4_1/Q5_0/Q5_1) pairs so they are not compiled as dead code.
+TQ3_UNSUPPORTED_PARTNERS = {"GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1"}
+
 for type_k in TYPES_KV:
     for type_v in TYPES_KV:
+        if (type_k == "GGML_TYPE_TQ3_0" and type_v in TQ3_UNSUPPORTED_PARTNERS) or (
+            type_v == "GGML_TYPE_TQ3_0" and type_k in TQ3_UNSUPPORTED_PARTNERS
+        ):
+            continue
         with open(f"fattn-vec-instance-{get_short_name(type_k)}-{get_short_name(type_v)}.cu", "w") as f:
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 

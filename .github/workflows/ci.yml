@@ -3,6 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, closed]
   # Merge queue runs the full suite (--full) before anything lands on main.
   merge_group:
     types: [checks_requested]
@@ -21,18 +22,20 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded PR runs (opened/synchronize/reopened, attempt 1) so pushes
-# don't pile up on the same PR, while giving main pushes, merge_group, manual
-# dispatches, and reruns their own workflow group. Sharing one workflow group
-# across main pushes blocked hosted sccache-seeding builds for 8-24h whenever
-# lucebox3 had a queue backlog or went offline.
+# Cancel superseded or closed PR runs (opened/synchronize/reopened/closed,
+# attempt 1) so pushes and merges don't leave stale runs queued on self-hosted
+# GPU runners, while giving main pushes, merge_group, manual dispatches, and
+# reruns their own workflow group. Sharing one workflow group across main pushes
+# blocked hosted cache-seeding builds for 8-24h whenever lucebox3 had a queue
+# backlog or went offline.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action) && format('pr-latest-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && contains(fromJSON('["opened","synchronize","reopened","closed"]'), github.event.action) && format('pr-latest-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && contains(fromJSON('["opened","synchronize","reopened","closed"]'), github.event.action) }}
 
 jobs:
   plan:
     name: Plan CI jobs from changed files
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' }}
     # Narrow PR feedback to what the diff can affect (.github/ci/ci_plan.py).
     # Pushes to main, merge_group checks, manual dispatches, unknown paths,
     # and any planning failure fall back to running everything (`!= 'false'`).
@@ -81,7 +84,7 @@ jobs:
   uv-workspace:
     name: uv workspace (lock + sync + import smoke)
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.python != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.python != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -134,7 +137,7 @@ jobs:
   build:
     name: Build (cmake + C++ CPU unit tests)
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.cpp != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.cpp != 'false' }}
     # ubuntu-latest is Ubuntu 26.04, whose NVIDIA apt repository has no CUDA 12.8 packages.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -213,11 +216,14 @@ jobs:
 
       - name: Build luce (smoke + server)
         run: |
+          command -v ld.lld >/dev/null || sudo apt-get install -y --no-install-recommends lld
           ccache -z
           cd server
           gen=()
           command -v ninja >/dev/null && gen=(-G Ninja)
-          cmake -B build "${gen[@]}" \
+          ld_flags=()
+          command -v ld.lld >/dev/null && ld_flags=(-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld)
+          cmake -B build "${gen[@]}" "${ld_flags[@]}" \
             -DCMAKE_CUDA_ARCHITECTURES="86-real" \
             -DLUCE_ENABLE_BSA=OFF \
             -DLUCE_FA_ALL_QUANTS=OFF \
@@ -254,7 +260,7 @@ jobs:
     # builds run in parallel with C++ cmake and can be skipped when PRs don't
     # touch megakernel or Python workspace files.
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.megakernel != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.megakernel != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -535,7 +541,7 @@ jobs:
     # so busy boxes pause their listener between jobs and free boxes pick up work.
     # !cancelled() keeps a failed plan from skipping the job: it then runs.
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.gpu != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.gpu != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -995,7 +1001,7 @@ jobs:
   build-windows:
     name: Build Windows (MSVC + CUDA, library + server targets)
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -1123,7 +1129,7 @@ jobs:
     # Compile and link only: GitHub-hosted runners have no AMD GPU.
     name: Build Windows (ROCm HIP, server targets)
     needs: [plan]
-    if: ${{ !cancelled() && needs.plan.outputs.windows != 'false' }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' && needs.plan.outputs.windows != 'false' }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
