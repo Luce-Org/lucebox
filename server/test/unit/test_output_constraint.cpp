@@ -1553,3 +1553,21 @@ TEST_CASE(OutputConstraintFixture, multi_token_thinking_sequence_snapshot_and_re
     CHECK(!constraint.allows(S_PROSE));
     CHECK(constraint.allows(S_OBJ_OPEN));
 }
+
+TEST_CASE(OutputConstraintFixture, json_schema_date_format_rejects_impossible_dates) {
+    const auto schema = nlohmann::ordered_json::parse(R"({"type":"string","format":"date"})");
+    const auto grammar = json_schema_to_grammar(schema);
+    auto accepts = [&](const std::string & value) {
+        auto m = compile(grammar);
+        m->accept_bytes("\"" + value + "\"");
+        return !m->dead() && m->can_end();
+    };
+    CHECK(accepts("2024-02-29"));
+    CHECK(accepts("2000-02-29"));
+    CHECK(accepts("2026-04-30"));
+    CHECK(accepts("2026-01-31"));
+    CHECK(!accepts("1900-02-29"));
+    CHECK(!accepts("2026-02-29"));
+    CHECK(!accepts("2026-02-31"));
+    CHECK(!accepts("2026-04-31"));
+}
