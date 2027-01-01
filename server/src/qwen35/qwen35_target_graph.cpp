@@ -2404,7 +2404,9 @@ static ggml_tensor * build_single_layer(
     int                   q_tail_start = 0,
     ggml_tensor **        moe_selected_out = nullptr,
     ggml_tensor *         kv_write_rows = nullptr,
-    ggml_tensor *         parent_ids = nullptr)
+    ggml_tensor *         parent_ids = nullptr,
+    ggml_tensor *         causal_kv_start = nullptr,
+    int                   causal_win_len_padded = 0)
 {
     const int hidden = w.n_embd;
     const float eps   = w.rms_eps;
@@ -2434,7 +2436,10 @@ static ggml_tensor * build_single_layer(
                 attn_mask, kv_start, n_tokens,
                 cache.kv_k_type, cache.kv_v_type,
                 cache.kv_k_rotated, fa_window,
-                q_tail_capture, q_tail_start, kv_write_rows);
+                q_tail_capture, q_tail_start, kv_write_rows,
+                nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
+                nullptr, nullptr, 0, 0, 0, 0,
+                causal_kv_start, causal_win_len_padded);
     } else {
         int dn_idx = 0;
         for (int il = 0; il < layer_idx; il++) {
@@ -2883,12 +2888,15 @@ ggml_tensor * build_qwen35_layer(
     ggml_tensor *         q_tail_capture,
     int                   q_tail_start,
     ggml_tensor *         kv_write_rows,
-    ggml_tensor *         parent_ids)
+    ggml_tensor *         parent_ids,
+    ggml_tensor *         causal_kv_start,
+    int                   causal_win_len_padded)
 {
     return build_single_layer(ctx, gf, w, cache, layer_idx, inp, positions,
                               attn_mask, kv_start, n_tokens, capture, fa_window,
                               q_tail_capture, q_tail_start, nullptr,
-                              kv_write_rows, parent_ids);
+                              kv_write_rows, parent_ids,
+                              causal_kv_start, causal_win_len_padded);
 }
 
 ggml_tensor * build_qwen35_layer(

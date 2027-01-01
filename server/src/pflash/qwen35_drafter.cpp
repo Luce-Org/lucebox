@@ -21,6 +21,7 @@
 #include "anchor_params.h"
 #include "internal.h"
 #include "kv_quant.h"
+#include "qwen35/graph_builders.h"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -1210,6 +1211,10 @@ static std::vector<int32_t> strict_score_impl(
         return std::min(ubatch, (start < cut ? cut : S) - start);
     };
     const bool has_attn = w.full_attention_interval <= kQwen35HeadBlock;
+    const bool use_maskless = has_attn &&
+        qwen35_supports_maskless_causal(w.backend, w, cache, 0, false, false, false);
+    const int attn_kv_cap = (has_attn && !cache.attn_k.empty() && cache.attn_k[0])
+        ? (int)cache.attn_k[0]->ne[1] : 0;
     // One host buffer for every ubatch's graph metadata, instead of a fresh
     // allocation per ubatch.
     std::vector<uint8_t> graph_mem(16 * 1024 * 1024);
@@ -1232,10 +1237,18 @@ static std::vector<int32_t> strict_score_impl(
         ggml_set_input(inp);
         pos = nullptr;
         ggml_tensor * mask = nullptr;
+        ggml_tensor * causal_start = nullptr;
+        int causal_win_pad = 0;
         if (has_attn) {
             pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n);
             ggml_set_input(pos);
-            mask = build_qwen35_causal_mask(ctx, gf, start, n);
+            if (use_maskless && n >= 2) {
+                causal_start = ggml_view_1d(ctx, pos, 1, 0);
+                causal_win_pad = align_up_i(start + n, 256);
+                if (attn_kv_cap > 0) causal_win_pad = std::min(causal_win_pad, attn_kv_cap);
+            } else {
+                mask = build_qwen35_causal_mask(ctx, gf, start, n);
+            }
         }
         ggml_tensor * cur = inp;
         for (int il = 0; il < kQwen35HeadBlock; ++il) {
@@ -1243,7 +1256,9 @@ static std::vector<int32_t> strict_score_impl(
             cur = build_qwen35_layer(ctx, gf, w, cache, il, cur,
                                      is_attn ? pos : nullptr,
                                      is_attn ? mask : nullptr,
-                                     start, n, false, 0);
+                                     start, n, false, 0, nullptr, 0, nullptr, nullptr,
+                                     is_attn ? causal_start : nullptr,
+                                     is_attn ? causal_win_pad : 0);
         }
         ggml_tensor * dst = ggml_view_2d(ctx, act_in, hidden, n, act_in->nb[1],
                                          (size_t)(start - resume) * act_in->nb[1]);
@@ -1421,13 +1436,14 @@ static std::vector<int32_t> strict_score_impl(
             return fail("qwen35 probe buffer allocation failed");
         }
         const int n_key_chunks = (n_new + key_chunk - 1) / key_chunk;
+        const size_t key_graph_cap = std::max<size_t>(4096, (size_t)n_key_chunks * 64 + 256);
         ggml_init_params kip{};
         kip.mem_size = ggml_tensor_overhead() *
                            (size_t)(64 + (request_probe ? 48 : 32) * n_key_chunks) +
-                       ggml_graph_overhead_custom(4096, false) + 64 * 1024;
+                       ggml_graph_overhead_custom(key_graph_cap, false) + 64 * 1024;
         kip.no_alloc = true;
         ggml_context * kctx = ggml_init(kip);
-        ggml_cgraph * kgf = ggml_new_graph_custom(kctx, 4096, false);
+        ggml_cgraph * kgf = ggml_new_graph_custom(kctx, key_graph_cap, false);
         for (int b = 0; b < n_new; b += key_chunk) {
             const int n = std::min(key_chunk, n_new - b);
             ggml_tensor * x_c = ggml_view_2d(kctx, act_in, hidden, n, act_in->nb[1],
