@@ -16,6 +16,7 @@
 //
 // A real model is never loaded: only the header of the named GGUF file is parsed and only the leading experts of one
 // IQ3_S tensor are read (LUCE_TEST_IQ3S_EXPERTS, default 8, at most 32; LUCE_TEST_IQ3S_TENSOR picks the tensor).
+// If LUCE_TEST_IQ3S_GGUF is set, a missing or unreadable slice fails the test.
 // The Qwen3.8-Flash-Next IQ3_S release keeps gate/up expert weights in IQ3_S, [2560, 640, 512] per layer, which is
 // the shape the synthetic cases reproduce.
 //
@@ -37,15 +38,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <memory>
+#include <numeric>
+#include <utility>
 #include <random>
 #include <string>
 #include <vector>
 
 #if !defined(_WIN32)
-#include <fcntl.h>
 #include <spawn.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -184,20 +187,36 @@ std::vector<double> reference(const Weights & t, const Case & c) {
     return out;
 }
 
-Weights make_weights(const Case & c, uint32_t seed) {
+Weights make_inputs(const Case & c, uint32_t seed) {
     Weights t;
+    std::mt19937 rng(seed ^ 0x9e3779b9u);
+    if (c.op == Op::get_rows) {
+        std::uniform_int_distribution<int32_t> row(0, c.n - 1);
+        t.rows.resize(c.columns);
+        for (auto & r : t.rows) r = row(rng);
+        t.rows.front() = 0;
+        t.rows.back() = c.n - 1;
+    } else if (c.op == Op::mul_mat || c.op == Op::mul_mat_id) {
+        std::normal_distribution<float> gauss(0.0f, 1.0f);
+        t.x.resize((size_t) c.k * c.columns);
+        for (auto & v : t.x) v = gauss(rng) * 8.0f;
+    }
+    if (c.op == Op::mul_mat_id) {
+        std::vector<int32_t> experts(c.experts);
+        std::iota(experts.begin(), experts.end(), 0);
+        t.ids.reserve((size_t) c.used * c.columns);
+        for (int col = 0; col < c.columns; ++col) {
+            std::shuffle(experts.begin(), experts.end(), rng);
+            t.ids.insert(t.ids.end(), experts.begin(), experts.begin() + c.used);
+        }
+    }
+    return t;
+}
+
+Weights make_weights(const Case & c, uint32_t seed) {
+    Weights t = make_inputs(c, seed);
     const int experts = c.op == Op::mul_mat_id ? c.experts : 1;
     t.bytes = quantize_iq3_s(c.k, c.n, experts, seed);
-    std::mt19937 rng(seed ^ 0x9e3779b9u);
-    std::normal_distribution<float> gauss(0.0f, 1.0f);
-    t.x.assign((size_t) c.k * std::max(c.columns, 1), 0.0f);
-    for (auto & v : t.x) v = gauss(rng) * 8.0f;
-    const int pick_max = std::max(experts, 1);
-    std::uniform_int_distribution<int32_t> pick(0, pick_max - 1);
-    t.ids.resize((size_t) std::max(c.used, 1) * std::max(c.columns, 1));
-    for (auto & id : t.ids) id = pick(rng);
-    t.rows.resize(c.columns);
-    for (auto & r : t.rows) r = pick(rng) % c.n;
     return t;
 }
 
@@ -272,11 +291,9 @@ Run run_case(ggml_backend_t backend, const Case & c, const Weights & t, int reps
         return r;
     }
     ggml_backend_tensor_set(a, t.bytes.data(), 0, t.bytes.size());
-    if (c.op == Op::cpy_f32) {
-        ggml_backend_tensor_set(b, t.bytes.data(), 0, t.bytes.size());
-    } else if (c.op == Op::get_rows) {
+    if (c.op == Op::get_rows) {
         ggml_backend_tensor_set(b, t.rows.data(), 0, t.rows.size() * sizeof(int32_t));
-    } else {
+    } else if (c.op != Op::cpy_f32) {
         ggml_backend_tensor_set(b, t.x.data(), 0, t.x.size() * sizeof(float));
         if (ids != nullptr) ggml_backend_tensor_set(ids, t.ids.data(), 0, t.ids.size() * sizeof(int32_t));
     }
@@ -371,6 +388,10 @@ bool run_one(ggml_backend_t cpu, ggml_backend_t gpu, const Case & c, const Weigh
         std::fflush(stdout);
         return false;
     }
+    if (!c.gpu_supports) {
+        std::printf("%-10s %-14s FAIL expected GPU backend to decline the op\n", arm, c.name);
+        return false;
+    }
     if (!g.ok || !h.ok) {
         std::printf("%-10s %-14s FAIL %s\n", arm, c.name, g.ok ? h.err.c_str() : g.err.c_str());
         std::fflush(stdout);
@@ -405,73 +426,58 @@ struct Slice {
     std::vector<uint8_t> first;  // one [k, n] expert, for the row and copy cases
 };
 
-bool gguf_slice(Slice & s, std::string & err) {
-    const char * path = std::getenv("LUCE_TEST_IQ3S_GGUF");
-    if (path == nullptr || path[0] == '\0') {
-        err = "LUCE_TEST_IQ3S_GGUF is not set";
-        return false;
-    }
+bool gguf_slice(const char * path, Slice & s, std::string & err) {
     ggml_context * data_ctx = nullptr;
-    gguf_context * gg = gguf_init_from_file(path, {true, &data_ctx});
-    if (gg == nullptr || data_ctx == nullptr) {
+    const std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf(
+        gguf_init_from_file(path, {true, &data_ctx}), gguf_free);
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(data_ctx, ggml_free);
+    if (!gguf || !ctx) {
         err = "gguf_init_from_file failed for " + std::string(path);
         return false;
     }
     const char * want = std::getenv("LUCE_TEST_IQ3S_TENSOR");
+    const bool named = want && want[0];
+    const ggml_tensor * tensor = nullptr;
     int id = -1;
-    for (int i = 0; i < gguf_get_n_tensors(gg); ++i) {
-        if (gguf_get_tensor_type(gg, i) != GGML_TYPE_IQ3_S) continue;
-        const char * name = gguf_get_tensor_name(gg, i);
-        if (want != nullptr && want[0] != '\0') {
-            if (std::strcmp(name, want) == 0) { id = i; break; }
-            continue;
+    for (int i = 0; i < gguf_get_n_tensors(gguf.get()); ++i) {
+        if (gguf_get_tensor_type(gguf.get(), i) != GGML_TYPE_IQ3_S) continue;
+        const char * name = gguf_get_tensor_name(gguf.get(), i);
+        if (named && std::strcmp(name, want) != 0) continue;
+        const ggml_tensor * candidate = ggml_get_tensor(ctx.get(), name);
+        if (!candidate) continue;
+        const bool preferred = named || ggml_n_dims(candidate) == 3;
+        if (preferred || !tensor) {
+            id = i;
+            tensor = candidate;
         }
-        const ggml_tensor * t = ggml_get_tensor(data_ctx, name);
-        if (t != nullptr && ggml_n_dims(t) == 3) { id = i; break; }
-        if (id < 0) id = i;
+        if (preferred) break;
     }
-    if (id < 0) {
-        err = "no IQ3_S tensor in " + std::string(path);
-        gguf_free(gg);
-        ggml_free(data_ctx);
+    if (!tensor) {
+        err = named ? "no IQ3_S tensor named " + std::string(want) : "no IQ3_S tensor";
+        err += " in " + std::string(path);
         return false;
     }
-    const char * name = gguf_get_tensor_name(gg, id);
-    const ggml_tensor * t = ggml_get_tensor(data_ctx, name);
-    const int64_t ne00 = t->ne[0], ne01 = t->ne[1], ne02 = ggml_n_dims(t) >= 3 ? t->ne[2] : 1;
-    const int64_t expert_bytes = (int64_t) iq3_s_row_bytes((int) ne00) * ne01;
-    const int64_t nbytes = (int64_t) gguf_get_tensor_size(gg, id);
+    s.k = (int) tensor->ne[0];
+    s.n = (int) tensor->ne[1];
     int take = 8;
     if (const char * e = std::getenv("LUCE_TEST_IQ3S_EXPERTS")) take = std::atoi(e);
-    take = std::max(1, std::min(take, 32));
-    take = (int) std::min<int64_t>(take, ne02);
-    take = (int) std::min<int64_t>(take, nbytes / expert_bytes);
-
-    const int fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        s.bytes.resize((size_t) take * expert_bytes);
-        const off_t at = (off_t) (gguf_get_data_offset(gg) + gguf_get_tensor_offset(gg, id));
-        size_t got = 0;
-        while (got < s.bytes.size()) {
-            const ssize_t r = pread(fd, s.bytes.data() + got, s.bytes.size() - got, at + (off_t) got);
-            if (r <= 0) break;
-            got += (size_t) r;
-        }
-        close(fd);
-        if (got == s.bytes.size()) {
-            s.tensor = name;
-            s.k = (int) ne00;
-            s.n = (int) ne01;
-            s.experts = take;
-            s.first.assign(s.bytes.begin(), s.bytes.begin() + expert_bytes);
-        }
-    }
-    gguf_free(gg);
-    ggml_free(data_ctx);
-    if (s.tensor.empty()) {
-        err = "could not read the IQ3_S tensor bytes";
+    s.experts = (int) std::min<int64_t>(std::clamp(take, 1, 32), tensor->ne[2]);
+    const size_t expert_bytes = iq3_s_row_bytes(s.k) * s.n;
+    const size_t slice_bytes = expert_bytes * s.experts;
+    if (slice_bytes > gguf_get_tensor_size(gguf.get(), id)) {
+        err = "IQ3_S tensor is smaller than the requested slice";
         return false;
     }
+    const size_t offset = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id);
+    std::ifstream input(path, std::ios::binary);
+    s.bytes.resize(slice_bytes);
+    if (!input.seekg((std::streamoff) offset) ||
+            !input.read(reinterpret_cast<char *>(s.bytes.data()), (std::streamsize) slice_bytes)) {
+        err = "could not read the IQ3_S tensor bytes from " + std::string(path);
+        return false;
+    }
+    s.tensor = gguf_get_tensor_name(gguf.get(), id);
+    s.first.assign(s.bytes.begin(), s.bytes.begin() + expert_bytes);
     return true;
 }
 
@@ -560,14 +566,16 @@ int child_main(void) {
     ggml_backend_t gpu = ggml_backend_cuda_init(0);
     if (gpu == nullptr) return 2;
     Weights w = make_weights(kProbe, 0x1c93ed5u);
-    // Half the routes collide on four experts: the case the grouped kernel deduplicates.
+    // Half the routes use the same experts across tokens to exercise deduplication.
     std::mt19937 rng(0xabcd1234u);
-    std::uniform_int_distribution<int32_t> pick(0, kProbe.experts - 1);
+    const int shared = kProbe.used / 2;
+    std::vector<int32_t> others(kProbe.experts - shared);
+    std::iota(others.begin(), others.end(), shared);
     for (int tok = 0; tok < kProbe.columns; ++tok) {
-        for (int j = 0; j < kProbe.used; ++j) {
-            w.ids[(size_t) tok * kProbe.used + j] =
-                j < kProbe.used / 2 ? (int32_t) (tok % 4) : pick(rng);
-        }
+        auto first = w.ids.begin() + (size_t) tok * kProbe.used;
+        std::iota(first, first + shared, 0);
+        std::shuffle(others.begin(), others.end(), rng);
+        std::copy_n(others.begin(), kProbe.used - shared, first + shared);
     }
     const char * rep_env = std::getenv("LUCE_TEST_IQ3S_TIME");
     const Run r = run_case(gpu, kProbe, w, rep_env != nullptr ? std::atoi(rep_env) : 0);
@@ -630,21 +638,24 @@ int main(int argc, char ** argv) {
 
     Slice sl;
     std::string gguf_err;
-    if (!gguf_slice(sl, gguf_err)) {
-        std::printf("# real-weight cases skipped: %s\n", gguf_err.c_str());
+    const char * path = std::getenv("LUCE_TEST_IQ3S_GGUF");
+    if (!path || !path[0]) {
+        std::printf("# real-weight cases skipped: LUCE_TEST_IQ3S_GGUF is not set\n");
+    } else if (!gguf_slice(path, sl, gguf_err)) {
+        std::printf("# real-weight cases FAIL: %s\n", gguf_err.c_str());
+        ++cases;
+        ++failures;
     } else {
         std::printf("# gguf %s [%d, %d, %d], %d experts read (%zu bytes)\n", sl.tensor.c_str(), sl.k, sl.n,
                     sl.experts, sl.experts, sl.bytes.size());
         const Case mmid{Op::mul_mat_id, "gguf_routed", sl.k, sl.n, 4, sl.experts, std::min(10, sl.experts)};
         const Case rows{Op::get_rows, "gguf_rows", sl.k, sl.n, 32, 0, 0};
-        Weights a = make_weights(mmid, 0x77aa55bbU);
-        a.bytes = sl.bytes;
-        for (auto & id : a.ids) id %= sl.experts;
+        Weights a = make_inputs(mmid, 0x77aa55bbU);
+        a.bytes = std::move(sl.bytes);
         ++cases;
         if (!run_one(cpu, gpu, mmid, a, "gguf")) ++failures;
-        Weights b = make_weights(rows, 0x77aa55bbU);
-        b.bytes = sl.first;
-        for (auto & r : b.rows) r %= sl.n;
+        Weights b = make_inputs(rows, 0x77aa55bbU);
+        b.bytes = std::move(sl.first);
         ++cases;
         if (!run_one(cpu, gpu, rows, b, "gguf")) ++failures;
     }

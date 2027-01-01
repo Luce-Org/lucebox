@@ -1804,7 +1804,7 @@ if(LUCE_TESTS)
     # arms in children, because the grouped policy is cached per process), GET_ROWS over quantized rows and the
     # row dequant, each scored against an F64 reference over the same IQ3_S bytes. In the environment,
     # LUCE_TEST_IQ3S_GGUF names a GGUF that carries IQ3_S weights and adds an expert slice of that file - a few MB
-    # read with pread, never the whole model - and LUCE_TEST_IQ3S_TIME=<reps> times the grouped and ungrouped
+    # read from the file, never the whole model - and LUCE_TEST_IQ3S_TIME=<reps> times the grouped and ungrouped
     # routed-expert arms. CTest registration and the exit-77 skip come from _raw_unit_test_targets.
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_iq3_s_backends.cpp")
         luce_add_ggml_gpu_executable(test_iq3_s_backends test/unit/test_iq3_s_backends.cpp)
