@@ -354,6 +354,12 @@ struct ModelBackend {
     // restore point, so short messages would mean short, slow forwards.
     virtual int restore_point_spacing() const { return 0; }
 
+    // True when a capture should target the first spaced restore point
+    // past the restored prefix, chaining followups to the last boundary,
+    // so a prefill stop keeps the deepest landed checkpoint instead of
+    // nothing (single-step prefills land no capture until the last one).
+    virtual bool restore_point_first() const { return false; }
+
     // True when the backend ends a prompt forward at every restore point
     // (GenerateRequest::restore_points). A request then keeps its own last
     // boundary among them, where its snapshot goes, so a hit that skips the

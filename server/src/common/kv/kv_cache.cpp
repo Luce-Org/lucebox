@@ -256,7 +256,8 @@ void KvCache::admit(KvLease & lease, const std::vector<int32_t> & prompt,
             },
             reachable_from, checkpoints_.restore_point_spacing(), query.learned_cut,
             lease.using_restore ? lease.restore_kv.cache_slot() : -1,
-            /*boundaries=*/nullptr, /*credit_superseded=*/true, query.background);
+            /*boundaries=*/nullptr, /*credit_superseded=*/true, query.background,
+            checkpoints_.restore_point_first());
         lease.snap = Checkpoint::of_cache_slot(lease.snap_reservation.slot());
         lease.snap_cut = lease.snap_reservation.target_cut();
     };
@@ -593,7 +594,8 @@ KvCache::PlanStatus KvCache::plan(const KvPlanQuery & query, KvPlan & out) {
             [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
             /*reachable_from=*/0, checkpoints_.restore_point_spacing(), learned,
             restore_kv_slot, plan_boundaries,
-            /*credit_superseded=*/true, query.background);
+            /*credit_superseded=*/true, query.background,
+            checkpoints_.restore_point_first());
     };
     PrefixCache::InlineReservation capture =
         reserve_capture(query.forced_cut, query.learned_cut);
@@ -743,7 +745,8 @@ PrefixCaptureTxn KvCache::plan_followup_capture(
         [&engine](int target_cut) { return engine.estimate_bytes(target_cut); },
         /*reachable_from=*/0, checkpoints_.restore_point_spacing(),
         /*learned_cut=*/false, committed_slot, nullptr,
-        /*credit_superseded=*/true, background);
+        /*credit_superseded=*/true, background,
+        checkpoints_.restore_point_first());
     if (!capture.active() || capture.slot() == committed_slot ||
         capture.target_cut() <= committed_tokens) {
         capture.cancel();

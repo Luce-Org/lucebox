@@ -2611,6 +2611,27 @@ TEST_CASE(ServerUnitFixture, test_spaced_restore_points) {
     TEST_ASSERT(!none.active());
 }
 
+// first_point chains captures from the first spaced restore point, so a
+// prefill stop keeps the deepest landed checkpoint (nemochonk fix).
+TEST_CASE(ServerUnitFixture, test_prefix_cache_first_point_targets_first_spaced_point) {
+    const std::string path = write_deepseek_marker_tokenizer_fixture();
+    Tokenizer tokenizer;
+    TEST_ASSERT(tokenizer.load_from_gguf(path.c_str()));
+    PrefixCache cache(4, tokenizer);
+    const std::vector<int32_t> prompt = {1, 100, 3, 101, 4, 102, 3};
+    const std::vector<int> boundaries = find_all_boundaries(prompt, cache.chat_markers());
+    TEST_ASSERT(boundaries.size() >= 3);
+    auto first = cache.reserve_inline_snap(prompt, 0, false, 0, -1, {}, 0, 2, false, -1, nullptr, true, false, true);
+    TEST_ASSERT(first.active());
+    TEST_ASSERT(first.target_cut() == boundaries.front());
+    first.cancel();
+    auto next = cache.reserve_inline_snap(prompt, boundaries.front(), false, 0, -1, {}, 0, 2, false, -1, nullptr, true, false, true);
+    TEST_ASSERT(next.active());
+    TEST_ASSERT(next.target_cut() > boundaries.front());
+    next.cancel();
+    unlink(path.c_str());
+}
+
 // Concurrent requests each capture their own prefix at once: a capture in
 // flight holds its slot and bytes, and the same prefix is not captured twice.
 TEST_CASE(ServerUnitFixture, test_inline_captures_in_flight_hold_their_slots) {

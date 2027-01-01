@@ -20,6 +20,10 @@ int BackendCheckpoints::restore_point_spacing() const {
     return backend_.restore_point_spacing();
 }
 
+bool BackendCheckpoints::restore_point_first() const {
+    return backend_.restore_point_first();
+}
+
 bool BackendCheckpoints::prefill_cuts_at_restore_points() const {
     return backend_.prefill_cuts_at_restore_points();
 }

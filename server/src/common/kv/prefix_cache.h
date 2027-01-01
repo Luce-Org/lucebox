@@ -221,7 +221,8 @@ public:
         int restore_kv_slot = -1,
         const std::vector<int> * precomputed_boundaries = nullptr,
         bool credit_superseded = true,
-        bool background = false);
+        bool background = false,
+        bool first_point = false);
 
     // Commit an already-materialized snapshot without a reservation. Used by
     // cache import/bootstrap paths and tests.
