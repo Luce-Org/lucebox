@@ -38,6 +38,18 @@ TEST_CASE(KvflashPrefillReselectFixture, mode_four_is_retired_and_mode_five_acti
     CHECK(why.empty());
 }
 
+TEST_CASE(KvflashPrefillReselectFixture, halo_mode5_only_arms_with_coop_scores) {
+    CHECK(!kvflash_mode5_should_arm(0, false, true, true));
+    CHECK(!kvflash_mode5_should_arm(0, true, true, true));
+    CHECK(kvflash_mode5_should_arm(5, false, true, false));
+    CHECK(kvflash_mode5_should_arm(5, false, false, true));
+    CHECK(!kvflash_mode5_should_arm(5, false, false, false));
+    CHECK(kvflash_mode5_should_arm(5, true, true, false));
+    CHECK(kvflash_mode5_should_arm(5, true, true, true));
+    CHECK(!kvflash_mode5_should_arm(5, true, false, true));
+    CHECK(!kvflash_mode5_should_arm(5, true, false, false));
+}
+
 TEST_CASE(KvflashPrefillReselectFixture, recall_plan_keeps_features_for_one_device_and_drops_them_under_tp) {
     const KvflashFeatureAsk profile{4, 64};
     const KvflashFeaturePlan one = kvflash_recall_features(1, profile);   // TP = 1: everything stays on
