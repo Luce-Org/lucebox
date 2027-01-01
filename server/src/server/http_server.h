@@ -30,6 +30,7 @@
 #include "common/kv/prefix_cache.h"
 #include "common/kv/disk_prefix_cache.h"
 #include "common/kv/kv_cache.h"
+#include "pflash/pflash_chat_turn.h"
 #include "api_types.h"
 #include "placement/draft_residency.h"
 #include "placement/remote_draft_config.h"
@@ -532,54 +533,13 @@ PFlashTokenSpan pflash_decoded_text_span(
 // are searched in the decoded prompt text, so a drafter whose vocabulary
 // lacks the control tokens still maps correctly. Invalid when the prompt
 // carries no chat markers.
-struct PflashChatTurn {
-    int role_begin = -1;
-    int content_begin = -1;
-    int content_end = -1;
-    int turn_end = -1;
-    std::string role;       // "user", "assistant", "system", "tool", ...
-    bool headerless = false; // implicit turn with no opening role marker (Mistral 5 assistant)
-};
-
-struct PflashChatTurnSpan {
-    int role_begin = -1;
-    int content_begin = -1;
-    int content_end = -1;
-    int turn_end = -1;
-    int generation_begin = -1;
-    // Byte offset of the generation prompt start in the decoded prompt text,
-    // or npos when unset. Lets apply_unified_view resolve the target tail
-    // exactly even when a drafter merges "|><|" across "<|eot|><|start|>".
-    size_t generation_byte = std::string::npos;
-    bool later_turns = false;
-    // Every turn before the generation prompt, in order; ``query_turn``
-    // indexes the one above. Tool output wrapped in a user turn has role
-    // "tool".
-    std::vector<PflashChatTurn> turns;
-    int query_turn = -1;
-
-    bool valid() const {
-        return content_begin >= 0 && content_end > content_begin;
-    }
-    // The prompt ends at its last turn's closing marker with no generation
-    // prompt after it (Inkling 2), so ``generation_begin`` is the prompt end.
-    bool ends_at_closed_turn(int prompt_end) const {
-        return valid() && generation_begin == prompt_end && !turns.empty() &&
-               turns.back().turn_end == prompt_end && turns.back().content_end > 0 &&
-               turns.back().content_end < prompt_end;
-    }
-};
-
-PflashChatTurnSpan pflash_chat_query_turn(
-    const Tokenizer & marker_tokenizer,
-    const ChatMarkers & markers,
-    const Tokenizer & tokenizer,
-    const std::vector<int32_t> & prompt);
-
-// The tokens whose character extent [token_begin[t], token_begin[t+1]) overlaps [begin, end) (the last token ends
-// at ``text_size``); {0, 0} when the range is empty.
-PFlashTokenSpan pflash_char_span_tokens(
-    const std::vector<size_t> & token_begin, size_t text_size, size_t begin, size_t end);
+using luce::common::DecodedPrompt;
+using luce::common::decode_prompt_with_offsets;
+using luce::common::token_at_offset;
+using luce::common::PflashChatTurn;
+using luce::common::PflashChatTurnSpan;
+using luce::common::pflash_chat_query_turn;
+using luce::common::pflash_char_span_tokens;
 
 std::string pflash_token_fingerprint(
     const std::vector<int32_t> & ids);
@@ -764,6 +724,8 @@ struct ParsedRequest {
     // prompt the concurrent scheduler serves; -1: prompt_tokens is the
     // client's. usage.prompt_tokens reports it (usage_prompt_tokens).
     int                       client_prompt_tokens = -1;
+    // Chunk-64 PFlash v3 scores for served prompt_tokens (cooperative Mode 5).
+    std::vector<float>        pflash_chunk_scores;
 };
 
 // `ignore_eos: true` in the request body (an extension vLLM and llama.cpp also take): an end
@@ -1005,6 +967,8 @@ private:
         // else asks for one: a multi-turn PFlash view sets the start of its
         // generation prompt, where the next turn's prompt branches off.
         int snapshot_cut = -1;
+        // Chunk-64 PFlash v3 scores for served tokens (cooperative Mode 5).
+        std::vector<float> pflash_chunk_scores;
         // PFlash details for usage.timings.pflash (see build_timings_json).
         nlohmann::json pflash_stats;
         // Served from a unified view. A compressed one may still get a disk key (its served tokens):

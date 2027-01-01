@@ -1151,7 +1151,7 @@ bool KvSlotResidency::build_active_block_table(
     return true;
 }
 
-bool KvSlotResidency::truncate(int slot, int new_pos) {
+bool KvSlotResidency::truncate(int slot, int new_pos, bool truncate_pool) {
     if (slot < 0 || slot >= (int)slots_.size() || new_pos < 0) return false;
     SlotState & st = slots_[(size_t)slot];
     if (!st.active) return false;
@@ -1163,7 +1163,8 @@ bool KvSlotResidency::truncate(int slot, int new_pos) {
             return false;
         }
     }
-    if (pool_.truncate_logical_blocks(st.handle, (uint32_t)new_pos) != PagedKvStatus::Ok) {
+    if (truncate_pool &&
+        pool_.truncate_logical_blocks(st.handle, (uint32_t)new_pos) != PagedKvStatus::Ok) {
         return false;
     }
     const int keep_chunks = (new_pos + cfg_.chunk_tokens - 1) / cfg_.chunk_tokens;
