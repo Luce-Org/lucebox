@@ -339,6 +339,8 @@ static __device__ __forceinline__ void dequant_sb_row(
         dequantize_q6_K<float, float *>(row, ib, out, tid);
     } else if constexpr (qtype == GGML_TYPE_IQ4_XS) {
         dequantize_iq4_xs<float, float *>(row, ib, out, tid);
+    } else if constexpr (qtype == GGML_TYPE_IQ3_S) {
+        dequantize_iq3_s<float, float *>(row, ib, out, tid);
     }
 }
 
@@ -485,6 +487,12 @@ static void ggml_cuda_get_rows_switch_src0_type(
             break;
         case GGML_TYPE_IQ4_XS:
             get_rows_cuda_sb<GGML_TYPE_IQ4_XS, 32>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_IQ3_S:
+            // 32 threads per super-block, like every other i-quant: the
+            // device helper writes one QK_K block with tid 0..31.
+            get_rows_cuda_sb<GGML_TYPE_IQ3_S, 32>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         default:

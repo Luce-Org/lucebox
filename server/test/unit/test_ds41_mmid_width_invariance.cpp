@@ -333,8 +333,12 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        // qwen4exp routed experts (n_embd 2560, expert FFN 640)
-        const Case qwen4exp[] = {{GGML_TYPE_Q5_1, "qwen4exp_down", 640, 2560}, {GGML_TYPE_Q4_K, "qwen4exp_gate_up", 2560, 640}};
+        // qwen4exp routed experts (n_embd 2560, expert FFN 640). IQ3_S is the format the
+        // Qwen3.8-Flash-Next GSQ release keeps its gate/up experts in, so its routed products are part of the
+        // contract: 110-byte blocks, so MMVQ reads four IQ3_S blocks per warp (mmvq.cu).
+        const Case qwen4exp[] = {{GGML_TYPE_Q5_1, "qwen4exp_down", 640, 2560},
+                                 {GGML_TYPE_Q4_K, "qwen4exp_gate_up", 2560, 640},
+                                 {GGML_TYPE_IQ3_S, "qwen4exp_gate_up", 2560, 640}};
         for (const auto & c : qwen4exp) {
             std::mt19937 wrng(20260930u + unsigned(c.type) * 7919u + unsigned(c.k));
             CachedWeights cached;
@@ -351,10 +355,11 @@ int main(int argc, char ** argv) {
         // The split step's expert products (Qwen3.8-Flash on the Strix Halo, 10 routes a token): every verify width,
         // half the routes masked to the other device, gate/up fused with SwiGLU and the Q5_1 / Q8_0 down products.
         const Case qwen4exp_split[] = {{GGML_TYPE_Q4_K, "qwen4exp_gate_up", 2560, 640, 10},
+                                       {GGML_TYPE_IQ3_S, "qwen4exp_gate_up", 2560, 640, 10},
                                        {GGML_TYPE_Q5_1, "qwen4exp_down", 640, 2560, 10},
                                        {GGML_TYPE_Q8_0, "qwen4exp_down_q8", 640, 2560, 10}};
         for (const auto & c : qwen4exp_split) {
-            const bool glu = c.type == GGML_TYPE_Q4_K;
+            const bool glu = c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_IQ3_S;
             std::mt19937 wrng(20260930u + unsigned(c.type) * 7919u + unsigned(c.k));
             CachedWeights cached;
             cached.w.resize(ggml_row_size(c.type, c.k) * size_t(c.n) * experts);

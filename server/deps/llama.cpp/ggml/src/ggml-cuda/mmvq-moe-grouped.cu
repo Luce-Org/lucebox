@@ -1769,6 +1769,10 @@ bool ggml_cuda_mul_mat_vec_q_grouped_dispatch(
             mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_IQ4_NL>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
             return true;
+        case GGML_TYPE_IQ3_S:
+            mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_IQ3_S>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);
+            return true;
         case GGML_TYPE_MXFP4:
             mul_mat_vec_q_moe_grouped_launch<GGML_TYPE_MXFP4>(vx, vy, meta, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, max_groups, warp_size, stream);

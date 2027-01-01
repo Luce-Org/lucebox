@@ -12715,6 +12715,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_IQ4_XS:
                         return true;
+                    case GGML_TYPE_IQ3_S:
+                        // Dequantized row-wise by the super-block get_rows kernel,
+                        // which needs whole 256-value IQ3_S blocks.
+                        return op->src[0]->ne[0] % QK_K == 0;
                     default:
                         return false;
                 }

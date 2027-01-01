@@ -63,6 +63,7 @@ static std::pair<bool, int> mmid_grouped_types_env() {
     // bit3 = Q2_0_ROCMFP2/Q3_0_ROCMFPX, bit4 = ROCmFP4-fast,
     // bit5 = ROCmFP3 only, bit6 = Q5_0, bit7 = Q4_1/Q5_1,
     // bit8 = MXFP4 (bits 7-8 are not in the default CUDA mask).
+    // bit9 = IQ3_S (opt-in: not in the 7|64 default of either backend).
     // Q5_0 has additional architecture, batch and projection-shape guards
     // below. LUCE_MMID_GROUPED_TYPES is an explicit override; 0 disables all
     // grouped types, and 7 restores the CUDA policy without Q5_0.
@@ -79,6 +80,8 @@ static std::pair<bool, int> mmid_grouped_types_env() {
 static bool mmid_grouped_type_ok(ggml_type type) {
     const int mask = mmid_grouped_types_env().second;
     switch (type) {
+        case GGML_TYPE_IQ3_S:
+            return (mask & 512) != 0;
         case GGML_TYPE_Q5_0:
             return (mask & 64) != 0;
         case GGML_TYPE_Q4_1:

@@ -265,6 +265,23 @@ TEST_CASE(MoeHybridStorageFixture, expert_slot_stride_divides_every_shared_type)
     CHECK(stride - largest < (size_t) 2 * 2 * 3 * 7 * 7 * 11 * 37);  // < one lcm unit of slack
     for (size_t ts : sizes) CHECK(stride % ts == 0);
 
+    // The same gate pool with one IQ3_S layer in it. IQ3_S blocks are 110 = 2*5*11 bytes, which adds only the 5
+    // to the 2*3*7^2*11*37 = 119658 of the types above (the 11 is already there through IQ2_XXS), so the unit
+    // grows 5x to 598290 bytes and the stride rounds up to nine units. Exact division for every type, and the
+    // slack stays 6% of the expert: an IQ3_S layer costs slots in a shared pool, but does not break it.
+    std::vector<size_t> mixed;
+    size_t mixed_largest = 0;
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        mixed.push_back(ggml_type_size(t));
+        mixed_largest = std::max(mixed_largest, rows * blocks * ggml_type_size(t));
+    }
+    const size_t mixed_unit = (size_t) 2 * 3 * 7 * 7 * 11 * 37 * 5;  // lcm(66, 74, 98, 110)
+    const size_t mixed_stride = moe_expert_slot_stride(mixed_largest, mixed);
+    CHECK(mixed_stride >= mixed_largest);
+    CHECK(mixed_stride == 9 * mixed_unit);
+    for (size_t ts : mixed) CHECK(mixed_stride % ts == 0);
+    CHECK((mixed_stride - mixed_largest) * 10 < mixed_largest);  // under 10% of the expert
+
     // One type: the largest expert itself.
     const size_t q2 = 5120 * 9 * ggml_type_size(GGML_TYPE_Q2_K);
     CHECK(moe_expert_slot_stride(q2, {ggml_type_size(GGML_TYPE_Q2_K)}) == q2);

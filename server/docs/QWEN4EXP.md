@@ -171,6 +171,7 @@ per slot.
 | QSA at prefill and decode, keys pooled per 4-token block | done (exactly dense up to 2,051 tokens) |
 | Attention block ratios other than 4, contexts of 2^24 tokens or more | refused at load |
 | gfx1151 kernels: MMB bf16 and Q8_0 -> F16 WMMA GEMMs, fused HC / GDN / PLE, M-RoPE into the flash-attention layout | done |
+| IQ3_S routed experts (the GSQ-RCO `IQ3_S` release keeps the gate/up experts of blocks 17, 21, 25, 27, 28, 29, 35, 40, 44 and 45 in it, `[2560, 640, 512]` and 360 MB each; the other 38 layers keep theirs in IQ2_S, IQ3_XXS and IQ4_XS) | done: CPU and CUDA, measured on sm_75. MMVQ decode, MMQ and MML at verify and prefill widths, routed `MUL_MAT_ID`, and `GET_ROWS` over an IQ3_S row through the super-block dequant kernel - the two paths that used to fall back to a CPU copy of the expert bytes. Grouped `MUL_MAT_ID` is opt-in with `LUCE_MMID_GROUPED_TYPES=512` until it measures ahead of the plain MoE kernel. The same sources build for HIP, where IQ3_S already runs in MMVQ, MMQ and MMB; this change was measured on NVIDIA and the CPU only |
 | Chat template, reasoning effort, thinking budget, `preserve_thinking`, `sampling_no_thinking` | done |
 | Concurrent serving (`--max-concurrency 2..10`) | supported on one GPU and in split mode, exact independent slots with full or KVFlash-pooled per-slot caches (`--kvflash`, F16 or Q8_0 KV via `--kv-type`); MTP drafts for solo and (at 2..4 slots) batched verify; the prefix cache (with CoW KVFlash host snapshots) serves every slot; more than 10 is refused |
 | MTP speculative decoding | sidecar discovered automatically; adaptive k=1..7 by default (code 16K / 64K 32.4 / 28.2 tok/s, counting 43.5), output identical to MTP off; `--verify-width 1` disables, `2..8` selects fixed k=1..7; with adaptive MTP a round verifies prompt-lookup drafts instead when they are expected to commit more tokens per ms (code edits on R9700 + Strix Halo 66.1 -> 74.3 tok/s; `LUCE_QWEN4EXP_LOOKUP=0` turns it off) |
@@ -219,6 +220,12 @@ CONT fusion alias), `test_backend_plan` (default prefill chunk), `test_qwen4exp_
 `smoke_qwen4exp_forward` (split-prefill KLs and reference comparisons on a real
 GGUF; `--expert-gpu N` runs it in split mode). `smoke_qwen4exp_batched` also checks
 cancel/reset/reuse and slot isolation.
+
+`test_iq3_s_backends` checks the IQ3_S expert products on the CPU and the GPU
+against each other and against an F64 reference over the same bytes. With
+`LUCE_TEST_IQ3S_GGUF=MODEL.gguf` it also runs an expert slice of a shipped
+IQ3_S file (`LUCE_TEST_IQ3S_EXPERTS`, at most 32 experts of one tensor, a few
+MB): only the GGUF header and that slice are read, never the whole model.
 
 The smoke binary uses the same gfx1151 defaults as the server:
 
