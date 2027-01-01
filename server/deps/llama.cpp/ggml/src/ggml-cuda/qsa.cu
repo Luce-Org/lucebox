@@ -578,7 +578,7 @@ bool ggml_cuda_flash_attn_ext_qsa_supported(ggml_backend_cuda_context & ctx, con
     if (bias != 0 || softcap != 0 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
         dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
         q->ne[1] < 1 || q->ne[1] > INT_MAX || k->ne[1] < 1 || k->ne[1] > 262144 || k->ne[1] % 4 ||
-        k->ne[2] < 1 || (gqa != 8 && gqa != 12) || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] ||
+        k->ne[2] < 1 || (gqa != 8 && gqa != 12 && gqa != 16) || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] ||
         q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->nb[0] != 4 || k->nb[0] != 2 || v->nb[0] != 2 ||
         ids->nb[0] != 4 || ids->ne[1] < q->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->ne[0] < 1 || ids->ne[0] > 2560 ||
         ids->nb[1] % 4 || uintptr_t(ids->data) % 4 || q->nb[1] % 16 || q->nb[2] % 16 || uintptr_t(q->data) % 16 ||
@@ -649,8 +649,13 @@ static void qsa3_attn_dispatch(
     qsa3_layout layout{q1, q2, o1, o2, m1, nk, n_q, gqa, ggml_cuda_qsa3_union_cap(ns), scale, gate, g1, g2};
     if (gqa == 8) {
         qsa3_attn_kernel<GATED, 8><<<dim3(ngroups, n_kv_head), dim3(256), 0, stream>>>(q, pk, pv, mask, ublk, umask, ucount, out, layout);
-    } else {
+    } else if (gqa == 12) {
         qsa3_attn_kernel<GATED, 12><<<dim3(ngroups, n_kv_head), dim3(256), 0, stream>>>(q, pk, pv, mask, ublk, umask, ucount, out, layout);
+    } else if constexpr (!GATED) {
+        GGML_ASSERT(gqa == 16);
+        qsa3_attn_kernel<false, 16><<<dim3(ngroups, n_kv_head), dim3(256), 0, stream>>>(q, pk, pv, mask, ublk, umask, ucount, out, layout);
+    } else {
+        GGML_ABORT("unsupported grouped-query ratio for gated QSA");
     }
     CUDA_CHECK(cudaGetLastError());
 #endif
@@ -682,7 +687,8 @@ bool ggml_cuda_flash_attn_ext_qsa_gate_supported(ggml_backend_cuda_context & ctx
         !ggml_cuda_flash_attn_ext_qsa_supported(ctx, dst)) { return false; }
     const ggml_tensor * q = dst->src[0], * z = gated->src[2];
     // z: the [d, head, query] F32 view of the [q | gate] projection; 16-byte rows for the float4 gate loads.
-    return gated->type == GGML_TYPE_F16 && ggml_is_contiguous(gated) && gated->ne[0] == q->ne[0] * q->ne[2] &&
+    return q->ne[2] / dst->src[1]->ne[2] != 16 &&
+        gated->type == GGML_TYPE_F16 && ggml_is_contiguous(gated) && gated->ne[0] == q->ne[0] * q->ne[2] &&
         gated->ne[1] == q->ne[1] && z->type == GGML_TYPE_F32 && z->ne[0] == q->ne[0] && z->ne[1] == q->ne[2] &&
         z->ne[2] == q->ne[1] && z->ne[3] == 1 && z->nb[0] == sizeof(float) && z->nb[1] % 16 == 0 && z->nb[2] % 16 == 0 &&
         uintptr_t(z->data) % 16 == 0;

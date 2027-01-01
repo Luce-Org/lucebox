@@ -8,6 +8,7 @@
 #include "common/mmid_adaptive_k.h"
 #include "common/moe_router_graph.h"
 #include "common/platform_env.h"
+#include "common/qsa_packing.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -21,12 +22,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <unordered_set>
 
 namespace luce::common {
 
-size_t nemochonk_prefill_mem_budget_bytes() {
-    static const size_t budget = []() -> size_t {
+size_t nemochonk_prefill_mem_budget_bytes(bool strix_single_gpu, bool wide_prefill) {
+    static const std::optional<size_t> override_budget = []() -> std::optional<size_t> {
         const char * v = std::getenv("NEMOCHONK_PREFILL_MEM_MB");
         if (v && v[0]) {
             char * end = nullptr;
@@ -36,19 +38,18 @@ size_t nemochonk_prefill_mem_budget_bytes() {
                 if (mb == 0) return 0;
             }
         }
-        return (size_t) 96 << 20;
+        return std::nullopt;
     }();
-    return budget;
+    const size_t default_mib = wide_prefill ? 4096 : strix_single_gpu ? 384 : 96;
+    return override_budget.value_or(default_mib << 20);
 }
 
-int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad) {
+int nemochonk_prefill_chunk_for_pos(int pos0, int want, int max_ctx, int max_ctx_pad, size_t budget) {
     if (want <= 0) return 1;
-    const size_t budget = nemochonk_prefill_mem_budget_bytes();
     if (budget == 0) return want;
-    // Peak transient bytes per (KV position * token) in the sparse path:
-    //   F32 base mask 4 + F32 indexer scores 4 + F32 masked mask 4 +
-    //   F16 attention mask 2 + tiled top-k workspace ~3 = ~11-12; use 16 for
-    //   headroom (attention/moe activations, alignment, pool slack).
+    // Budget the per-query attention scratch at 16 bytes per KV position.
+    // The graph allocator reuses storage for scores, masks and top-k workspace
+    // where their lifetimes do not overlap.
     constexpr size_t bytes_per_kv_token = 16;
     const int ctx = max_ctx > 0 ? max_ctx : 8192;
     int64_t max_pad = max_ctx_pad > 0 ? (int64_t) max_ctx_pad
@@ -206,6 +207,7 @@ struct Builder {
     int batch_slots = 0;
     std::vector<ggml_tensor *> expert_nodes;
     bool verify = false;
+    bool strix = false;
 
     Builder(ggml_context * ctx, ggml_cgraph * graph, const NemoChonkWeights & weights,
             NemochonkCache & cache_in, int p0, int n_tokens, int mask_width)
@@ -213,7 +215,13 @@ struct Builder {
           kv_pad(mask_width) {}
 
     ggml_tensor * mm(ggml_tensor * weight, ggml_tensor * x) const {
-        return ggml_mul_mat(c, weight, x);
+        ggml_tensor * product = ggml_mul_mat(c, weight, x);
+        if (strix && (weight->type == GGML_TYPE_IQ3_S || weight->type == GGML_TYPE_IQ4_XS ||
+                      weight->type == GGML_TYPE_Q4_K)) {
+            // These dense projections spill VGPRs in the gfx1151 MMB kernels at prefill widths.
+            ggml_mul_mat_skip_mmb(product);
+        }
+        return product;
     }
 
     ggml_tensor * read_streams(ggml_tensor * streams, ggml_tensor * weight, ggml_tensor * norm) const {
@@ -574,6 +582,40 @@ struct Builder {
         return finish_moe(x, L, il, ml);
     }
 
+    ggml_tensor * select_indexer_rows(ggml_tensor * scores) const {
+        ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
+        if (strix && scores->ne[1] >= 128) {
+            // Attention and mask scatter consume only the set of row IDs.
+            ggml_set_op_params_i32(topk, 1, 1);
+        }
+        return topk;
+    }
+
+    ggml_tensor * attend_mqa(ggml_tensor * q3, ggml_tensor * k_cache, ggml_tensor * v_cache,
+                             ggml_tensor * base_mask, ggml_tensor * topk, int width) const {
+        const int D = w.n_embd_head_k;
+        ggml_tensor * keys = ggml_view_3d(c, k_cache, D, width, 1, k_cache->nb[1], k_cache->nb[2], 0);
+        ggml_tensor * values = ggml_view_3d(c, v_cache, D, width, 1, v_cache->nb[1], v_cache->nb[2], 0);
+        ggml_tensor * mask = topk ? ggml_ds4_indexer_mask(c, base_mask, topk, 0) : base_mask;
+        ggml_tensor * qfa = ggml_cont(c, ggml_permute(c, q3, 0, 2, 1, 3));
+        ggml_tensor * attn = ggml_flash_attn_ext(c, qfa, keys, values, ggml_cast(c, mask, GGML_TYPE_F16),
+            1.0f / std::sqrt((float) D), 0.0f, 0.0f);
+        if (strix && topk && D == 256 && width <= 262144 && width / 2 >= topk->ne[0] && topk->ne[0] <= 2560) {
+            const int64_t queries = q3->ne[2];
+            // Reuse the indexed HIP attention kernels for NemoChonk's DSA row IDs.
+            // The mask excludes invisible rows and also preserves the dense fallback.
+            if (queries <= NEMOCHONK_MTP_MAX_VERIFY && w.n_head <= 16) {
+                attn->src[5] = topk;
+            } else if (queries >= 128 && w.n_head == 16 && width >= 8192) {
+                attn->src[5] = topk;
+                attn->src[6] = qsa_pack_keys(c, keys);
+                attn->src[7] = qsa_pack_values(c, values);
+            }
+        }
+        ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+        return ggml_reshape_2d(c, attn, (int64_t) D * w.n_head, q3->ne[2]);
+    }
+
     ggml_tensor * build_mqa_buf(ggml_tensor * x, const NemoChonkLayer & L,
                                 ggml_tensor * k_cache, ggml_tensor * v_cache,
                                 ggml_tensor * idx_cache) {
@@ -643,15 +685,13 @@ struct Builder {
             ggml_build_forward_expand(gf, ggml_cpy(c, k_idx, idx_dst));
         }
 
-        ggml_tensor * mask_f16 = nullptr;
+        ggml_tensor * topk = nullptr;
         const int n_kv = pos0 + T;
         // Stable graphs (pos_idx != nullptr) are reused across all positions in
         // a kv_pad bucket, so size the indexer key view to kv_pad and gate
         // visibility via kq_mask_base instead of baking build-time pos0/n_kv.
         const int idx_rows = pos_idx ? kv_pad : n_kv;
-        if (idx_rows <= w.indexer_top_k) {
-            mask_f16 = ggml_cast(c, kq_mask_base, GGML_TYPE_F16);
-        } else {
+        if (idx_rows > w.indexer_top_k) {
             // Lightning indexer query and head weights.
             ggml_tensor * qn = ggml_norm(c, x, w.norm_eps);
             qn = ggml_mul(c, qn, L.indexer_q_norm);
@@ -670,21 +710,9 @@ struct Builder {
                     ? ggml_ds4_indexer_score_tokenwise(c, q_idx, hw, keys, kq_mask_base, 1)
                     : ggml_ds4_indexer_score_masked(c, q_idx, hw, keys, kq_mask_base, 0, 1))
                 : ggml_ds4_indexer_score(c, q_idx, hw, keys, pos0, 1);
-            ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
-            ggml_tensor * masked = ggml_ds4_indexer_mask(c, kq_mask_base, topk, 0);
-            mask_f16 = ggml_cast(c, masked, GGML_TYPE_F16);
+            topk = select_indexer_rows(scores);
         }
-
-        ggml_tensor * k_view = ggml_view_3d(c, k_cache, D, kv_pad, 1,
-            k_cache->nb[1], k_cache->nb[2], 0);
-        ggml_tensor * v_view = ggml_view_3d(c, v_cache, D, kv_pad, 1,
-            v_cache->nb[1], v_cache->nb[2], 0);
-        ggml_tensor * qfa = ggml_cont(c, ggml_permute(c, q3, 0, 2, 1, 3));  // [D, T, H, 1]
-        ggml_tensor * attn = ggml_flash_attn_ext(c, qfa, k_view, v_view, mask_f16,
-            1.0f / std::sqrt((float) D), 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
-        ggml_tensor * attn2d = ggml_reshape_2d(c, attn, (int64_t) D * H, T);
-        return mm(L.wo, attn2d);
+        return mm(L.wo, attend_mqa(q3, k_cache, v_cache, kq_mask_base, topk, kv_pad));
     }
 
     ggml_tensor * build_mqa(ggml_tensor * x, const NemoChonkLayer & L, int il) {
@@ -773,10 +801,8 @@ struct Builder {
             ggml_build_forward_expand(gf, ggml_set_rows(c, ca.v[il], v_s, pos_s));
             ggml_build_forward_expand(gf, ggml_set_rows(c, ca.indexer_k[il], ki_s, pos_s));
 
-            ggml_tensor * mask_f16 = nullptr;
-            if (kvp <= w.indexer_top_k) {
-                mask_f16 = ggml_cast(c, mask_s, GGML_TYPE_F16);
-            } else {
+            ggml_tensor * topk = nullptr;
+            if (kvp > w.indexer_top_k) {
                 ggml_tensor * q_idx_s = ggml_view_4d(c, q_idx_all, 128, w.indexer_n_head, R, 1,
                     q_idx_all->nb[1], q_idx_all->nb[2], q_idx_all->nb[3],
                     (size_t) col_off * q_idx_all->nb[2]);
@@ -787,17 +813,9 @@ struct Builder {
                 ggml_tensor * scores = verify
                     ? ggml_ds4_indexer_score_tokenwise(c, q_idx_s, hw_s, keys, mask_s, 1)
                     : ggml_ds4_indexer_score_masked(c, q_idx_s, hw_s, keys, mask_s, 0, 1);
-                ggml_tensor * topk = ggml_top_k(c, scores, w.indexer_top_k);
-                ggml_tensor * masked = ggml_ds4_indexer_mask(c, mask_s, topk, 0);
-                mask_f16 = ggml_cast(c, masked, GGML_TYPE_F16);
+                topk = select_indexer_rows(scores);
             }
-            ggml_tensor * k_view = ggml_view_3d(c, ca.k[il], D, kvp, 1, ca.k[il]->nb[1], ca.k[il]->nb[2], 0);
-            ggml_tensor * v_view = ggml_view_3d(c, ca.v[il], D, kvp, 1, ca.v[il]->nb[1], ca.v[il]->nb[2], 0);
-            ggml_tensor * qfa = ggml_cont(c, ggml_permute(c, q3_s, 0, 2, 1, 3));
-            ggml_tensor * attn = ggml_flash_attn_ext(c, qfa, k_view, v_view, mask_f16,
-                1.0f / std::sqrt((float) D), 0.0f, 0.0f);
-            ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
-            attn_parts.push_back(ggml_reshape_2d(c, attn, (int64_t) D * H, R));
+            attn_parts.push_back(attend_mqa(q3_s, ca.k[il], ca.v[il], mask_s, topk, kvp));
         }
 
         ggml_tensor * attn2d = concat_dim1(c, attn_parts);
@@ -920,6 +938,18 @@ struct Builder {
                 beta_raw = ggml_view_2d(c, proj, beta_rows, T, proj->nb[1],
                     (size_t) (qk_rows + wg_rows + alpha_rows) * 4);
             }
+        } else if (strix && w.ssm_d_conv == 4 && v <= 128) {
+            // Mixed-quant projections still use the fused convolution and output gate.
+            ggml_tensor * qp = mm(L.wq, x);
+            ggml_tensor * kp = mm(L.wk, x);
+            ggml_tensor * vp = mm(L.wv, x);
+            ggml_tensor * spec_conv = (verify && il < (int) cache.spec_conv.size())
+                ? cache.spec_conv[il] : nullptr;
+            mixed = ggml_nemo_gdn_conv_split(c, ggml_concat(c, qp, kp, 0), vp,
+                L.ssm_conv1d, cache.conv[il], h * d, h * d * r, h * v * r, spec_conv);
+            beta_raw = mm(L.ssm_beta, x);
+            alpha_raw = mm(L.ssm_alpha, x);
+            wg_proj = mm(L.wg, x);
         } else {
             ggml_tensor * qp = mm(L.wq, x);  // [h*d, T]
             ggml_tensor * kp = mm(L.wk, x);  // [h*d*r, T]
@@ -984,7 +1014,7 @@ struct Builder {
             }
         }
 
-        if (L.fused_gdn && wg_proj) {
+        if (wg_proj) {
             ggml_tensor * out = ggml_nemo_gdn_post(c, gdn, wg_proj, L.ssm_norm,
                 h, v, r, w.rms_eps);
             return mm(L.wo, out);
@@ -1254,6 +1284,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         }
 
         Builder b(ctx, gf, w, cache, pos0, n_tokens, kv_pad);
+        b.strix = ggml_backend_cuda_qwen4exp_supported(target_backend);
         b.kq_mask_base = kq_mask_base;
         b.pos_idx = pos_idx;
         b.verify = verify;
@@ -1516,11 +1547,20 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
     const size_t top_t_bytes = want_top_k ? (sizeof(int32_t) + sizeof(float)) * (size_t) top_k * logit_rows : 0;
     const size_t hidden_bytes = want_hidden ? sizeof(float) * (size_t) w.n_embd * (size_t) n_tokens : 0;
 
-    std::vector<float> mask((size_t) kv_pad * (size_t) n_tokens, -INFINITY);
-    for (int t = 0; t < n_tokens; ++t) {
-        const int visible = pos0 + t + 1;
-        float * row = mask.data() + (size_t) t * kv_pad;
-        for (int col = 0; col < visible; ++col) row[col] = 0.0f;
+    bool mask_on_device = false;
+#if defined(LUCE_BACKEND_HIP)
+    if (!stable && !expert_backend && ggml_backend_cuda_qwen4exp_supported(target_backend)) {
+        mask_on_device = ggml_backend_cuda_fill_causal_mask(target_backend, kq_mask_base, pos0);
+    }
+#endif
+    std::vector<float> mask;
+    if (!mask_on_device) {
+        mask.resize((size_t) kv_pad * n_tokens, -INFINITY);
+        for (int t = 0; t < n_tokens; ++t) {
+            const int visible = pos0 + t + 1;
+            float * row = mask.data() + (size_t) t * kv_pad;
+            std::fill_n(row, visible, 0.0f);
+        }
     }
     std::vector<int64_t> idx;
     if (pos_idx) {
@@ -1546,7 +1586,7 @@ bool nemochonk_graph_forward_ex(ggml_backend_t target_backend,
         if (pos_idx) cache.io_stage.set(target_backend, pos_idx, idx.data(), 0, pos_bytes);
     } else {
         ggml_backend_tensor_set(inp_embed, embed, 0, embed_bytes);
-        ggml_backend_tensor_set(kq_mask_base, mask.data(), 0, mask_bytes);
+        if (!mask_on_device) ggml_backend_tensor_set(kq_mask_base, mask.data(), 0, mask_bytes);
         if (pos_idx) ggml_backend_tensor_set(pos_idx, idx.data(), 0, pos_bytes);
     }
     const auto t_profile_upload = std::chrono::steady_clock::now();
@@ -2015,6 +2055,7 @@ bool nemochonk_graph_batch_run(ggml_backend_t target_backend,
         ggml_set_input(in_slot_ids);
 
         Builder b(ctx, gf, w, *caches[0], positions[0], T, ws.kv_pads[0]);
+        b.strix = ggml_backend_cuda_qwen4exp_supported(target_backend);
         b.kq_mask_base = in_mask_all;
         b.batch_caches = caches;
         b.batch_kv_pads = ws.kv_pads.data();

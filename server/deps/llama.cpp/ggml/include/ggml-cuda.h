@@ -267,6 +267,11 @@ GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
 // device current. Returns NULL for non-CUDA/HIP backends.
 GGML_BACKEND_API void * ggml_backend_cuda_enter_stream(ggml_backend_t backend);
 
+// Fill an allocated, contiguous F32 causal mask (KV rows by query rows)
+// on the backend's compute stream. Returns false for unsupported buffers.
+GGML_BACKEND_API bool ggml_backend_cuda_fill_causal_mask(
+    ggml_backend_t backend, struct ggml_tensor * mask, int64_t past);
+
 // Device ordinal the backend was created for, or -1 for non-CUDA/HIP backends.
 GGML_BACKEND_API int ggml_backend_cuda_get_device_id(ggml_backend_t backend);
 

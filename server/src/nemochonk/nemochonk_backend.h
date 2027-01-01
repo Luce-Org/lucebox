@@ -237,6 +237,7 @@ private:
     int                    n_slots_        = 1;
     int                    n_mtp_slots_    = 0;
     int                    chunk_          = 512;
+    size_t                 prefill_mem_budget_ = 0;
     int                    max_ctx_        = 0;
     size_t                 snapshot_bytes_ = 0;
     bool                   parked_         = false;

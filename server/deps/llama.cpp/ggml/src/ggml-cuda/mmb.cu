@@ -1281,6 +1281,7 @@ static bool mmb_general_fast_quant(const ggml_type t) {
 }
 
 bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_mul_mat_skips_mmb(dst)) return false;
     const bool q4x = mmb_enabled();
     const bool gen = !q4x && mmb_general_arch() && mmb_general_fast_quant(src0->type);
     if (!q4x && !gen) return false;

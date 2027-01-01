@@ -1800,6 +1800,17 @@ if(LUCE_TESTS)
             ggml-base)
         list(APPEND _raw_unit_test_targets test_mmq_streamk_iq4_xs)
     endif()
+    # IQ3_S on every backend: MUL_MAT at decode/verify/prefill widths, routed MUL_MAT_ID (grouped and ungrouped
+    # arms in children, because the grouped policy is cached per process), GET_ROWS over quantized rows and the
+    # row dequant, each scored against an F64 reference over the same IQ3_S bytes. In the environment,
+    # LUCE_TEST_IQ3S_GGUF names a GGUF that carries IQ3_S weights and adds an expert slice of that file - a few MB
+    # read from the file, never the whole model - and LUCE_TEST_IQ3S_TIME=<reps> times the grouped and ungrouped
+    # routed-expert arms. CTest registration and the exit-77 skip come from _raw_unit_test_targets.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_iq3_s_backends.cpp")
+        luce_add_ggml_gpu_executable(test_iq3_s_backends test/unit/test_iq3_s_backends.cpp)
+        target_link_libraries(test_iq3_s_backends PRIVATE ggml-cpu)
+        list(APPEND _raw_unit_test_targets test_iq3_s_backends)
+    endif()
     if(LUCE_GPU_BACKEND STREQUAL "cuda" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/unit/test_turbo_wht_warp.cu")
         add_executable(test_turbo_wht_warp test/unit/test_turbo_wht_warp.cu)
         set_target_properties(test_turbo_wht_warp PROPERTIES CUDA_ARCHITECTURES "${_luce_archs}")

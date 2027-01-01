@@ -5399,6 +5399,35 @@ static void ggml_cuda_op_nemo_gdn_conv(ggml_backend_cuda_context & ctx, ggml_ten
         T, channels, qk_rows, total_rows, v_stride);
 }
 
+template <bool WAVE>
+static __device__ __forceinline__ float nemo_gdn_norm_sum(const float * row, int d, int lane, float * sm) {
+    if constexpr (WAVE) {
+        // Fold offsets 64 and 32 from the block reduction before shuffling.
+        const float x0 = row[lane], x1 = row[lane + 32];
+        const float x2 = row[lane + 64], x3 = row[lane + 96];
+        float sum = __fadd_rn(__fadd_rn(__fmul_rn(x0, x0), __fmul_rn(x2, x2)),
+                              __fadd_rn(__fmul_rn(x1, x1), __fmul_rn(x3, x3)));
+        for (int off = 16; off > 0; off /= 2) sum += __shfl_xor(sum, off, 32);
+        return sum;
+    } else {
+        float sum = 0.0f;
+        for (int i = lane; i < d; i += 128) {
+            const float x = row[i];
+            sum += x * x;
+        }
+        sm[lane] = sum;
+        __syncthreads();
+        for (int off = 64; off > 0; off /= 2) {
+            if (lane < off) sm[lane] += sm[lane + off];
+            __syncthreads();
+        }
+        sum = sm[0];
+        __syncthreads();
+        return sum;
+    }
+}
+
+template <bool WAVE>
 static __global__ void nemo_gdn_prep_kernel(
         const float * __restrict__ mixed,
         const float * __restrict__ beta_raw,
@@ -5406,11 +5435,15 @@ static __global__ void nemo_gdn_prep_kernel(
         const float * __restrict__ dt,
         const float * __restrict__ ssm_a,
         float * __restrict__ out,
-        const int T, const int h, const int d, const int v, const int r,
+        const int T, const int h, const int state_width, const int v, const int r,
         const float decay_min, const int bstride, const int astride) {
-    const int t = blockIdx.x;
-    const int head = blockIdx.y;
-    const int tid = threadIdx.x;
+    constexpr int lanes = WAVE ? 32 : 128;
+    const int d = WAVE ? 128 : state_width;
+    const int tid = threadIdx.x % lanes;
+    const int pair = 4 * (int) blockIdx.x + (int) threadIdx.x / 32;
+    const int t = WAVE ? pair / h : (int) blockIdx.x;
+    const int head = WAVE ? pair % h : (int) blockIdx.y;
+    if (t >= T) return;
     const int channels = h * (d + r * (d + v));
     const float * mrow = mixed + (size_t) t * channels;
     const int64_t rsz = (int64_t) d * h * T * r;
@@ -5423,19 +5456,8 @@ static __global__ void nemo_gdn_prep_kernel(
     const float eps = 1e-6f / (float) d;
     const float inv_sqrt_d = rsqrtf((float) d);
     // q: one vector per (token, head), written at the last householder step.
-    float sq = 0.0f;
-    for (int di = tid; di < d; di += blockDim.x) {
-        const float x = mrow[head * d + di];
-        sq += x * x;
-    }
-    sm[tid] = sq;
-    __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) sm[tid] += sm[tid + s];
-        __syncthreads();
-    }
-    const float qscale = rsqrtf(sm[0] / (float) d + eps) * inv_sqrt_d;
-    __syncthreads();
+    const float qsum = nemo_gdn_norm_sum<WAVE>(mrow + head * d, d, tid, sm);
+    const float qscale = rsqrtf(qsum / (float) d + eps) * inv_sqrt_d;
     // gates: one alpha per (token, head), zero-padded to r steps (value at step 0).
     const float araw = alpha_raw[(size_t) head + (size_t) astride * t] + dt[head];
     // Same stable softplus as ggml/vLLM: linear above 20 avoids exp overflow.
@@ -5447,27 +5469,17 @@ static __global__ void nemo_gdn_prep_kernel(
     for (int s = 0; s < r; ++s) {
         const int64_t t2 = (int64_t) s + (int64_t) r * t;
         // q4: zeros for s < r-1, q_norm at s == r-1.
-        for (int di = tid; di < d; di += blockDim.x) {
+        for (int di = tid; di < d; di += lanes) {
             const float qv = (s == r - 1) ? mrow[head * d + di] * qscale : 0.0f;
             out[q_off + di + (size_t) d * (head + (size_t) h * t2)] = qv;
         }
         // k: normalized every step.
-        float ksum = 0.0f;
         const int kbase = h * d + d * (head + h * s);
-        for (int di = tid; di < d; di += blockDim.x) {
-            const float x = mrow[kbase + di];
-            ksum += x * x;
-        }
-        sm[tid] = ksum;
-        __syncthreads();
-        for (int ss = blockDim.x >> 1; ss > 0; ss >>= 1) {
-            if (tid < ss) sm[tid] += sm[tid + ss];
-            __syncthreads();
-        }
-        const float kscale = rsqrtf(sm[0] / (float) d + eps) * inv_sqrt_d;
+        const float ksum = nemo_gdn_norm_sum<WAVE>(mrow + kbase, d, tid, sm);
+        const float kscale = rsqrtf(ksum / (float) d + eps) * inv_sqrt_d;
         // v: raw values padded to width d.
         const int vbase = h * d * (1 + r) + v * (head + h * s);
-        for (int di = tid; di < d; di += blockDim.x) {
+        for (int di = tid; di < d; di += lanes) {
             const float kv = mrow[kbase + di] * kscale;
             out[k_off + di + (size_t) d * (head + (size_t) h * t2)] = kv;
             const float vv = di < v ? mrow[vbase + di] : 0.0f;
@@ -5479,7 +5491,6 @@ static __global__ void nemo_gdn_prep_kernel(
             const float braw = beta_raw[(size_t) brow + (size_t) bstride * t];
             out[b_off + head + (size_t) h * t2] = 1.0f / (1.0f + expf(-braw));
         }
-        __syncthreads();
     }
 }
 static void ggml_cuda_op_nemo_gdn_prep(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -5491,16 +5502,25 @@ static void ggml_cuda_op_nemo_gdn_prep(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(h > 0 && d > 0 && d <= 128 && v > 0 && v <= d && r > 0);
     const ggml_tensor * mixed = dst->src[0];
     const int T = (int) mixed->ne[1];
-    dim3 grid(T, h);
     const int bstride = (int) (dst->src[1]->nb[1] / sizeof(float));
     const int astride = (int) (dst->src[2]->nb[1] / sizeof(float));
-    nemo_gdn_prep_kernel<<<grid, 128, 0, ctx.stream()>>>(
-        (const float *) mixed->data,
-        (const float *) dst->src[1]->data,
-        (const float *) dst->src[2]->data,
-        (const float *) dst->src[3]->data,
-        (const float *) dst->src[4]->data,
-        (float *) dst->data, T, h, d, v, r, decay_min, bstride, astride);
+    const auto * src = (const float *) mixed->data;
+    const auto * beta = (const float *) dst->src[1]->data;
+    const auto * alpha = (const float *) dst->src[2]->data;
+    const auto * dt = (const float *) dst->src[3]->data;
+    const auto * ssm_a = (const float *) dst->src[4]->data;
+    auto * out = (float *) dst->data;
+#if defined(GGML_USE_HIP)
+    if (d == 128 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+        const dim3 grid((T * h + 3) / 4);
+        nemo_gdn_prep_kernel<true><<<grid, 128, 0, ctx.stream()>>>(
+            src, beta, alpha, dt, ssm_a, out, T, h, d, v, r, decay_min, bstride, astride);
+        return;
+    }
+#endif
+    const dim3 grid(T, h);
+    nemo_gdn_prep_kernel<false><<<grid, 128, 0, ctx.stream()>>>(
+        src, beta, alpha, dt, ssm_a, out, T, h, d, v, r, decay_min, bstride, astride);
 }
 
 static __global__ void nemo_hc_read_kernel(
@@ -12160,6 +12180,39 @@ void * ggml_backend_cuda_enter_stream(ggml_backend_t backend) {
     return (void *) ggml_cuda_enter_stream((ggml_backend_cuda_context *) backend->context);
 }
 
+static __global__ void ggml_cuda_fill_causal_mask_kernel(
+        float * mask, const int64_t n_kv, const int64_t past) {
+    const int64_t query = blockIdx.x;
+    const int64_t visible = past + query + 1;
+    const int64_t tile = (int64_t) blockIdx.y * blockDim.x * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t key = tile + i * blockDim.x + threadIdx.x;
+        if (key < n_kv) {
+            mask[query * n_kv + key] = key < visible ? 0.0f : -INFINITY;
+        }
+    }
+}
+
+bool ggml_backend_cuda_fill_causal_mask(ggml_backend_t backend, ggml_tensor * mask, int64_t past) {
+    if (!ggml_backend_is_cuda(backend) || !mask || !mask->data || !mask->buffer ||
+        mask->type != GGML_TYPE_F32 || ggml_is_empty(mask) || !ggml_is_contiguous(mask) ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || past < 0 ||
+        past > mask->ne[0] - mask->ne[1] || mask->ne[1] > INT_MAX ||
+        mask->ne[0] > 65535 * 1024) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (mask->buffer->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    const dim3 grid(mask->ne[1], (mask->ne[0] + 1023) / 1024);
+    ggml_cuda_fill_causal_mask_kernel<<<grid, 256, 0, ggml_cuda_enter_stream(ctx)>>>(
+        static_cast<float *>(mask->data), mask->ne[0], past);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 int ggml_backend_cuda_get_device_id(ggml_backend_t backend) {
     if (!ggml_backend_is_cuda(backend)) {
         return -1;
@@ -12715,6 +12768,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q6_K:
                     case GGML_TYPE_IQ4_XS:
                         return true;
+                    case GGML_TYPE_IQ3_S:
+                        // Dequantized row-wise by the super-block get_rows kernel,
+                        // which needs whole 256-value IQ3_S blocks.
+                        return op->src[0]->ne[0] % QK_K == 0;
                     default:
                         return false;
                 }

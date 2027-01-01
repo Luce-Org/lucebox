@@ -44,3 +44,33 @@ per backend context that uses it, released when the context is destroyed.
 
 Rebuild ggml-base, the backends and their consumers together; do not mix older
 shared libraries with this header.
+
+## Hub-local IQ3_S GPU paths
+
+IQ3_S arrives as routed-expert weights (the Qwen3.8-Flash-Next GSQ-RCO
+`IQ3_S` releases keep the gate/up experts of ten layers in it, `[2560, 640,
+512]`), and the type already had CPU, MMVQ and MMQ kernels upstream plus its
+place in the hub's MMB and MMQ tile-twin lists. Two GPU paths were missing it:
+
+- `ggml-cuda/getrows.cu`: `GET_ROWS` over an IQ3_S row now runs the
+  super-block dequant kernel (`dequant_sb_row` and `get_rows_cuda_sb`), the
+  same one Q4_K and IQ4_XS experts use; before it, the scheduler kept such a
+  node on the CPU and copied the expert bytes across PCIe. `ggml-cuda.cu` admits the op when
+  `ne00 % QK_K == 0`, which is what the kernel asserts.
+- `ggml-cuda/mmvq.cu` and `mmvq-moe-grouped.cu`: the grouped `MUL_MAT_ID`
+  kernel serves IQ3_S experts when bit 9 (`512`) is set in
+  `LUCE_MMID_GROUPED_TYPES`. The default type mask does
+  not include it, so grouped IQ3_S decode stays opt-in until it measures ahead
+  of the plain MoE kernel on a shipped GPU (the bit is exact against it,
+  measured on a contended card, which is not a qualification).
+
+Still refused, as upstream: `CPY` into an IQ3_S tensor and `SET_ROWS` on one
+(the type has no `from_float`), and a `CPY` from IQ3_S into F32, which the CUDA
+conversion kernels do not implement for IQ types, so a dequant copy runs on the
+CPU. The 128x128 big-tile MMQ instances of `mmq_big.h` are not instantiated for
+IQ3_S: that shape is an RDNA dispatch option, and IQ3_S has no measurement
+there. Both edits are in the sources the HIP build compiles, and IQ3_S was
+already in the MMVQ/MMQ/MMB tables AMD runs; the measurements behind this
+change are on NVIDIA sm_75 and the CPU. `test_iq3_s_backends` covers the CPU
+and CUDA products of IQ3_S weights at decode, verify and prefill widths, routed
+and dense, plus that decline.

@@ -7,6 +7,8 @@
 #include "ggml-cuda.h"
 #endif
 #include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -250,6 +252,50 @@ static bool check_runtime_topk_rows(ggml_backend_t be) {
     return ok;
 }
 
+#ifndef QSA_IDS_CPU_ONLY
+static bool check_dsa_topk_membership(ggml_backend_t gpu) {
+    constexpr int k = 2048, n_patterns = 5;
+    for (const int width : {8195, 49025, 65536}) {
+        ggml_context * c = ggml_init({2 * 1024 * 1024, nullptr, true});
+        ggml_tensor * scores = ggml_new_tensor_2d(c, GGML_TYPE_F32, width, n_patterns);
+        ggml_tensor * selected = ggml_top_k(c, scores, k);
+        selected->op_params[1] = 1; // DSA consumes unordered IDs.
+        ggml_cgraph * graph = ggml_new_graph(c);
+        ggml_build_forward_expand(graph, selected);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, gpu);
+        if (!buf) { ggml_free(c); return false; }
+        std::vector<float> data((size_t) width * n_patterns);
+        for (int i = 0; i < width; ++i) {
+            data[i] = -INFINITY;
+            data[width + i] = i % 2 == 0 ? 0.0f : -0.0f;
+            data[2 * width + i] = i < 800 ? float(i) : -INFINITY;
+            data[3 * width + i] = float((i * 37) % 11 - 5);
+            data[4 * width + i] = float((i * 5171) % 65537 - 32768);
+        }
+        ggml_backend_tensor_set(scores, data.data(), 0, ggml_nbytes(scores));
+        bool ok = ggml_backend_graph_compute(gpu, graph) == GGML_STATUS_SUCCESS;
+        std::vector<int32_t> actual(k), expected(width);
+        for (int row = 0; ok && row < n_patterns; ++row) {
+            const float * values = data.data() + (size_t) row * width;
+            std::iota(expected.begin(), expected.end(), 0);
+            std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) {
+                return values[a] > values[b];
+            });
+            std::sort(expected.begin(), expected.begin() + k);
+            ggml_backend_tensor_get(selected, actual.data(), row * selected->nb[1], selected->nb[1]);
+            std::sort(actual.begin(), actual.end());
+            ok = std::equal(actual.begin(), actual.end(), expected.begin());
+        }
+        ggml_backend_cuda_graph_invalidate_range(gpu, ggml_get_mem_buffer(c), ggml_get_mem_size(c));
+        ggml_backend_buffer_free(buf);
+        ggml_free(c);
+        std::printf("DSA top-k membership width=%d %s\n", width, ok ? "PASS" : "FAIL");
+        if (!ok) return false;
+    }
+    return true;
+}
+#endif
+
 int main(int argc, char ** argv) {
     const bool cpu_only = argc == 2 && std::strcmp(argv[1], "--cpu") == 0;
     ggml_backend_t gpu = nullptr;
@@ -262,6 +308,11 @@ int main(int argc, char ** argv) {
     ggml_backend_cpu_set_n_threads(cpu, 4);
     bool ok = check_runtime_topk(gpu ? gpu : cpu);
     ok = check_runtime_topk_rows(gpu ? gpu : cpu) && ok;
+#ifndef QSA_IDS_CPU_ONLY
+    if (gpu && ggml_backend_cuda_qwen4exp_supported(gpu)) {
+        ok = check_dsa_topk_membership(gpu) && ok;
+    }
+#endif
     int cases = 0;
     // Every tail residue, the dense/QSA transition, and context/block boundaries.
     for (int T : {1, 2, 8, 129}) {

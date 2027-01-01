@@ -1634,6 +1634,123 @@ bool ggml_cuda_top_k_qsa_supported(const ggml_tensor * op) {
 #endif
 }
 
+#ifdef GGML_CUDA_USE_HIPCUB
+static __device__ __forceinline__ uint32_t top_k_ordered_key(float value) {
+    uint32_t bits = __float_as_uint(value);
+    if ((bits << 1) == 0) {
+        bits = 0;  // +0 and -0 tie, matching hipCUB.
+    }
+    return bits ^ ((bits >> 31) ? UINT32_MAX : 0x80000000u);
+}
+
+// Exact top-k membership without sorting the winning scores. The last radix
+// pass leaves the rank of the threshold within its ties.
+static __global__ void top_k_radix_select(
+        const float * scores, int * indices, const int n, const int k) {
+    constexpr int threads = 256;
+    constexpr int buckets = 2048;
+    constexpr int per_thread = buckets / threads;
+    using Scan = hipcub::BlockScan<int, threads>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned histogram[buckets];
+    __shared__ uint32_t threshold;
+    __shared__ int ties;
+    __shared__ int ties_per_wave[threads / 32];
+
+    const int tid = threadIdx.x;
+    const int lane = tid % 32, wave = tid / 32;
+    scores += (size_t) blockIdx.x * n;
+    indices += (size_t) blockIdx.x * k;
+
+    if (tid == 0) {
+        threshold = 0;
+        ties = k;
+    }
+    __syncthreads();
+    uint32_t prefix_mask = 0;
+#pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const uint32_t prefix = threshold;
+        const uint32_t digit_mask = pass == 2 ? 1023u : 2047u;
+        for (int i = tid; i < buckets; i += threads) {
+            histogram[i] = 0;
+        }
+        __syncthreads();
+        for (int i = tid; i < n; i += threads) {
+            const uint32_t key = top_k_ordered_key(scores[i]);
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&histogram[(key >> shift) & digit_mask], 1u);
+            }
+        }
+        __syncthreads();
+        const int hi = buckets - 1 - tid * per_thread;
+        int local = 0;
+        for (int i = 0; i < per_thread; ++i) {
+            local += histogram[hi - i];
+        }
+        int preceding = 0;
+        Scan(scan).ExclusiveSum(local, preceding);
+        const int rank = ties;
+        __syncthreads();
+        for (int i = 0; i < per_thread; ++i) {
+            const int count = histogram[hi - i];
+            if (preceding < rank && rank <= preceding + count) {
+                threshold = prefix | ((uint32_t) (hi - i) << shift);
+                ties = rank - preceding;
+            }
+            preceding += count;
+        }
+        __syncthreads();
+        prefix_mask = UINT32_MAX << shift;
+    }
+
+    // Give each wave a contiguous key range so the last threshold ties can
+    // be picked in input order without sorting the selected indices.
+    const int tiles_per_wave = (n + threads - 1) / threads;
+    const int first = tiles_per_wave * 32 * wave;
+    const int end = min(first + tiles_per_wave * 32, n);
+    const uint32_t cut = threshold;
+    int greater = 0, equal = 0;
+    for (int i = first + lane; i < end; i += 32) {
+        const uint32_t key = top_k_ordered_key(scores[i]);
+        greater += key > cut;
+        equal += key == cut;
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+        equal += __shfl_xor(equal, offset, 32);
+    }
+    if (lane == 0) {
+        ties_per_wave[wave] = equal;
+    }
+    int out = 0;
+    Scan(scan).ExclusiveSum(greater, out);
+    __syncthreads();
+
+    int preceding_ties = 0;
+    for (int w = 0; w < wave; ++w) {
+        preceding_ties += ties_per_wave[w];
+    }
+    const int needed_ties = ties;
+    for (int base = first; base < end; base += 32) {
+        const int i = base + lane;
+        const uint32_t key = i < end ? top_k_ordered_key(scores[i]) : 0u;
+        if (i < end && key > cut) {
+            indices[out++] = i;
+        }
+        const bool same = i < end && key == cut;
+        const uint32_t tied = (uint32_t) __ballot(same);
+        if (same) {
+            const int rank = preceding_ties + __popc(tied & ((1u << lane) - 1u));
+            if (rank < needed_ties) {
+                indices[k - needed_ties + rank] = i;
+            }
+        }
+        preceding_ties += __popc(tied);
+    }
+}
+#endif
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -1714,6 +1831,15 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    ncols = src0->ne[0];
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
+#ifdef GGML_CUDA_USE_HIPCUB
+    // op_params[1] permits unordered IDs for consumers such as NemoChonk DSA.
+    if (ggml_get_op_params_i32(dst, 1) == 1 && ncols >= 8192 && ncols <= 65536 && k == 2048 &&
+        ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+        top_k_radix_select<<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     ggml_cuda_pool & pool  = ctx.pool();
 #ifdef CUB_TOP_K_AVAILABLE
     // TODO: Switch to `DeviceSegmentedTopK` for multi-row TopK once implemented

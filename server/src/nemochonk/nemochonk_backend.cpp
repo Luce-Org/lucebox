@@ -220,18 +220,6 @@ bool NemochonkBackend::init() {
     max_ctx_ = cache_.max_ctx;
     snapshot_bytes_ = nemochonk_snapshot_bytes_estimate(cache_, 1);
     has_expert_tier_ = (expert_backend_ != nullptr && w_.expert_buf != nullptr && w_.kept_target_plan.valid);
-    chunk_ = cfg_.chunk > 0
-        ? cfg_.chunk
-        : nemochonk_prefill_chunk_for_pos(
-              0, std::min(cache_.max_ctx, 4096), cache_.max_ctx, cache_.max_ctx_pad);
-    if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {
-        if (v[0]) {
-            const int ov = std::atoi(v);
-            if (ov > 0) chunk_ = ov;
-        }
-    }
-    chunk_ = std::max(1, std::min(chunk_, cache_.max_ctx));
-
     if (!create_scheduler()) {
         std::fprintf(stderr, "[nemochonk] scheduler creation failed\n");
         return false;
@@ -249,6 +237,25 @@ bool NemochonkBackend::init() {
                     n_slots_, n_slots_ == 1 ? "" : "s", n_mtp_slots_, cache_.max_ctx);
         std::fflush(stdout);
     }
+    const bool strix_single_gpu = !expert_backend_ && ggml_backend_cuda_qwen4exp_supported(backend_);
+    size_t uma_room = 0;
+    // The slot caches are already allocated. Leave room for the rest of the graph workspace.
+    const bool wide_prefill = strix_single_gpu &&
+        ggml_backend_cuda_get_uma_room(cfg_.device.gpu, &uma_room) && uma_room >= (size_t{16} << 30);
+    prefill_mem_budget_ = nemochonk_prefill_mem_budget_bytes(strix_single_gpu, wide_prefill);
+    const int default_chunk = wide_prefill ? 8192 : 4096;
+    chunk_ = cfg_.chunk > 0
+        ? cfg_.chunk
+        : nemochonk_prefill_chunk_for_pos(
+              0, std::min(cache_.max_ctx, default_chunk), cache_.max_ctx, cache_.max_ctx_pad, prefill_mem_budget_);
+    if (const char * v = std::getenv("NEMOCHONK_PREFILL_CHUNK")) {
+        if (v[0]) {
+            const int ov = std::atoi(v);
+            if (ov > 0) chunk_ = ov;
+        }
+    }
+    chunk_ = std::max(1, std::min(chunk_, cache_.max_ctx));
+
     std::printf("[nemochonk] loaded %s (%d layers, hidden=%d, vocab=%d, max_ctx=%d, chunk=%d, "
                 "expert=%s)\n",
                 cfg_.model_path.c_str(), w_.n_layer, w_.n_embd, w_.n_vocab,
@@ -810,7 +817,7 @@ bool NemochonkBackend::prefill_range(const std::vector<int32_t> & tokens, int be
         // Shrink chunks as the KV cache grows so the per-chunk masks, indexer
         // scores and top-k workspace stay bounded; short context is unchanged.
         const int step = nemochonk_prefill_chunk_for_pos(
-            pos, chunk_, cache_.max_ctx, cache_.max_ctx_pad);
+            pos, chunk_, cache_.max_ctx, cache_.max_ctx_pad, prefill_mem_budget_);
         const int n = std::min(step, limit - pos);
         embed_buf.resize((size_t) n_embd * n);
         if (!w_.embedder.embed(tokens.data() + pos, n, embed_buf.data())) {
