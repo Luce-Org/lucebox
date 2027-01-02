@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-decode-launch.h"
 #include "ggml-cuda-gdn-chain.h"
 #ifndef GGML_USE_HIP
 #include <cuda_fp16.h>
@@ -1456,8 +1457,28 @@ static void launch_gated_delta_net(
                     const int groups = 128 / cols;
                     if (warp_size == 32) {
                         constexpr int groups_per_warp = 32 / width;
-                        dim3 grouped_grid_dims(H, n_seqs, (groups + column_groups_per_block * groups_per_warp - 1) / (column_groups_per_block * groups_per_warp));
-                        dim3 grouped_block_dims(32, column_groups_per_block, 1);
+                        int decode_waves = column_groups_per_block;
+#ifdef GGML_USE_HIP
+                        ggml_cuda_gdn_decode::Facts facts;
+                        facts.hip = true;
+                        facts.target_rdna = GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+                        facts.grouped = true;
+                        facts.wave_size = warp_size;
+                        facts.state_width = S_v;
+                        facts.heads = H;
+                        facts.tokens = n_tokens;
+                        facts.sequences = n_seqs;
+                        facts.kda = KDA;
+                        facts.tree = TREE_MODE;
+                        facts.write_intermediate = WRITE_INTER;
+                        facts.persistent_checkpoint = persist_inter_d != nullptr;
+                        facts.replay_log = replay_log_d != nullptr;
+                        facts.state_destination = state_out_d != nullptr;
+                        facts.consistent_gate_pair = (gate_bias != nullptr) == (gate_A != nullptr);
+                        decode_waves = ggml_cuda_gdn_decode::waves_per_block(facts);
+#endif
+                        dim3 grouped_grid_dims(H, n_seqs, (groups + decode_waves * groups_per_warp - 1) / (decode_waves * groups_per_warp));
+                        dim3 grouped_block_dims(32, decode_waves, 1);
                         // Loading a token ahead pays only when there is a next token. With
                         // one it would only hold registers, and so cost occupancy: on the
                         // Strix Halo iGPU eight one-token sequences ran 10% slower with it.
