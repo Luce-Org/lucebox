@@ -232,19 +232,10 @@ inline const char * multi_gpu_technique_name(MultiGpuTechnique technique) {
     return "single device";
 }
 
-// Architectures that support in-process multi-GPU expert parallelism via
-// `--expert-device`. Matches apply_expert_device() in server_main.cpp.
-inline bool arch_supports_expert_parallel(const std::string & arch) {
-    return arch_is_deepseek4_family(arch) ||
-           arch == "qwen4exp" ||
-           arch_is_inkling2_family(arch) ||
-           arch == "nemochonk";
-}
-
-// The qualified multi-GPU path of each family: DeepSeek V4 / V4.1,
-// Qwen3.8-Flash-Next / Qwen4 (qwen4exp), and Inkling 2 pair a primary GPU with
-// an expert GPU through `--expert-device`; other families with a layer-split
-// adapter split by layer.
+// The qualified multi-GPU path of each family: architectures marked
+// expert_parallel in model_capabilities.h pair a primary GPU with an expert
+// GPU through `--expert-device`; other families with a layer-split adapter
+// split by layer.
 inline MultiGpuTechnique arch_multi_gpu_technique(const std::string & arch) {
     if (arch_supports_expert_parallel(arch)) return MultiGpuTechnique::ExpertParallel;
     if (arch_supports_layer_split(arch)) return MultiGpuTechnique::LayerSplit;
@@ -268,6 +259,8 @@ inline MultiGpuTechnique auto_multi_gpu_technique(
     const ArchCapabilities * caps = find_arch_capabilities(arch);
     if (technique == MultiGpuTechnique::LayerSplit &&
         (args.mmproj_path.has_value() || args.paged_attention || args.max_concurrency > 1 ||
+         args.specla_mode ||
+         (args.spec_verify_mode != ZeSpecMode::Off && !arch_is_muse_glimmer_family(arch)) ||
          (args.draft_path && caps->decode_draft == kMono) ||
          (args.ddtree_mode && caps->ddtree == kMono) ||
          (args.verify_width && caps->verify_width == kMono) ||
@@ -327,20 +320,14 @@ struct AutoPlacement {
     std::string reason;
 };
 
-// Architectures where PFlash scores beside the resident model (no parking),
-// keeping room on the PFlash drafter's GPU for both drafter weights and the
-// per-context-token scoring workspace. Mirrors feature_gate's concurrency
-// eligibility so placement does not reserve PFlash for launches that disable it.
+// Architectures where PFlash scores beside the resident model (no parking).
+// Delegates to the single source of truth in model_capabilities.h.
 inline bool pflash_uses_resident_reserve(const std::string & arch,
                                          bool fit_ctx,
                                          bool pflash_skip_park,
                                          int max_concurrency) {
-    if (arch == "nemochonk") return true;
-    if (max_concurrency > 1) {
-        return arch == "qwen35" || arch_is_muse_glimmer_family(arch);
-    }
-    return arch == "qwen4exp" ||
-           (arch_is_inkling2_family(arch) && (fit_ctx || pflash_skip_park));
+    return arch_pflash_uses_resident_reserve(
+        arch, fit_ctx, pflash_skip_park, max_concurrency);
 }
 
 // Live placement requires queried free memory. Zero is an exhausted device,

@@ -164,7 +164,13 @@ bool create_inkling2_cache(ggml_backend_t target_backend,
     out.max_ctx = std::max(2048, max_ctx);
     out.kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
     // SWA ring capacity: must hold at least swa_window + max_chunk + verify slack without overwrite
-    out.swa_cap = w.swa_window + std::max(max_chunk, 1536) + kInkling2MaxVerify;
+    const int64_t swa_cap64 =
+        (int64_t) w.swa_window + (int64_t) std::max(max_chunk, 1536) + (int64_t) kInkling2MaxVerify;
+    if (swa_cap64 <= 0 || swa_cap64 > INT_MAX) {
+        error = "inkling2 cache: chunk size overflows sliding-window capacity";
+        return false;
+    }
+    out.swa_cap = (int) swa_cap64;
     out.cur_pos = 0;
     out.dspark_ctx_pos = 0;
 

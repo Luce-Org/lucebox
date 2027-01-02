@@ -623,6 +623,15 @@ inline bool is_expert_split_only_flag(std::string_view flag) {
            flag == "--ds4-protected-experts";
 }
 
+// Multi-GPU profile flags sized for the split topology that must also yield
+// when a default multi-GPU profile drops down to a single GPU.
+inline bool is_multi_gpu_profile_only_flag(std::string_view flag) {
+    return is_expert_split_only_flag(flag) ||
+           flag == "--max-concurrency" ||
+           flag == "--paged-attention" ||
+           flag == "--kv-pool-tokens";
+}
+
 struct LaunchTargetOverride {
     bool target_auto = false;
     bool target_moved = false;
@@ -706,9 +715,13 @@ inline std::vector<std::string> launch_profile_args(
     const bool drop_moved_split = by_default && ov.target_moved && !ov.caller_expert;
     std::vector<std::string> out;
     for (const LaunchProfileFlag & entry : profile.flags) {
-        if (entry.flag == "--draft-block-size" && !local_drafter) continue;
+        if (entry.flag == "--draft-block-size" && (!local_drafter || ov.target_list)) continue;
         if (entry.flag == "--expert-device" && (ov.target_list || drop_auto_expert)) continue;
-        if (drop_moved_split && is_expert_split_only_flag(entry.flag)) continue;
+        if (drop_moved_split &&
+            (multi_gpu_profile ? is_multi_gpu_profile_only_flag(entry.flag)
+                               : is_expert_split_only_flag(entry.flag))) {
+            continue;
+        }
         if (entry.flag == "--draft-device" && ((ov.target_auto && !multi_gpu_profile) || drop_auto_expert)) continue;
         bool explicit_flag = std::any_of(dropped.begin(), dropped.end(),
             [&](const std::string & flag) { return launch_flags_overlap(flag, entry.flag); });

@@ -824,10 +824,10 @@ TEST_CASE(ServerUnitFixture, test_pflash_drafter_device_refusal) {
     other.gpu = 1;
     // Without its own device nothing is refused, whatever the target.
     TEST_ASSERT(pflash_drafter_device_refusal(target, true, std::nullopt) == nullptr);
-    // Another GPU on the target's backend scores in process.
+    // Another GPU on the target's backend scores in process, both with an
+    // explicit target and with --target-device auto.
     TEST_ASSERT(pflash_drafter_device_refusal(target, false, other) == nullptr);
-    // auto picks the target's GPU after the pool and parking are sized.
-    TEST_ASSERT(pflash_drafter_device_refusal(target, true, other) != nullptr);
+    TEST_ASSERT(pflash_drafter_device_refusal(target, true, other) == nullptr);
     // A layer-split target loads its drafter on its first GPU.
     DevicePlacement split;
     TEST_ASSERT(parse_placement_device_list("hip:0,hip:1", split));

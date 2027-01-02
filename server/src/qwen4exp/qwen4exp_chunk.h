@@ -125,6 +125,12 @@ struct Qwen4ExpContextFit {
     int next(size_t position_bytes, int step = 4096) const {
         if (!fits) return qwen4exp_shrink_context(misses, missing, position_bytes, step);
         if (!misses || misses - fits <= step) return 0;
+        // When the miss shortfall is unknown (e.g. pre-clamp upper bound or failed
+        // probe allocation), bisect instead of extrapolating to misses - step.
+        if (missing == 0) {
+            const int64_t mid = (((int64_t) fits + (int64_t) misses) / 2) / step * step;
+            return (int) std::clamp<int64_t>(mid, (int64_t) fits + step, (int64_t) misses - step);
+        }
         const double t = (double) spare / ((double) spare + (double) missing);
         const int64_t guess = (int64_t) (fits + t * (misses - fits)) / step * step;
         return (int) std::clamp<int64_t>(guess, (int64_t) fits + step, (int64_t) misses - step);
