@@ -204,6 +204,47 @@ TEST_CASE(ServerUnitFixture, test_chat_codec_tool_checks_keep_tool_order) {
                     prompt);
 }
 
+// OpenAI's schema allows null for these, so a client that sends every field must
+// be served as if it had left them out.
+TEST_CASE(ServerUnitFixture, test_http_null_optional_request_fields_count_as_omitted) {
+    ChatGoldenTokenizer tok("", kQwenControlTokens, kQwenUserDefinedTokens);
+    auto backend_owner = std::make_unique<ScriptedReplyBackend>();
+    ScriptedReplyBackend & backend = *backend_owner;
+    backend.reply = tok.tokenizer.encode("\n</think>\n\nDone.");
+    backend.reply.push_back(tok.tokenizer.eos_chat_id());
+    LuceEngine engine(std::move(backend_owner));
+    ServerConfig config;
+    config.arch = "qwen35";
+    config.max_ctx = 32768;
+    config.prefix_cache_cap = 0;
+    config.chat_codec = "qwen3.8";
+    HttpServer server(engine, tok.tokenizer, config);
+    server.set_chat_format(chat_format_for_arch(config.arch));
+    TEST_ASSERT(SchedulerTestHarness::start_worker(server));
+
+    const auto serve = [&](const std::string & path, json body) {
+        body["model"] = "test";
+        body["max_tokens"] = 64;
+        int sockets[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        TEST_ASSERT(SchedulerTestHarness::route_body(server, sockets[0], path, body.dump()));
+        close(sockets[0]);
+        std::string wire;
+        char buf[4096];
+        for (ssize_t n; (n = read(sockets[1], buf, sizeof(buf))) > 0;) wire.append(buf, (size_t) n);
+        close(sockets[1]);
+        TEST_ASSERT_MSG(wire.rfind("HTTP/1.1 200", 0) == 0, body.dump() + " -> " + wire);
+    };
+
+    const json messages = {{{"role", "user"}, {"content", "hi"}}};
+    const json tools = {{{"type", "function"}, {"function", {{"name", "read"},
+        {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}}};
+    serve("/v1/chat/completions", {{"messages", messages}, {"stream", nullptr}});
+    // Requests with tools go through the tool checks, which read "stream" again.
+    serve("/v1/chat/completions", {{"messages", messages}, {"stream", nullptr}, {"tools", tools}});
+    serve("/v1/responses", {{"input", "hi"}, {"reasoning", {{"effort", nullptr}}}});
+}
+
 // End-to-end repro of #1196: malformed tools entries (null name / null array
 // entries) with tool_choice="required" must be filtered at HTTP intake rather
 // than forcing a GBNF tool constraint or throwing on the serving worker.
