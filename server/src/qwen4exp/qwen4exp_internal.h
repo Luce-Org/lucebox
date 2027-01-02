@@ -393,7 +393,8 @@ bool load_qwen4exp_gguf(const std::string & path,
                         int ctx_hint = 0,
                         ggml_type kv_type = GGML_TYPE_F16,
                         Qwen4ExpExpertLayout expert_layout = Qwen4ExpExpertLayout::Auto,
-                        size_t lora_reserve_bytes = 0);
+                        size_t target_reserve_bytes = 0,
+                        size_t expert_reserve_bytes = 0);
 
 // Discover an MTP sidecar in the Unsloth
 // layout <repo>/<quant>/<model>.gguf -> <repo>/MTP/mtp-*.gguf is searched. Empty when there is none.

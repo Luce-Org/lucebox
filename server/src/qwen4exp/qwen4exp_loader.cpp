@@ -965,7 +965,7 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                         Qwen4ExpWeights & out, const std::string & mtp_override, int mtp_vocab,
                         const std::string & ple_override, int concurrency_hint, int ctx_hint,
                         ggml_type kv_type, Qwen4ExpExpertLayout expert_layout,
-                        size_t lora_reserve_bytes) {
+                        size_t target_reserve_bytes, size_t expert_reserve_bytes) {
     const auto t_load_begin = std::chrono::steady_clock::now();
     out.gfx1151 = ggml_backend_cuda_qwen4exp_supported(backend);
     out.qsa = ggml_backend_cuda_qsa_supported(backend);
@@ -1685,9 +1685,9 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
             ggml_backend_dev_memory(ggml_backend_get_device(backend), &gpu0_dev_free, &gpu0_total);
             gpu0_free = std::min(gpu0_free, gpu0_dev_free);
             constexpr size_t kReplicaHeadroom = 4ull << 30;
-            const size_t gpu0_need = (total_gpu0_bytes > SIZE_MAX - lora_reserve_bytes)
+            const size_t gpu0_need = (total_gpu0_bytes > SIZE_MAX - target_reserve_bytes)
                 ? SIZE_MAX
-                : (total_gpu0_bytes + lora_reserve_bytes);
+                : (total_gpu0_bytes + target_reserve_bytes);
             if (allow_replica && gpu0_need <= gpu0_free && gpu0_free - gpu0_need >= kReplicaHeadroom) {
                 // Check whether GPU 1 also has enough free memory for BOTH the expert replica AND
                 // any remote full-attention KV caches needed for multi-user / 256K serving.
@@ -1715,7 +1715,12 @@ bool load_qwen4exp_gguf(const std::string & path, ggml_backend_t backend,
                 // Credit already-retained expert buffer on GPU 1 so it is not double-counted against free VRAM.
                 const size_t kept_bytes = out.kept_expert_buf ? ggml_backend_buffer_get_size(out.kept_expert_buf) : 0;
                 const size_t exp_free = std::min(exp_free_dev, exp_free_host) + kept_bytes;
-                if (force_replica || replica_bytes + kv_need + kReplicaHeadroom <= exp_free) {
+                const size_t exp_need = (replica_bytes > SIZE_MAX - kv_need ||
+                                         replica_bytes + kv_need > SIZE_MAX - expert_reserve_bytes ||
+                                         replica_bytes + kv_need + expert_reserve_bytes > SIZE_MAX - kReplicaHeadroom)
+                    ? SIZE_MAX
+                    : (replica_bytes + kv_need + expert_reserve_bytes + kReplicaHeadroom);
+                if (force_replica || exp_need <= exp_free) {
                     if (!enable_replica_split()) return false;
                 } else {
                     std::fprintf(stderr,

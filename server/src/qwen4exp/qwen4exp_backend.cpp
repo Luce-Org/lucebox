@@ -563,12 +563,19 @@ bool Qwen4ExpBackend::load_target() {
     const int ctx_hint = cfg_.device.fit_ctx
         ? std::min<int>(cfg_.device.max_ctx, (int) kQwen4ExpStableQsaMaxCtx)
         : cfg_.device.max_ctx;
+    const int reserve_ctx = cfg_.device.fit_ctx ? std::min(ctx_hint, 4096) : ctx_hint;
     const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
+    const size_t pflash_target_reserve = pflash_reserve(backend_, reserve_ctx);
+    const size_t target_reserve_bytes = lora_reserve_bytes > SIZE_MAX - pflash_target_reserve
+        ? SIZE_MAX
+        : (lora_reserve_bytes + pflash_target_reserve);
+    const size_t expert_reserve_bytes = pflash_reserve(weights_.expert_backend, reserve_ctx);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                            cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                            QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
                            cfg_.max_concurrency, ctx_hint, kv_type_,
-                           Qwen4ExpExpertLayout::Auto, lora_reserve_bytes)) {
+                           Qwen4ExpExpertLayout::Auto, target_reserve_bytes,
+                           expert_reserve_bytes)) {
         std::fprintf(stderr, "[qwen4exp] model load failed: %s\n",
                      luce_last_error());
         return false;
@@ -638,12 +645,13 @@ bool Qwen4ExpBackend::load_target() {
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
             const size_t mtp_kv = weights_.mtp_eh_proj
                 ? (size_t) (cfg_.max_concurrency <= 4 ? cfg_.max_concurrency : 1) * (size_t) cfg_.device.max_ctx * kv_per_layer : 0;
-            const size_t need_local = n_full_layers * per_layer_all_slots + mtp_kv + reserve;
+            const size_t need_local = n_full_layers * per_layer_all_slots + mtp_kv + reserve +
+                pflash_reserve(backend_, cfg_.device.max_ctx);
             if (need_local > free_now && per_layer_all_slots > 0) {
                 const size_t deficit = need_local - free_now;
                 const int want = std::min<int>((int) n_full_layers,
                     (int) ((deficit + per_layer_all_slots - 1) / per_layer_all_slots));
-                const size_t exp_res = pflash_reserve(weights_.expert_backend);
+                const size_t exp_res = pflash_reserve(weights_.expert_backend, cfg_.device.max_ctx);
                 const size_t exp_free = qwen4exp_free_memory(weights_.expert_backend);
                 const size_t exp_avail = exp_free > exp_res ? exp_free - exp_res : 0;
                 const int can_remote = (int) std::min<size_t>(n_full_layers,
@@ -1393,12 +1401,11 @@ bool Qwen4ExpBackend::reinstate(std::string & error) {
         stages.emplace_back(name, std::chrono::duration<double>(now - t).count());
         t = now;
     };
-    const size_t lora_reserve_bytes = (size_t) estimate_lora_adapters_bytes(cfg_.loras, backend_);
     if (!load_qwen4exp_gguf(cfg_.model_path, backend_, weights_,
                             cfg_.verify_width == 1 ? "0" : cfg_.draft_path.value_or(""),
                             QWEN4EXP_MTP_VOCAB, cfg_.ple_path.value_or(""),
                             cfg_.max_concurrency, cfg_.device.max_ctx, kv_type_,
-                            expert_layout_, lora_reserve_bytes)) {
+                            expert_layout_)) {
         return fail(std::string("model load failed: ") + luce_last_error());
     }
     lap("load");

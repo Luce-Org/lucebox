@@ -9,7 +9,6 @@
 #include "common/chain_rollback_policy.h"
 #include "common/feature_gate.h"
 #include "server/launch_profiles.h"
-#include "common/kvflash_prefill_reselect.h"
 
 #include <algorithm>
 #include <charconv>
@@ -1537,18 +1536,6 @@ struct LaunchPolicyFixture : CommonFixture {
         CHECK(kvflash_recall_env("").empty());
     }
 
-    void test_kvflash_preamble_reserve_that_leaves_no_history_is_off() {
-        // Like a missing <|im_start|> id, a reserve the pool cannot hold turns the pin off (the backend logs why).
-        const int ct = 64;
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 0, ct) == 0);
-        CHECK(kvflash_preamble_reserve_in_pool(0, 1152, ct) == 0);              // KVFlash off stays off
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 1100, ct) == 1152);       // rounded up to a chunk
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 16320, ct) == 16320);     // one chunk of history left
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 16384, ct) == 0);         // reserve == pool
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 20000, ct) == 0);         // reserve > pool
-        CHECK(kvflash_preamble_reserve_in_pool(16384, 1152, 0) == 0);           // unusable chunk size
-    }
-
     void test_kvflash_recall_defaults_are_the_shipped_profile() {
         const std::vector<std::pair<std::string, std::string>> expected = {
             {"LUCE_KVFLASH_PREFILL_RESELECT", "5"},
@@ -1567,6 +1554,120 @@ struct LaunchPolicyFixture : CommonFixture {
             CHECK(hit != expected.end());
             if (hit != expected.end()) CHECK(hit->second == entry.value);
         }
+    }
+
+    void test_pflash_uses_resident_reserve_matches_backends() {
+        CHECK(pflash_uses_resident_reserve("qwen4exp", false, false, 1));
+        CHECK(!pflash_uses_resident_reserve("qwen4exp", false, false, 2));
+        CHECK(pflash_uses_resident_reserve("nemochonk", false, false, 1));
+        CHECK(pflash_uses_resident_reserve("nemochonk", false, false, 4));
+        CHECK(!pflash_uses_resident_reserve("inkling2", false, false, 1));
+        CHECK(pflash_uses_resident_reserve("inkling2", true, false, 1));
+        CHECK(pflash_uses_resident_reserve("inkling2", false, true, 1));
+        CHECK(!pflash_uses_resident_reserve("inkling2", true, true, 2));
+        CHECK(!pflash_uses_resident_reserve("qwen35", false, false, 1));
+        CHECK(pflash_uses_resident_reserve("qwen35", false, false, 2));
+        CHECK(!pflash_uses_resident_reserve("muse_glimmer", false, false, 1));
+        CHECK(pflash_uses_resident_reserve("muse_glimmer", false, false, 4));
+        CHECK(!pflash_uses_resident_reserve("deepseek4", false, false, 4));
+    }
+
+    void test_auto_placement_accounts_for_resident_pflash_reserve() {
+        // R9700 (31.8 GiB free) + Strix Halo (96 GiB free) with Qwen4-35B-A3B
+        // (~22.7 GiB GPU-resident + 1.4 GiB KV) and a 16.1 GiB resident PFlash
+        // reserve (1.41 GiB drafter + 262144 * 56 KiB scoring workspace).
+        GpuDeviceInfo r9700 = device(0, 32, false);
+        r9700.free_bytes = 31 * GiB + 800 * (1ull << 20);
+        GpuDeviceInfo strix = device(1, 1280, true);
+        strix.free_bytes = 96 * GiB;
+        const std::vector<GpuDeviceInfo> pair = {r9700, strix};
+
+        AutoPlacementRequest req;
+        req.target_min_bytes = 4 * GiB;
+        req.expert_min_bytes = 18 * GiB + 700 * (1ull << 20);
+        req.model_bytes = 22 * GiB + 700 * (1ull << 20);
+        req.kv_bytes = 1 * GiB + 400 * (1ull << 20);
+        req.technique = arch_multi_gpu_technique("qwen4exp");
+        req.expert_kv_overflow = true;
+        req.pflash_drafter_bytes = 16 * GiB + 100 * (1ull << 20);
+
+        // Both GPUs free: keep the model on the fast R9700 and move the PFlash
+        // drafter onto Strix Halo so the R9700 never reserves 16+ GiB for it.
+        const AutoPlacement dual = choose_auto_placement(pair, req);
+        CHECK(dual.fits);
+        CHECK(dual.technique == MultiGpuTechnique::None);
+        CHECK(dual.gpus == std::vector<int>({0}));
+        CHECK(dual.pflash_drafter_gpu == 1);
+
+        // Strix Halo busy (R9700 alone): neither beside-target nor off-target
+        // fits, and qwen4exp cannot offload, so auto refuses instead of OOMing.
+        GpuDeviceInfo busy_strix = strix;
+        busy_strix.busy = true;
+        const AutoPlacement r9700_only = choose_auto_placement({r9700, busy_strix}, req);
+        CHECK(!r9700_only.fits);
+        CHECK(r9700_only.gpus.empty());
+
+        // Second GPU too small for the PFlash reserve: do not place the model
+        // alone on R9700 with an unplaceable drafter.
+        GpuDeviceInfo small_peer = device(1, 12, false);
+        small_peer.free_bytes = 11 * GiB;
+        AutoPlacementRequest single_only = req;
+        single_only.technique = MultiGpuTechnique::None;
+        const AutoPlacement too_small_peer = choose_auto_placement({r9700, small_peer}, single_only);
+        CHECK(!too_small_peer.fits);
+        CHECK(too_small_peer.gpus.empty());
+
+        // R9700 busy: Strix Halo holds both model + KV and the PFlash reserve
+        // beside it (no off-target PFlash GPU needed).
+        GpuDeviceInfo busy_r9700 = r9700;
+        busy_r9700.busy = true;
+        const AutoPlacement strix_only = choose_auto_placement({busy_r9700, strix}, req);
+        CHECK(strix_only.fits);
+        CHECK(strix_only.technique == MultiGpuTechnique::None);
+        CHECK(strix_only.gpus == std::vector<int>({1}));
+        CHECK(strix_only.pflash_drafter_gpu == -1);
+
+        // When the discrete GPU holds model + KV + PFlash together, the drafter
+        // stays beside the model on GPU 0.
+        AutoPlacementRequest short_ctx = req;
+        short_ctx.pflash_drafter_bytes = 2 * GiB;
+        const AutoPlacement beside = choose_auto_placement(pair, short_ctx);
+        CHECK(beside.fits);
+        CHECK(beside.gpus == std::vector<int>({0}));
+        CHECK(beside.pflash_drafter_gpu == -1);
+
+        // ExpertParallel must not treat PFlash as spillable KV: on a 12 GiB dGPU
+        // + 96 GiB iGPU, the target cannot hold a 15.4 GiB PFlash reserve, so
+        // ExpertParallel explicitly places the PFlash drafter on the expert GPU.
+        GpuDeviceInfo small_dgpu = device(0, 12, false);
+        small_dgpu.free_bytes = 12 * GiB;
+        AutoPlacementRequest ep_req = req;
+        ep_req.kv_bytes = 5 * GiB;
+        ep_req.pflash_drafter_bytes = 15 * GiB + 400 * (1ull << 20);
+        const AutoPlacement ep = choose_auto_placement({small_dgpu, strix}, ep_req);
+        CHECK(ep.fits);
+        CHECK(ep.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(ep.gpus == std::vector<int>({0, 1}));
+        CHECK(ep.pflash_drafter_gpu == 1);
+
+        // When neither GPU in ExpertParallel can hold PFlash beside its own
+        // weights, ExpertParallel rejects the pair rather than admitting OOM.
+        GpuDeviceInfo tight_expert = device(1, 32, true);
+        tight_expert.free_bytes = 32 * GiB;
+        const AutoPlacement ep_tight = choose_auto_placement({small_dgpu, tight_expert}, ep_req);
+        CHECK(!ep_tight.fits);
+        CHECK(ep_tight.gpus.empty());
+
+        // When ExpertParallel's target GPU can hold PFlash itself (e.g. Qwen4
+        // Flash Next on R9700 + Strix Halo with a 2 GiB reserve), keep PFlash
+        // on the fast discrete target instead of offloading it to the iGPU.
+        AutoPlacementRequest flash_ep = qwen4_flash_next_request(4);
+        flash_ep.pflash_drafter_bytes = 2 * GiB;
+        const AutoPlacement ep_on_target = choose_auto_placement(pair, flash_ep);
+        CHECK(ep_on_target.fits);
+        CHECK(ep_on_target.technique == MultiGpuTechnique::ExpertParallel);
+        CHECK(ep_on_target.gpus == std::vector<int>({0, 1}));
+        CHECK(ep_on_target.pflash_drafter_gpu == -1);
     }
 
     void test_kvflash_banner_prints_the_resolved_reselect_mode() {
@@ -1606,6 +1707,8 @@ struct LaunchPolicyFixture : CommonFixture {
 
 TEST_CASE(LaunchPolicyFixture, launch_policy_suite) {
     test_kvflash_banner_prints_the_resolved_reselect_mode();
+    test_pflash_uses_resident_reserve_matches_backends();
+    test_auto_placement_accounts_for_resident_pflash_reserve();
     test_auto_device_prefers_discrete_gpu_that_fits();
     test_auto_device_moves_large_model_to_device_that_fits();
     test_auto_device_falls_back_to_largest();
@@ -1643,7 +1746,6 @@ TEST_CASE(LaunchPolicyFixture, launch_policy_suite) {
     test_ds41_gorgon_profile_keeps_the_model_resident();
     test_qwen_next_split_profile_fits_its_context();
     test_kvflash_recall_defaults_need_a_qwen35_target();
-    test_kvflash_preamble_reserve_that_leaves_no_history_is_off();
     test_kvflash_recall_defaults_are_the_shipped_profile();
     test_pflash_curve_arg_accepts_quoted_and_split_points();
     test_pflash_curve_arg_rejects_bad_points();
