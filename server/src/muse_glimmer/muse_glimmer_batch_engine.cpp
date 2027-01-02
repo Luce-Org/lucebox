@@ -10,6 +10,7 @@
 #include "common/sampled_verify.h"
 #include "common/sampler.h"
 #include "common/step_graph.h"
+#include "common/zero_entropy_spec.h"
 
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
@@ -135,6 +136,7 @@ MuseGlimmerBatchEngine::MuseGlimmerBatchEngine(
     restored_kv_tokens_.assign((size_t)n_slots, 0);
     restored_kv_generation_.assign((size_t)n_slots, 0);
     slot_feature_valid_from_.assign((size_t)n_slots, 0);
+    slot_ze_seed_.assign((size_t)n_slots, 0ULL);
 
     const int safe_chunk = std::min(std::max(b_.cfg_.chunk, 2048),
                                     std::max(512, pc.swa_ring_tokens - b_.w_.swa_window));
@@ -353,6 +355,7 @@ void MuseGlimmerBatchEngine::reset_slot_state(int slot) {
     restored_kv_tokens_[(size_t)slot] = 0;
     restored_kv_generation_[(size_t)slot] = 0;
     slot_feature_valid_from_[(size_t)slot] = 0;
+    slot_ze_seed_[(size_t)slot] = 0ULL;
     slots_.slot(slot).pending_capture = {};
 }
 
@@ -1817,14 +1820,32 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
         slot_suffix_[(size_t)slot].sync(s.sample_history);
         suffix_ml = slot_suffix_[(size_t)slot].lookup(s.sample_history, in.token, q_len - 1, suffix_chain);
     }
+    const ZeSpecMode ze_mode = b_.cfg_.spec_verify_mode;
+    const bool ze_active = (ze_mode != ZeSpecMode::Off) && ze_spec_eligible(s.sampler);
+    if (ze_active && slot_ze_seed_[(size_t)slot] == 0ULL) {
+        slot_ze_seed_[(size_t)slot] = s.rng() | 1ULL;
+    }
+    const uint64_t ze_seed = slot_ze_seed_[(size_t)slot];
+
     DDTree tree;
     bool built_tree = false;
     if (dw.selector.enabled && w.output && w.output->buffer) {
+        ZeDraftCtx ze_ctx;
+        if (ze_active && ze_mode == ZeSpecMode::Exact) {
+            ze_ctx.seed = ze_seed;
+            ze_ctx.base_pos = static_cast<uint64_t>(s.cur_pos);
+            ze_ctx.beta = kZeDefaultBeta;
+        }
+        const float eff_score_temp =
+            (ze_active && score_temp == 1.0f) ? s.sampler.temp : score_temp;
+        const bool eff_chain_seed =
+            (ze_active && ze_mode == ZeSpecMode::Exact) ? false : chain_seed;
         if (smq) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(true);
         built_tree = dflash2_build_tree_device(
             dflash2_selector_cache_, dw, b_.draft_backend_, w.output, dgraph->hidden_by_lane[0], q_len, in.token,
-            max_budget, chain_seed, score_temp, tree, nullptr, 1.0f, 0.0f,
-            suffix_ml > 0 ? &suffix_chain : nullptr, suffix_ml);
+            max_budget, eff_chain_seed, eff_score_temp, tree, nullptr, 1.0f, 0.0f,
+            suffix_ml > 0 ? &suffix_chain : nullptr, suffix_ml,
+            ze_ctx.active() ? &ze_ctx : nullptr);
         if (smq) ggml_backend_cuda_set_small_m_qgemm_q4k_scope(false);
     }
     if (!built_tree || tree.n_nodes < 1) return false;
@@ -1863,22 +1884,64 @@ bool MuseGlimmerBatchEngine::run_solo_tree_step(const StepInput & in, StepResult
     int32_t bonus_tok = -1;
     const int floor_tok = muse_min_tokens_floor();
     if (sampled) {
-        auto hist = s.penalty_history();
-        hist.push_back(in.token);
-        int cur = 0; acc_nodes.push_back(0);
-        int32_t stok = mg_sample_or_argmax_row(b_.backend_, sg->logits, 0, vocab, s.sampler, hist, s.rng, step_logits_);
-        if (stok < 0) { result.error = "solo sampled tree readback failed"; result.state_clean = false; return false; }
-        while (true) {
-            if (token_is_eos(stok) && s.generated_tokens() + (int)acc_nodes.size() < floor_tok) break;
-            auto it = tree.child_maps[(size_t)cur].find(stok);
-            if (it == tree.child_maps[(size_t)cur].end() || base_pos + (int)acc_nodes.size() + 1 >= b_.cfg_.device.max_ctx) break;
-            cur = it->second; acc_nodes.push_back(cur); hist.push_back(stok);
-            int32_t nxt = mg_sample_or_argmax_row(b_.backend_, sg->logits, cur, vocab, s.sampler, hist, s.rng, step_logits_);
-            if (token_is_eos(stok)) { stok = nxt >= 0 ? nxt : w.eos_id; break; }
-            if (nxt < 0) break;
-            stok = nxt;
+        if (ze_active) {
+            const bool has_pen = ze_sampler_has_penalties(s.sampler);
+            const std::vector<int32_t> base_hist = has_pen ? s.penalty_history() : std::vector<int32_t>{};
+            const size_t row_bytes = sizeof(float) * (size_t)vocab;
+            const int max_rows = sg->logits ? (int)sg->logits->ne[1] : 0;
+            const float * d_base = nullptr;
+            void * stream = nullptr;
+#ifdef LUCE_HAVE_GPU_SAMPLER
+            if (gpu_sampler_enabled() && !s.sampler.constraint &&
+                sg->logits && sg->logits->data && ggml_backend_is_cuda(b_.backend_)) {
+                d_base = static_cast<const float *>(sg->logits->data);
+                stream = ggml_backend_cuda_enter_stream(b_.backend_);
+            }
+#endif
+            auto eval_row = [&](int node, const std::vector<int32_t> & hist,
+                                std::vector<std::pair<float, int>> & dist) -> bool {
+                return ze_eval_logits_row_dist(
+                    d_base, max_rows, stream, node, vocab, s.sampler, hist, has_pen,
+                    [&](int n) -> const float * {
+                        step_logits_.resize((size_t)vocab);
+                        ggml_backend_tensor_get(sg->logits, step_logits_.data(), (size_t)n * row_bytes, row_bytes);
+                        return step_logits_.data();
+                    },
+                    dist);
+            };
+            ZeTreeVerifyResult ze_res;
+            const bool ze_ok = ze_verify_tree(
+                ze_mode, tree, in.token, ze_seed, static_cast<uint64_t>(base_pos),
+                base_hist, has_pen, eval_row,
+                [&](int32_t tok) { return token_is_eos(tok); },
+                [&](int32_t tok, int next_depth) {
+                    if (token_is_eos(tok) && s.generated_tokens() + next_depth < floor_tok) return false;
+                    return base_pos + next_depth + 1 < b_.cfg_.device.max_ctx;
+                },
+                ze_res);
+            if (!ze_ok || ze_res.bonus_token < 0) {
+                result.error = "solo ZE sampled tree verify failed"; result.state_clean = false; return false;
+            }
+            acc_nodes = std::move(ze_res.accepted_nodes);
+            bonus_tok = ze_res.bonus_token;
+        } else {
+            auto hist = s.penalty_history();
+            hist.push_back(in.token);
+            int cur = 0; acc_nodes.push_back(0);
+            int32_t stok = mg_sample_or_argmax_row(b_.backend_, sg->logits, 0, vocab, s.sampler, hist, s.rng, step_logits_);
+            if (stok < 0) { result.error = "solo sampled tree readback failed"; result.state_clean = false; return false; }
+            while (true) {
+                if (token_is_eos(stok) && s.generated_tokens() + (int)acc_nodes.size() < floor_tok) break;
+                auto it = tree.child_maps[(size_t)cur].find(stok);
+                if (it == tree.child_maps[(size_t)cur].end() || base_pos + (int)acc_nodes.size() + 1 >= b_.cfg_.device.max_ctx) break;
+                cur = it->second; acc_nodes.push_back(cur); hist.push_back(stok);
+                int32_t nxt = mg_sample_or_argmax_row(b_.backend_, sg->logits, cur, vocab, s.sampler, hist, s.rng, step_logits_);
+                if (token_is_eos(stok)) { stok = nxt >= 0 ? nxt : w.eos_id; break; }
+                if (nxt < 0) break;
+                stok = nxt;
+            }
+            bonus_tok = stok;
         }
-        bonus_tok = stok;
     } else {
         acc_nodes = follow_verified_tree(tree, step_argmax_.data(), bonus_tok);
         std::vector<int32_t> path_toks(acc_nodes.size());

@@ -133,6 +133,20 @@ struct DFlashTarget {
         return false;
     }
 
+    // Optional zero-copy device-logits variant of verify_tree for sampled
+    // tree verification (skips full [N x vocab] D2H copy and CPU argmax).
+    virtual bool verify_tree_device_logits(int committed,
+                                           const DDTree & tree,
+                                           const std::vector<int32_t> & flat_tokens,
+                                           int n_alloc,
+                                           ggml_tensor *& logits_dev_out,
+                                           ggml_backend *& backend_out) {
+        (void)committed; (void)tree; (void)flat_tokens; (void)n_alloc;
+        logits_dev_out = nullptr;
+        backend_out = nullptr;
+        return false;
+    }
+
     // Roll recurrent + KV state forward to the accepted tree path. `accepted_dfs`
     // is the list of DFS-tree indices of the committed nodes (from
     // follow_verified_tree, including the root at index 0). Restores SSM/conv

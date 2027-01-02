@@ -1,5 +1,10 @@
 // Unit tests for server components (shard 8/8) — no GPU, no model files required.
 #include "test_server_unit_common.hpp"
+#include "common/zero_entropy_spec.h"
+#ifdef LUCE_HAVE_GPU_SAMPLER
+#include "common/geometric_sampler_cuda.h"
+#include "ggml-cuda.h"
+#endif
 
 TEST_CASE(ServerUnitFixture, test_vision_text_head_prefix_bound) {
     const std::string path = write_deepseek_marker_tokenizer_fixture();
@@ -3601,3 +3606,226 @@ TEST_CASE(ServerUnitFixture, test_scheduler_bg_fairness_and_partial_prefill_on_d
 }
 
 #endif  // #if !defined(_WIN32)
+
+TEST_CASE(ServerUnitFixture, test_zero_entropy_spec_exact_and_monotone) {
+    using namespace luce::common;
+
+    // 1. Empirical distribution exactness of exponential race: Pr[z = i] == p_i.
+    const std::vector<std::pair<float, int>> dist = {
+        {0.45f, 10}, {0.25f, 20}, {0.15f, 30}, {0.10f, 40}, {0.05f, 50},
+    };
+    int counts[6] = {0, 0, 0, 0, 0, 0};
+    constexpr int kTrials = 100000;
+    for (int t = 0; t < kTrials; ++t) {
+        const int32_t tok = ze_sample_distribution(dist, 0x123456789ABCDEFULL, static_cast<uint64_t>(t));
+        int idx = 5;
+        for (int k = 0; k < 5; ++k) {
+            if (dist[(size_t)k].second == tok) { idx = k; break; }
+        }
+        counts[idx]++;
+    }
+    TEST_ASSERT(counts[5] == 0);
+    for (int k = 0; k < 5; ++k) {
+        const double emp = static_cast<double>(counts[k]) / static_cast<double>(kTrials);
+        TEST_ASSERT(std::fabs(emp - static_cast<double>(dist[(size_t)k].first)) < 0.006);
+    }
+
+    // 2. Phi_beta preserves the exact exponential-race maximizer and normalizes to 1.
+    for (uint64_t seed = 1; seed <= 500; ++seed) {
+        const int32_t expected_top = ze_sample_distribution(dist, seed, 42ULL);
+        std::vector<std::pair<float, int32_t>> cands;
+        for (const auto & e : dist) {
+            cands.push_back({std::log(e.first), e.second});
+        }
+        ze_transform_draft_log_probs(cands, seed, 42ULL, 0.25f);
+        double prob_sum = 0.0;
+        float best_lp = -1e30f;
+        int32_t best_id = -1;
+        for (const auto & c : cands) {
+            TEST_ASSERT(std::isfinite(c.first) && c.first <= 1e-5f);
+            prob_sum += std::exp(static_cast<double>(c.first));
+            if (c.first > best_lp) { best_lp = c.first; best_id = c.second; }
+        }
+        TEST_ASSERT(std::fabs(prob_sum - 1.0) < 1e-5);
+        TEST_ASSERT(best_id == expected_top);
+    }
+
+    // 3. Exact ZE tree verification matches standalone exponential-race target rollout.
+    DDTree tree;
+    tree.n_nodes = 4;
+    tree.token_ids = {10, 20, 30, 40};
+    tree.depths    = {1,  1,  2,  2};
+    tree.parents   = {-1, 0, 0, 1, 2};
+    tree.child_maps.resize(5);
+    tree.child_maps[0][10] = 1;
+    tree.child_maps[0][20] = 2;
+    tree.child_maps[1][30] = 3;
+    tree.child_maps[2][40] = 4;
+
+    const std::vector<std::vector<std::pair<float, int>>> node_dists = {
+        {{0.50f, 10}, {0.30f, 20}, {0.20f, 99}},
+        {{0.60f, 30}, {0.40f, 98}},
+        {{0.55f, 40}, {0.45f, 97}},
+        {{0.70f, 70}, {0.30f, 71}},
+        {{0.65f, 80}, {0.35f, 81}},
+    };
+    const std::vector<int32_t> empty_h;
+    auto eval_row = [&](int node, const std::vector<int32_t> &, std::vector<std::pair<float, int>> & out_d) {
+        out_d = node_dists[(size_t)node];
+        return true;
+    };
+    auto no_eos = [](int32_t) { return false; };
+    auto allow_all = [](int32_t, int) { return true; };
+
+    for (uint64_t seed = 100; seed < 200; ++seed) {
+        constexpr uint64_t kBasePos = 17;
+        ZeTreeVerifyResult exact_res;
+        TEST_ASSERT(ze_verify_tree_exact(tree, /*root=*/5, seed, kBasePos, empty_h,
+                                         eval_row, no_eos, allow_all, exact_res));
+        int cur = 0;
+        std::vector<int> expected_nodes = {0};
+        int32_t expected_bonus = -1;
+        for (int depth = 0;; ++depth) {
+            const int32_t z = ze_sample_distribution(node_dists[(size_t)cur], seed, kBasePos + depth + 1);
+            auto it = tree.child_maps[(size_t)cur].find(z);
+            if (it == tree.child_maps[(size_t)cur].end()) {
+                expected_bonus = z;
+                break;
+            }
+            cur = it->second;
+            expected_nodes.push_back(cur);
+        }
+        TEST_ASSERT(exact_res.accepted_nodes == expected_nodes);
+        TEST_ASSERT(exact_res.bonus_token == expected_bonus);
+
+        // 4. MZE counterfactual guarantee: every committed edge has p(tok) >= p(z_v).
+        ZeTreeVerifyResult mze_res;
+        TEST_ASSERT(ze_verify_tree_monotone(tree, /*root=*/5, seed, kBasePos, empty_h, false,
+                                            eval_row, no_eos, allow_all, mze_res));
+        TEST_ASSERT(mze_res.accepted_nodes.size() >= exact_res.accepted_nodes.size());
+        for (size_t i = 1; i < mze_res.accepted_nodes.size(); ++i) {
+            const int parent = mze_res.accepted_nodes[i - 1];
+            const int child = mze_res.accepted_nodes[i];
+            const int32_t ctok = tree.token_ids[(size_t)(child - 1)];
+            float p_zv = 0.0f;
+            (void)ze_sample_distribution(node_dists[(size_t)parent], seed, kBasePos + i, &p_zv);
+            float p_c = 0.0f;
+            for (const auto & e : node_dists[(size_t)parent]) {
+                if (e.second == ctok) p_c = e.first;
+            }
+            TEST_ASSERT(p_c > 0.0f && p_c >= p_zv);
+        }
+    }
+
+    // 5. CLI mode parsing and single-step MZE chain certificate (ze_mze_accept_candidate).
+    ZeSpecMode parsed = ZeSpecMode::Off;
+    TEST_ASSERT(parse_ze_spec_mode("standard", parsed) && parsed == ZeSpecMode::Off);
+    TEST_ASSERT(parse_ze_spec_mode("ze", parsed) && parsed == ZeSpecMode::Exact);
+    TEST_ASSERT(parse_ze_spec_mode("mze", parsed) && parsed == ZeSpecMode::Monotone);
+    TEST_ASSERT(!parse_ze_spec_mode("invalid", parsed));
+
+    for (uint64_t seed = 1; seed <= 200; ++seed) {
+        float p_z = 0.0f;
+        const int32_t z = ze_sample_distribution(dist, seed, 7ULL, &p_z);
+        int32_t out_mode = -1;
+        TEST_ASSERT(ze_mze_accept_candidate(10, dist, seed, 7ULL, out_mode));
+        TEST_ASSERT(out_mode == 10);
+        int32_t out_oos = -1;
+        TEST_ASSERT(!ze_mze_accept_candidate(999, dist, seed, 7ULL, out_oos));
+        TEST_ASSERT(out_oos == z);
+        int32_t out_mid = -1;
+        const bool acc_mid = ze_mze_accept_candidate(30, dist, seed, 7ULL, out_mid);
+        TEST_ASSERT(acc_mid == (0.15f >= p_z));
+        TEST_ASSERT(out_mid == (acc_mid ? 30 : z));
+    }
+}
+
+#ifdef LUCE_HAVE_GPU_SAMPLER
+TEST_CASE(ServerUnitFixture, test_gpu_device_distribution_parity) {
+    using namespace luce::common;
+    ggml_backend_t dev = ggml_backend_cuda_init(0);
+    if (!dev) return;
+
+    const int vocab = 257;  // odd vocab exercises unaligned multi-row device pointer
+    std::mt19937_64 rng(2026);
+    std::uniform_real_distribution<float> u(-5.0f, 5.0f);
+    std::vector<float> rows(2 * (size_t)vocab);
+    for (float & x : rows) x = u(rng);
+    rows[17] = 10.5f; rows[83] = 9.8f; rows[200] = 9.1f;
+    rows[vocab + 42] = 11.2f; rows[vocab + 99] = 10.6f; rows[vocab + 12] = 9.9f;
+
+    ggml_init_params ip{};
+    ip.mem_size = ggml_tensor_overhead() * 4 + 4096;
+    ip.no_alloc = true;
+    ggml_context * ctx = ggml_init(ip);
+    TEST_ASSERT(ctx != nullptr);
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vocab, 2);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, dev);
+    TEST_ASSERT(buf != nullptr);
+    ggml_backend_tensor_set(t, rows.data(), 0, rows.size() * sizeof(float));
+    ggml_backend_synchronize(dev);
+
+    const float * d_base = static_cast<const float *>(t->data);
+    void * stream = ggml_backend_cuda_enter_stream(dev);
+
+    struct Case {
+        int row; float temp; int top_k; float top_p;
+        float rep; float freq; float pres;
+        std::vector<int32_t> hist;
+    };
+    const Case cases[] = {
+        {0, 1.0f, 32, 1.0f,  1.0f, 0.0f, 0.0f, {}},
+        {0, 0.9f, 0,  0.92f, 1.0f, 0.0f, 0.0f, {}},
+        {0, 1.0f, 64, 0.95f, 1.0f, 0.0f, 0.0f, {}},
+        {1, 0.8f, 32, 0.90f, 1.3f, 0.4f, 0.5f, {42, 42, 99, 12}},
+    };
+    for (const auto & tc : cases) {
+        SamplerCfg cfg;
+        cfg.temp = tc.temp; cfg.top_k = tc.top_k; cfg.top_p = tc.top_p;
+        cfg.rep_pen = tc.rep; cfg.freq_pen = tc.freq; cfg.pres_pen = tc.pres;
+        std::vector<std::pair<float, int>> cpu_dist, gpu_dist;
+        sampler_distribution(rows.data() + (size_t)tc.row * (size_t)vocab,
+                             vocab, cfg, tc.hist, cpu_dist);
+        TEST_ASSERT(geometric_device_distribution_cuda(
+            d_base + (size_t)tc.row * (size_t)vocab, vocab, cfg, tc.hist, gpu_dist, stream));
+        TEST_ASSERT(gpu_dist.size() == cpu_dist.size());
+        std::unordered_map<int, float> cpu_map, gpu_map;
+        for (const auto & e : cpu_dist) cpu_map[e.second] = e.first;
+        for (const auto & e : gpu_dist) gpu_map[e.second] = e.first;
+        double l1 = 0.0;
+        for (const auto & kv : cpu_map) {
+            auto it = gpu_map.find(kv.first);
+            l1 += std::fabs((double)kv.second - (it != gpu_map.end() ? (double)it->second : 0.0));
+        }
+        TEST_ASSERT(l1 < 1e-3);
+    }
+
+    // Verify unaligned row (row 1, pen_m == 0) in both device distribution and single-sample draw.
+    {
+        SamplerCfg unaligned_cfg;
+        unaligned_cfg.temp = 0.9f;
+        unaligned_cfg.top_k = 32;
+        unaligned_cfg.top_p = 0.95f;
+        std::vector<std::pair<float, int>> cpu_u, gpu_u;
+        sampler_distribution(rows.data() + (size_t)vocab, vocab, unaligned_cfg, {}, cpu_u);
+        TEST_ASSERT(geometric_device_distribution_cuda(
+            d_base + (size_t)vocab, vocab, unaligned_cfg, {}, gpu_u, stream));
+        TEST_ASSERT(gpu_u.size() == cpu_u.size());
+        const int tok = geometric_sample_device_logits_cuda(
+            d_base + (size_t)vocab, vocab, unaligned_cfg, {}, 0.25, stream);
+        TEST_ASSERT(tok >= 0 && tok < vocab);
+    }
+
+    // Unsupported configs fail closed cleanly.
+    std::vector<std::pair<float, int>> fb;
+    SamplerCfg greedy; greedy.temp = 0.0f; greedy.top_k = 16;
+    TEST_ASSERT(!geometric_device_distribution_cuda(d_base, vocab, greedy, {}, fb, stream));
+    SamplerCfg with_minp; with_minp.temp = 1.0f; with_minp.top_k = 16; with_minp.min_p = 0.05f;
+    TEST_ASSERT(!geometric_device_distribution_cuda(d_base, vocab, with_minp, {}, fb, stream));
+
+    geometric_sampler_release_device(0);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(dev);
+}
+#endif

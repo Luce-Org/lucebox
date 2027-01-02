@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "common/zero_entropy_spec.h"
 #include "ggml.h"
 
 #include "common/lora_spec.h"
@@ -144,6 +145,7 @@ struct BackendArgs {
     bool            ddtree_chain_seed = true;
     float           ddtree_tau       = std::numeric_limits<float>::infinity();
     bool            ddtree_tau_explicit = false;
+    ZeSpecMode      spec_verify_mode = ZeSpecMode::Off;
     int             verify_width     = 0;  // chain spec verify width; 0 = adaptive
     bool            use_feature_mirror = false;
 

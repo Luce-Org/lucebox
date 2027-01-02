@@ -700,13 +700,11 @@ bool Qwen35DFlashTarget::supports_tree_verify() const {
     return fast_rollback_;
 }
 
-bool Qwen35DFlashTarget::verify_tree(
+bool Qwen35DFlashTarget::verify_tree_compute(
         int committed,
         const DDTree & tree,
         const std::vector<int32_t> & flat_tokens,
-        int n_alloc,
-        std::vector<int32_t> & posterior_out,
-        std::vector<float> * logits_out) {
+        int n_alloc) {
     if (!fast_rollback_) return false;
     gdn_drop_uncommitted("verify_tree");
     gdn_materialize_snapshot();   // the tree graph writes the live state
@@ -829,6 +827,35 @@ bool Qwen35DFlashTarget::verify_tree(
         std::fprintf(stderr, "verify_tree: compute failed (status=%d)\n", (int)st);
         return false;
     }
+    return true;
+}
+
+bool Qwen35DFlashTarget::verify_tree_device_logits(
+        int committed,
+        const DDTree & tree,
+        const std::vector<int32_t> & flat_tokens,
+        int n_alloc,
+        ggml_tensor *& logits_dev_out,
+        ggml_backend *& backend_out) {
+    logits_dev_out = nullptr;
+    backend_out = nullptr;
+    if (!backend_ || !ggml_backend_is_cuda(backend_)) return false;
+    if (!verify_tree_compute(committed, tree, flat_tokens, n_alloc)) return false;
+    if (!sg_.logits || !sg_.logits->data || sg_.logits->type != GGML_TYPE_F32) return false;
+    logits_dev_out = sg_.logits;
+    backend_out = backend_;
+    return true;
+}
+
+bool Qwen35DFlashTarget::verify_tree(
+        int committed,
+        const DDTree & tree,
+        const std::vector<int32_t> & flat_tokens,
+        int n_alloc,
+        std::vector<int32_t> & posterior_out,
+        std::vector<float> * logits_out) {
+    if (!verify_tree_compute(committed, tree, flat_tokens, n_alloc)) return false;
+    const int N_actual = 1 + tree.n_nodes;
 
     // Posterior = per-node target argmax.
     //

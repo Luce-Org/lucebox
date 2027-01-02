@@ -7,6 +7,7 @@
 #include "geometric_draft_topk_cuda.h"
 #include "pinned_stage.h"
 #include "step_graph.h"
+#include "zero_entropy_spec.h"
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
@@ -791,13 +792,14 @@ bool dflash2_build_tree_device(
         float logit_scale,
         float softcap,
         const std::vector<int32_t> * suffix_chain,
-        int suffix_match_len) {
+        int suffix_match_len,
+        const ZeDraftCtx * ze) {
     out_tree = DDTree{};
     if (!draft_hidden || !lm_head || !backend || q_len < 2 || budget <= 0) return false;
 #if !defined(LUCE_HAVE_DRAFT_TOPK)
     (void)selector_cache_owner; (void)dw; (void)last_tok; (void)chain_seed;
     (void)score_temp; (void)lora; (void)logit_scale; (void)softcap;
-    (void)suffix_chain; (void)suffix_match_len;
+    (void)suffix_chain; (void)suffix_match_len; (void)ze;
     return false;
 #else
     const DraftSelectorWeights & sel = dw.selector;
@@ -920,6 +922,10 @@ bool dflash2_build_tree_device(
                     tmp[(size_t)min_k] = { suffix_lp, stok };
                 }
             }
+        }
+        if (ze && ze->active()) {
+            ze_transform_draft_log_probs(
+                tmp, ze->seed, ze->base_pos + static_cast<uint64_t>(next_depth), ze->beta);
         }
         std::sort(tmp.begin(), tmp.end(),
                   [](const auto & a, const auto & b) { return a.first > b.first; });

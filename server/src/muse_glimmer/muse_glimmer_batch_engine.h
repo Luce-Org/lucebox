@@ -194,6 +194,7 @@ private:
     std::vector<int> restored_kv_tokens_;
     std::vector<uint64_t> restored_kv_generation_;
     std::vector<int> slot_feature_valid_from_;
+    std::vector<uint64_t> slot_ze_seed_;
 
     std::vector<std::unique_ptr<DraftKvState>> slot_draft_kv_, dummy_draft_kv_;
     DraftKvBatchGraphCache batch_draft_graph_cache_;

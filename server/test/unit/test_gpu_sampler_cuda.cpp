@@ -494,3 +494,98 @@ TEST_CASE(GpuSamplerCudaFixture, test_gpu_sampler_min_p_top_p_distribution) {
     }
     TEST_ASSERT_MSG(l1 < 0.03, "GPU-assisted min_p+top_p dist must match CPU reference");
 }
+
+// Device-resident sparse probability extraction (geometric_device_distribution_cuda)
+// must match CPU sampler_distribution() across top_k, top_p, top_k+top_p, penalties,
+// and unaligned multi-row device offsets, and cleanly signal fallback on unsupported inputs.
+TEST_CASE(GpuSamplerCudaFixture, test_gpu_device_distribution_matches_cpu) {
+    if (!gpu_sampler_test_available()) { std::fprintf(stderr, " (skip: no CUDA) "); return; }
+    const int vocab = 257;  // non-multiple of 4 exercises unaligned row 1 offset
+    auto row0 = gpu_test_logits(vocab, 101);
+    auto row1 = gpu_test_logits(vocab, 202);
+    // Boost a few top modes so top_p/top_k cut cleanly within candidate cap.
+    row0[17] = 10.5f; row0[83] = 9.8f; row0[200] = 9.1f; row0[5] = 8.4f;
+    row1[42] = 11.2f; row1[99] = 10.6f; row1[12] = 9.9f; row1[256] = 9.2f;
+
+    std::vector<float> rows(2 * (size_t)vocab);
+    std::copy(row0.begin(), row0.end(), rows.begin());
+    std::copy(row1.begin(), row1.end(), rows.begin() + vocab);
+
+    float * d_rows = nullptr;
+    REQUIRE(cudaMalloc(&d_rows, rows.size() * sizeof(float)) == cudaSuccess);
+    std::unique_ptr<float, decltype(&cudaFree)> guard(d_rows, cudaFree);
+    REQUIRE(cudaMemcpy(d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    struct Case {
+        int row;
+        float temp;
+        int top_k;
+        float top_p;
+        float rep;
+        float freq;
+        float pres;
+        std::vector<int32_t> hist;
+    };
+    const Case cases[] = {
+        {0, 1.0f, 32, 1.0f, 1.0f, 0.0f, 0.0f, {}},
+        {0, 0.9f, 0,  0.92f, 1.0f, 0.0f, 0.0f, {}},
+        {0, 1.0f, 64, 0.95f, 1.0f, 0.0f, 0.0f, {}},
+        {1, 0.8f, 32, 0.90f, 1.3f, 0.4f, 0.5f, {42, 42, 99, 12}},
+    };
+    for (const auto & tc : cases) {
+        SamplerCfg cfg;
+        cfg.temp = tc.temp;
+        cfg.top_k = tc.top_k;
+        cfg.top_p = tc.top_p;
+        cfg.rep_pen = tc.rep;
+        cfg.freq_pen = tc.freq;
+        cfg.pres_pen = tc.pres;
+
+        const float * h_row = rows.data() + (size_t)tc.row * (size_t)vocab;
+        const float * d_row = d_rows + (size_t)tc.row * (size_t)vocab;
+
+        std::vector<std::pair<float, int>> cpu_dist, gpu_dist;
+        sampler_distribution(h_row, vocab, cfg, tc.hist, cpu_dist);
+        const bool ok = geometric_device_distribution_cuda(d_row, vocab, cfg, tc.hist, gpu_dist);
+        TEST_ASSERT_MSG(ok, "geometric_device_distribution_cuda must succeed for supported top_k/top_p");
+        TEST_ASSERT_MSG(gpu_dist.size() == cpu_dist.size(), "support size must match CPU sampler_distribution");
+
+        // Also verify device single-sample draw on the same (possibly unaligned) row.
+        const int sampled = geometric_sample_device_logits_cuda(d_row, vocab, cfg, tc.hist, 0.25);
+        TEST_ASSERT_MSG(sampled >= 0 && sampled < vocab, "device sample must return a valid token id");
+
+        std::unordered_map<int, float> cpu_map, gpu_map;
+        double gpu_sum = 0.0;
+        for (const auto & e : cpu_dist) cpu_map[e.second] = e.first;
+        for (const auto & e : gpu_dist) { gpu_map[e.second] = e.first; gpu_sum += e.first; }
+        TEST_ASSERT_MSG(std::fabs(gpu_sum - 1.0) < 1e-4, "GPU distribution must sum to 1");
+        double l1 = 0.0;
+        for (const auto & kv : cpu_map) {
+            const auto it = gpu_map.find(kv.first);
+            l1 += std::fabs((double)kv.second - (it != gpu_map.end() ? (double)it->second : 0.0));
+        }
+        TEST_ASSERT_MSG(l1 < 1e-3, "GPU distribution must match CPU sampler_distribution (L1 < 1e-3)");
+    }
+
+    // Unsupported configs must return false cleanly so callers fall back to CPU.
+    std::vector<std::pair<float, int>> fallback_dist;
+    {
+        SamplerCfg greedy; greedy.temp = 0.0f; greedy.top_k = 32;
+        TEST_ASSERT_MSG(!geometric_device_distribution_cuda(d_rows, vocab, greedy, {}, fallback_dist),
+                        "temp<=0 must fall back");
+        SamplerCfg with_min_p; with_min_p.temp = 1.0f; with_min_p.top_k = 32; with_min_p.min_p = 0.05f;
+        TEST_ASSERT_MSG(!geometric_device_distribution_cuda(d_rows, vocab, with_min_p, {}, fallback_dist),
+                        "min_p>0 must fall back");
+        SamplerCfg plain_temp; plain_temp.temp = 1.0f;
+        TEST_ASSERT_MSG(!geometric_device_distribution_cuda(d_rows, vocab, plain_temp, {}, fallback_dist),
+                        "plain temp without top_k/top_p must fall back");
+    }
+
+    // All -INFINITY row must fail closed without NaN/garbage.
+    std::vector<float> neg_inf(vocab, -INFINITY);
+    REQUIRE(cudaMemcpy(d_rows, neg_inf.data(), vocab * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    SamplerCfg topk_cfg; topk_cfg.temp = 1.0f; topk_cfg.top_k = 16;
+    TEST_ASSERT_MSG(!geometric_device_distribution_cuda(d_rows, vocab, topk_cfg, {}, fallback_dist),
+                    "all -INF logits must fall back cleanly");
+    TEST_ASSERT_MSG(fallback_dist.empty(), "fallback output must stay empty");
+}

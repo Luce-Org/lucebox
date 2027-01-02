@@ -65,6 +65,12 @@ public:
                      int n_alloc,
                      std::vector<int32_t> & posterior_out,
                      std::vector<float> * logits_out = nullptr) override;
+    bool verify_tree_device_logits(int committed,
+                                   const DDTree & tree,
+                                   const std::vector<int32_t> & flat_tokens,
+                                   int n_alloc,
+                                   ggml_tensor *& logits_dev_out,
+                                   ggml_backend *& backend_out) override;
     bool rollback_to_tree(int committed,
                           const DDTree & tree,
                           const std::vector<int> & accepted_dfs) override;
@@ -182,6 +188,11 @@ private:
     // SpecLA chain commit: DeltaConstruct over the accepted prefix plus a
     // fused shift/append of raw convolution factors.
     bool rollback_to_specla(int base_pos, int commit_n);
+
+    bool verify_tree_compute(int committed,
+                             const DDTree & tree,
+                             const std::vector<int32_t> & flat_tokens,
+                             int n_alloc);
 
     // Cached vector form of capture layer IDs (built once in constructor).
     std::vector<int> capture_ids_;

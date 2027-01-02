@@ -2077,8 +2077,10 @@ BatchEngine::StepResult DeepSeek4BatchEngine::batched_dspark_step(
                     b_.w_.n_vocab, bslot.sampler, spec_row_hist_,
                     spec_dist_rows_[(size_t) k]);
             }
+            const ZeSpecMode slot_ze_mode =
+                ze_spec_eligible(bslot.sampler) ? b_.cfg_.spec_verify_mode : ZeSpecMode::Off;
             const DSparkSampleStep sample =
-                dspark_spec_sample_accept(spec_dist_rows_, dtok, q, bslot.rng);
+                dspark_spec_sample_accept(spec_dist_rows_, dtok, q, bslot.rng, slot_ze_mode);
             accept = sample.accept;
             bonus = sample.bonus;
         }

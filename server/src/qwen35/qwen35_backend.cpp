@@ -4465,6 +4465,9 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
 
     int n_generated     = 0;
     int n_draft_steps   = 0;
+    const ZeSpecMode ze_mode = cfg_.spec_verify_mode;
+    const bool ze_active = sampled_verify && (ze_mode != ZeSpecMode::Off) && ze_spec_eligible(sampler_);
+    const uint64_t ze_seed = ze_active ? (sampler_rng_() | 1ULL) : 0ULL;
     SpecAcceptanceStats acceptance;
     int n_hint_proposed = 0;
     int n_hint_accepted = 0;
@@ -4993,16 +4996,30 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                             std::fprintf(stderr,
                                 "[qwen35-spec] DFlash2 selector scores active for DDTree candidates\n");
                         }
+                        const bool eff_chain_seed =
+                            (ze_active && ze_mode == ZeSpecMode::Exact) ? false : cfg_.ddtree_chain_seed;
                         DDTreeConditionalTopK selector_topk =
                             [&](const std::vector<int32_t> & prefix, int next_depth,
                                 std::vector<float> & lp, std::vector<int32_t> & ids) -> bool {
                             if (!sc.topk(prefix, next_depth, lp, ids)) return false;
                             if ((int)lp.size() > K) { lp.resize((size_t)K); ids.resize((size_t)K); }
+                            if (ze_active && ze_mode == ZeSpecMode::Exact) {
+                                std::vector<std::pair<float, int32_t>> cands(lp.size());
+                                for (size_t k = 0; k < lp.size(); ++k) cands[k] = {lp[k], ids[k]};
+                                ze_transform_draft_log_probs(
+                                    cands, ze_seed, static_cast<uint64_t>(committed + next_depth), kZeDefaultBeta);
+                                std::sort(cands.begin(), cands.end(),
+                                          [](const auto & a, const auto & b) { return a.first > b.first; });
+                                for (size_t k = 0; k < cands.size(); ++k) {
+                                    lp[k] = cands[k].first;
+                                    ids[k] = cands[k].second;
+                                }
+                            }
                             return true;
                         };
                         tree = build_ddtree_conditional(
                             selector_topk, L, K, cfg_.ddtree_budget,
-                            cfg_.ddtree_chain_seed, cfg_.ddtree_tau);
+                            eff_chain_seed, cfg_.ddtree_tau);
                         selector_tree_ok = tree.n_nodes > 0;
                     }
                     profile_add(profile_project_s, profile_project_start);
@@ -5047,10 +5064,27 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
                     return false;
                 }
                 profile_add(profile_project_s, profile_project_start);
+                if (ze_active && ze_mode == ZeSpecMode::Exact) {
+                    std::vector<std::pair<float, int32_t>> cands((size_t)K);
+                    for (int d = 1; d <= L; ++d) {
+                        const size_t off = (size_t)d * (size_t)K;
+                        for (int k = 0; k < K; ++k) cands[(size_t)k] = {top_lp[off + k], top_ids[off + k]};
+                        ze_transform_draft_log_probs(
+                            cands, ze_seed, static_cast<uint64_t>(committed + d), kZeDefaultBeta);
+                        std::sort(cands.begin(), cands.end(),
+                                  [](const auto & a, const auto & b) { return a.first > b.first; });
+                        for (int k = 0; k < K; ++k) {
+                            top_lp[off + k] = cands[(size_t)k].first;
+                            top_ids[off + k] = cands[(size_t)k].second;
+                        }
+                    }
+                }
+                const bool eff_chain_seed =
+                    (ze_active && ze_mode == ZeSpecMode::Exact) ? false : cfg_.ddtree_chain_seed;
                 tree = build_ddtree(
                     top_lp.data() + (size_t)K,
                     top_ids.data() + (size_t)K,
-                    L, K, cfg_.ddtree_budget, cfg_.ddtree_chain_seed,
+                    L, K, cfg_.ddtree_budget, eff_chain_seed,
                     cfg_.ddtree_tau);
                 }
             }
@@ -5078,9 +5112,16 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
 
             std::vector<int32_t> posterior;
             std::vector<float>   node_logits;
+            ggml_tensor * dev_tree_logits = nullptr;
+            ggml_backend_t dev_tree_backend = nullptr;
+            bool used_dev_tree_logits = false;
             const auto profile_verify_start = profile_start();
-            if (!target->verify_tree(committed, tree, flat_tokens, N, posterior,
-                                     sampled_verify ? &node_logits : nullptr)) {
+            if (sampled_verify &&
+                target->verify_tree_device_logits(committed, tree, flat_tokens, N,
+                                                  dev_tree_logits, dev_tree_backend)) {
+                used_dev_tree_logits = true;
+            } else if (!target->verify_tree(committed, tree, flat_tokens, N, posterior,
+                                            sampled_verify ? &node_logits : nullptr)) {
                 std::fprintf(stderr, "spec-decode: verify_tree failed\n");
                 step_graph_destroy(draft_sg);
                 return false;
@@ -5093,23 +5134,91 @@ bool Qwen35Backend::do_spec_decode(int committed, ThinkingBudget & budget,
             if (!sampled_verify) {
                 accepted =
                     follow_verified_tree(tree, posterior.data(), next_token, &bonus_node);
+            } else if (ze_active) {
+                const int vocab = w_.n_vocab;
+                const bool has_pen = ze_sampler_has_penalties(sampler_);
+                const std::vector<int32_t> empty_hist;
+                std::vector<float> row_buf;
+                const bool dev_ready = used_dev_tree_logits && dev_tree_logits &&
+                                       dev_tree_logits->data && dev_tree_backend;
+                const float * d_base = nullptr;
+                void * stream = nullptr;
+#ifdef LUCE_HAVE_GPU_SAMPLER
+                if (gpu_sampler_enabled() && !sampler_.constraint &&
+                    dev_ready && ggml_backend_is_cuda(dev_tree_backend)) {
+                    d_base = static_cast<const float *>(dev_tree_logits->data);
+                    stream = ggml_backend_cuda_enter_stream(dev_tree_backend);
+                }
+#endif
+                auto eval_row = [&](int node, const std::vector<int32_t> & hist,
+                                    std::vector<std::pair<float, int>> & dist) -> bool {
+                    return ze_eval_logits_row_dist(
+                        d_base, 1 + tree.n_nodes, stream, node, vocab, sampler_, hist, has_pen,
+                        [&](int n) -> const float * {
+                            if (dev_ready) {
+                                row_buf.resize((size_t)vocab);
+                                ggml_backend_tensor_get(dev_tree_logits, row_buf.data(),
+                                                        (size_t)n * (size_t)vocab * sizeof(float),
+                                                        (size_t)vocab * sizeof(float));
+                                return row_buf.data();
+                            }
+                            if ((size_t)(n + 1) * (size_t)vocab > node_logits.size()) return nullptr;
+                            return node_logits.data() + (size_t)n * (size_t)vocab;
+                        },
+                        dist);
+                };
+                ZeTreeVerifyResult ze_res;
+                const bool ze_ok = ze_verify_tree(
+                    ze_mode, tree, last_tok, ze_seed, static_cast<uint64_t>(committed),
+                    has_pen ? out_tokens : empty_hist, has_pen, eval_row,
+                    [&](int32_t tok) { return target->is_eos(tok); },
+                    [&](int32_t, int) { return true; }, ze_res);
+                if (!ze_ok || ze_res.bonus_token < 0) {
+                    step_graph_destroy(draft_sg);
+                    return false;
+                }
+                accepted = std::move(ze_res.accepted_nodes);
+                next_token = ze_res.bonus_token;
             } else {
                 accepted.reserve((size_t)tree.n_nodes + 1);
                 accepted.push_back(0);
                 std::vector<int32_t> hist = out_tokens;
                 hist.push_back(last_tok);
                 const int vocab = w_.n_vocab;
-                int cur = 0;
-                int stok = sample_logits(node_logits.data() + (size_t)cur * vocab,
+                std::vector<float> row_buf;
+                auto sample_tree_row = [&](int node) -> int {
+                    if (used_dev_tree_logits && dev_tree_logits && dev_tree_logits->data && dev_tree_backend) {
+#ifdef LUCE_HAVE_GPU_SAMPLER
+                        if (gpu_sampler_enabled() && !sampler_.constraint && ggml_backend_is_cuda(dev_tree_backend)) {
+                            const float * d_row = static_cast<const float *>(dev_tree_logits->data) +
+                                                  (size_t)node * (size_t)vocab;
+                            void * stream = ggml_backend_cuda_enter_stream(dev_tree_backend);
+                            const auto rng_save = sampler_rng_;
+                            std::uniform_real_distribution<double> u01(0.0, 1.0);
+                            const int tok = geometric_sample_device_logits_cuda(
+                                d_row, vocab, sampler_, hist, u01(sampler_rng_), stream);
+                            if (tok >= 0) return tok;
+                            sampler_rng_ = rng_save;
+                        }
+#endif
+                        row_buf.resize((size_t)vocab);
+                        ggml_backend_tensor_get(dev_tree_logits, row_buf.data(),
+                                                (size_t)node * (size_t)vocab * sizeof(float),
+                                                (size_t)vocab * sizeof(float));
+                        return sample_logits(row_buf.data(), vocab, sampler_, hist, sampler_rng_);
+                    }
+                    return sample_logits(node_logits.data() + (size_t)node * (size_t)vocab,
                                          vocab, sampler_, hist, sampler_rng_);
+                };
+                int cur = 0;
+                int stok = sample_tree_row(cur);
                 while (true) {
                     auto it = tree.child_maps[cur].find(stok);
                     if (it == tree.child_maps[cur].end()) break;
                     cur = it->second;
                     accepted.push_back(cur);
                     hist.push_back(stok);
-                    stok = sample_logits(node_logits.data() + (size_t)cur * vocab,
-                                         vocab, sampler_, hist, sampler_rng_);
+                    stok = sample_tree_row(cur);
                 }
                 next_token = stok;
             }

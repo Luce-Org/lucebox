@@ -952,6 +952,10 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                               mtp_depth_ > 0;
     const bool use_stochastic_spec =
         spec_allowed && !mtp_debug && stochastic_spec_eligible(sampler_);
+    const bool use_mze =
+        use_stochastic_spec && cfg_.spec_verify_mode == ZeSpecMode::Monotone &&
+        ze_spec_eligible(sampler_);
+    const bool draft_stochastic = use_stochastic_spec && !use_mze;
     const bool use_gpu_greedy =
         spec_allowed && !mtp_debug && gpu_argmax_enabled() &&
         sample_logits_is_argmax(sampler_);
@@ -959,7 +963,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
     const bool no_penalties = (sampler_.rep_pen <= 1.0f && sampler_.freq_pen == 0.0f && sampler_.pres_pen == 0.0f);
     const bool gpu_cand_ok = gpu_argmax_enabled();
     const bool draft_use_topk =
-        use_stochastic_spec && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
+        draft_stochastic && no_penalties && gpu_cand_ok && vocab > kSpecTopK &&
         w_.mtp.layer.expert_on_target;
     const bool target_topk_eligible =
         (sampler_.min_p > 0.0f) || (sampler_.top_k > 0 && sampler_.top_k < kSpecTopK);
@@ -990,7 +994,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
             std::vector<float> draft_top_vals;
             std::vector<int32_t> draft_hist;
             bool draft_ok = true;
-            if (use_gpu_greedy && w_.tok_embd_gpu && w_.mtp.layer.expert_on_target) {
+            if ((use_gpu_greedy || use_mze) && w_.tok_embd_gpu && w_.mtp.layer.expert_on_target) {
                 std::vector<float> cur_embed((size_t) w_.n_embd);
                 if (!w_.embedder.embed(&next_tok, 1, cur_embed.data()) ||
                     !nemochonk_mtp_draft_chain(backend_, expert_backend_, w_, cache_,
@@ -999,7 +1003,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                     draft_ok = false;
                 }
             } else {
-                if (use_stochastic_spec) {
+                if (draft_stochastic) {
                     draft_dists.resize((size_t) k);
                     if (!no_penalties) {
                         const size_t keep = (size_t) std::max(0, sampler_.rep_window);
@@ -1016,7 +1020,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                         !nemochonk_mtp_draft(backend_, expert_backend_, draft_sched_, w_, cache_,
                                              pos + i, cur_embed.data(), cur_hidden.data(),
                                              best_tok, d_hidden,
-                                             (mtp_debug || (use_stochastic_spec && !draft_use_topk)) ? &d_logits : nullptr,
+                                             (mtp_debug || (draft_stochastic && !draft_use_topk)) ? &d_logits : nullptr,
                                              draft_use_topk ? kSpecTopK : 0,
                                              draft_use_topk ? &draft_top_ids : nullptr,
                                              draft_use_topk ? &draft_top_vals : nullptr)) {
@@ -1035,7 +1039,7 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                         std::fprintf(stderr, "[mtp-debug] draft i=0 argmax=%d best=%.3f lo=%.3f hi=%.3f bad=%zu h0=%.4f h1=%.4f\n",
                                      best_tok, d_logits[(size_t) best_tok], lo, hi, bad, d_hidden[0], d_hidden[1]);
                     }
-                    if (use_stochastic_spec) {
+                    if (draft_stochastic) {
                         auto & q_dist = draft_dists[(size_t) i];
                         bool ok_q = false;
                         if (draft_use_topk && !draft_top_ids.empty()) {
@@ -1157,13 +1161,16 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                     const float * row = fetch_row(r);
                     sampler_distribution(row, vocab, sampler_, result.tokens, p_dist);
                 };
+                const uint64_t mze_seed = use_mze ? (sampler_rng_() | 1ULL) : 0ULL;
                 for (int i = 0; i < k; ++i) {
                     const auto ts0 = std::chrono::steady_clock::now();
                     build_target_dist(i);
                     int32_t s = -1;
                     const bool keep = !p_dist.empty() &&
-                        stochastic_spec_accept_or_residual(
-                            dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, sampler_rng_, s);
+                        (use_mze
+                            ? ze_mze_accept_candidate(dr[(size_t) i], p_dist, mze_seed, static_cast<uint64_t>(i), s)
+                            : stochastic_spec_accept_or_residual(
+                                dr[(size_t) i], p_dist, draft_dists[(size_t) i], vocab, sampler_rng_, s));
                     if (s < 0) {
                         s = sample_logits(fetch_row(i), vocab, sampler_, result.tokens, sampler_rng_);
                     }
@@ -1188,7 +1195,9 @@ bool NemochonkBackend::decode_loop(const GenerateRequest & req, const DaemonIO &
                     const auto ts0 = std::chrono::steady_clock::now();
                     build_target_dist(k);
                     int32_t s = !p_dist.empty()
-                        ? sampler_draw(p_dist, unif(sampler_rng_))
+                        ? (use_mze
+                            ? ze_sample_distribution(p_dist, mze_seed, static_cast<uint64_t>(k))
+                            : sampler_draw(p_dist, unif(sampler_rng_)))
                         : sample_logits(fetch_row(k), vocab, sampler_, result.tokens, sampler_rng_);
                     s = budget.apply(s).token;
                     if (prof) sample_ms += seconds_since(ts0) * 1e3;

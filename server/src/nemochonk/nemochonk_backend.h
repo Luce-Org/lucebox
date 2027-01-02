@@ -3,6 +3,7 @@
 
 #include "common/model_backend.h"
 #include "common/paged_attention_config.h"
+#include "common/zero_entropy_spec.h"
 #include "pflash/pflash_drafter.h"
 #include "placement/placement_config.h"
 
@@ -34,6 +35,7 @@ struct NemochonkBackendConfig {
     std::string     model_path;
     DevicePlacement device;
     std::optional<DevicePlacement> expert_device;  // routed expert stacks
+    ZeSpecMode      spec_verify_mode = ZeSpecMode::Off;
     std::string     mmproj_path;                   // vision projector; empty = text only
     int             mmproj_gpu = -1;               // optional GPU for the projector (-1 = target)
     size_t          max_request_images = MAX_REQUEST_IMAGES;

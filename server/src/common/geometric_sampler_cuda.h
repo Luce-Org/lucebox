@@ -99,6 +99,17 @@ int geometric_sample_device_logits_cuda(const float * d_logits,
                                         double r_uniform,
                                         void * stream = nullptr);
 
+// Device-resident exact sparse probability distribution extractor for top_k
+// and/or top_p sampling without full-vocab D2H copy. Populates `out_dist` with
+// normalized (prob, token_id) pairs sorted descending by logit; returns false
+// when the caller should fall back to host sampler_distribution().
+bool geometric_device_distribution_cuda(const float * d_logits,
+                                        int vocab,
+                                        const SamplerCfg & cfg,
+                                        const std::vector<int32_t> & history,
+                                        std::vector<std::pair<float, int>> & out_dist,
+                                        void * stream = nullptr);
+
 // Free calling thread's device scratch if allocated on `device`.
 void geometric_sampler_release_device(int device);
 

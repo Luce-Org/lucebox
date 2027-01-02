@@ -121,6 +121,7 @@ bool dflash2_score_candidates(const DraftWeights & dw,
 
 
 struct DDTree;
+struct ZeDraftCtx;
 bool dflash2_build_tree_device(
     DFlash2BatchSelectorCache & cache,
     const DraftWeights & dw,
@@ -137,6 +138,7 @@ bool dflash2_build_tree_device(
     float logit_scale = 1.0f,
     float softcap = 0.0f,
     const std::vector<int32_t> * suffix_chain = nullptr,
-    int suffix_match_len = 0);
+    int suffix_match_len = 0,
+    const ZeDraftCtx * ze = nullptr);
 
 }  // namespace luce::common

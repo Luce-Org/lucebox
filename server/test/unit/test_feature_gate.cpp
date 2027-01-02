@@ -1204,6 +1204,41 @@ void test_feature_gate_lora_by_architecture_and_placement() {
     CHECK(!gate_result(nan_scale, "qwen35", PlacementBackend::Hip).empty());
 }
 
+void test_feature_gate_spec_verify_warnings() {
+    // --spec-verify warnings: silent across verified backends.
+    BackendArgs sv;
+    sv.model_path = "/nonexistent/model.gguf";
+    sv.device.backend = PlacementBackend::Hip;
+    sv.device.gpu = 0;
+    sv.spec_verify_mode = ZeSpecMode::Monotone;
+    for (const char * arch : {"muse_glimmer", "muse-glimmer", "nemochonk",
+                              "deepseek4", "deepseek41", "qwen35", "qwen35moe"}) {
+        CHECK(collect_feature_warnings(sv, arch).empty());
+    }
+    // Exact ZE mode applies to DDTree models; warns on chain-only models.
+    BackendArgs sv_exact = sv;
+    sv_exact.spec_verify_mode = ZeSpecMode::Exact;
+    for (const char * arch : {"muse_glimmer", "muse-glimmer", "qwen35", "qwen35moe"}) {
+        CHECK(collect_feature_warnings(sv_exact, arch).empty());
+    }
+    for (const char * arch : {"nemochonk", "deepseek4", "deepseek41"}) {
+        CHECK(!collect_feature_warnings(sv_exact, arch).empty());
+    }
+    // Warns cleanly on architectures without --spec-verify support and layer-split qwen35.
+    for (const char * arch : {"qwen3", "bailingmoe3", "gemma4", "laguna",
+                              "qwen4exp", "inkling2", "inkling2_loop"}) {
+        const auto warns = collect_feature_warnings(sv, arch);
+        CHECK(!warns.empty());
+        CHECK(warns[0].find("--spec-verify") != std::string::npos);
+    }
+    BackendArgs split_sv = sv;
+    split_sv.device.split_mode = TargetSplitMode::Layer;
+    split_sv.device.layer_split_gpus = {0, 1};
+    split_sv.device.layer_split_backends = {PlacementBackend::Hip, PlacementBackend::Hip};
+    CHECK(collect_feature_warnings(split_sv, "muse_glimmer").empty());
+    CHECK(!collect_feature_warnings(split_sv, "qwen35").empty());
+}
+
 };
 }  // namespace
 
@@ -1241,4 +1276,5 @@ TEST_CASE(FeatureGateFixture, feature_gate_suite) {
     test_feature_gate_ple_requires_qwen4exp();
     test_feature_gate_muse_glimmer_and_nemochonk_pflash_and_concurrency();
     test_feature_gate_lora_by_architecture_and_placement();
+    test_feature_gate_spec_verify_warnings();
 }

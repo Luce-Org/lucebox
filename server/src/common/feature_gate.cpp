@@ -577,6 +577,19 @@ std::vector<std::string> collect_feature_warnings(
                arch_supports_draft_swa(arch, false),
                split, arch, "--draft-swa", "draft sliding-window attention");
 
+    const bool spec_verify_tree_mono =
+        arch == "qwen35" || arch == "qwen35moe" || arch_is_muse_glimmer_family(arch);
+    const bool spec_verify_chain_mono =
+        arch == "nemochonk" || arch_is_deepseek4_family(arch);
+    const bool spec_verify_mono =
+        spec_verify_tree_mono ||
+        (spec_verify_chain_mono && args.spec_verify_mode == ZeSpecMode::Monotone);
+    const bool spec_verify_here =
+        spec_verify_mono && (!split || arch_is_muse_glimmer_family(arch));
+    warn_inert(out, args.spec_verify_mode != ZeSpecMode::Off,
+               spec_verify_here, spec_verify_mono,
+               split, arch, "--spec-verify", "sampled speculative verification");
+
     // MoE-only backend requests. These drive the LUCE_QWEN35MOE_* /
     // LUCE_LAGUNA_* env vars, which a dense backend never reads.
     if (args.routing_stats_requested && !arch_has_expert_offload(arch)) {
