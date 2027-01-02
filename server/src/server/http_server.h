@@ -1028,14 +1028,11 @@ private:
     }
     // Prompt preparation keeps PFlash out of the decode path.
     PreparedPrompt prepare_prompt(const ParsedRequest & req);
-    // Concurrent dense Qwen3.5, Muse Glimmer, and NemoChonk serving compress
-    // on the scheduler's PFlash thread (scheduler.cpp), for prompts up to
-    // --max-ctx; other engines keep their paths.
+    // Concurrent architectures with pflash_concurrent compress on the
+    // scheduler's PFlash thread (scheduler.cpp), for prompts up to --max-ctx.
     bool pflash_concurrent_serving() {
         return backend_.batch_engine() != nullptr &&
-               (config_.arch == "qwen35" ||
-                luce::common::arch_is_muse_glimmer_family(config_.arch) ||
-                config_.arch == "nemochonk") &&
+               luce::common::arch_supports_concurrent_pflash(config_.arch) &&
                http_pflash_active();
     }
     std::string apply_pflash_compression(const ParsedRequest & req,

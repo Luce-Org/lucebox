@@ -60,8 +60,20 @@ LUCE_ARCH_FIELD_TRAIT(has_ddtree_mode,       ddtree_mode);
 LUCE_ARCH_FIELD_TRAIT(has_max_verify_tokens, max_verify_tokens);
 LUCE_ARCH_FIELD_TRAIT(has_paged_attention,   paged_attention);
 LUCE_ARCH_FIELD_TRAIT(has_loras,             loras);
+LUCE_ARCH_FIELD_TRAIT(has_max_concurrency,   max_concurrency);
+LUCE_ARCH_FIELD_TRAIT(has_kv_pool_tokens,    kv_pool_tokens);
+LUCE_ARCH_FIELD_TRAIT(has_kv_pool_reserve_bytes, kv_pool_reserve_bytes);
+LUCE_ARCH_FIELD_TRAIT(has_pflash_gpu,        pflash_gpu);
+LUCE_ARCH_FIELD_TRAIT(has_pflash_bytes,      pflash_bytes);
+LUCE_ARCH_FIELD_TRAIT(has_pflash_bytes_per_token, pflash_bytes_per_token);
 
 #undef LUCE_ARCH_FIELD_TRAIT
+
+template <class T>
+struct has_pflash_reserve_fields : std::bool_constant<
+    has_pflash_gpu<T>::value &&
+    has_pflash_bytes<T>::value &&
+    has_pflash_bytes_per_token<T>::value> {};
 
 // DDTree reaches qwen35's layer-split path as a max_verify_tokens budget
 // rather than a ddtree_mode flag, so either field counts as a carrier.
@@ -137,6 +149,48 @@ LUCE_CHECK_ARCH_OPTION("muse-glimmer", MuseGlimmerBackendConfig,
 LUCE_CHECK_ARCH_OPTION("qwen35", Qwen35Config, Qwen35LayerSplitAdapterConfig,
                          has_draft_block_size, draft_block_size);
 
+// Concurrency and resident-PFlash config wiring cross-check. qwen35moe shares
+// Qwen35Config with dense qwen35 so it is checked via dispatch (not field
+// presence); every other architecture must carry the exact fields its row promises.
+#define LUCE_CHECK_ARCH_RUNTIME_FIELDS(arch_name, Mono)                       \
+    static_assert(                                                            \
+        has_max_concurrency<Mono>::value ==                                   \
+            (arch_capabilities(arch_name).full_cache_concurrency ||           \
+             arch_capabilities(arch_name).paged_attn != FeatureSupport::Never),\
+        arch_name ": monolithic config and capability table disagree on "     \
+        "max_concurrency");                                                   \
+    static_assert(                                                            \
+        has_kv_pool_tokens<Mono>::value ==                                    \
+            (arch_capabilities(arch_name).paged_attn != FeatureSupport::Never),\
+        arch_name ": monolithic config and capability table disagree on "     \
+        "kv_pool_tokens");                                                    \
+    static_assert(                                                            \
+        has_kv_pool_reserve_bytes<Mono>::value ==                             \
+            (arch_capabilities(arch_name).pflash_concurrent &&                \
+             arch_capabilities(arch_name).paged_attn != FeatureSupport::Never),\
+        arch_name ": monolithic config and capability table disagree on "     \
+        "kv_pool_reserve_bytes");                                             \
+    static_assert(                                                            \
+        has_pflash_reserve_fields<Mono>::value ==                             \
+            arch_capabilities(arch_name).pflash_reserve_budget,               \
+        arch_name ": monolithic config and capability table disagree on "     \
+        "pflash_reserve_budget")
+
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("qwen35",        Qwen35Config);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("bailingmoe3",   BailingMoe3Config);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("qwen4exp",      Qwen4ExpBackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("laguna",        LagunaBackendArgs);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("qwen3",         Qwen3BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("muse_glimmer",  MuseGlimmerBackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("muse-glimmer",  MuseGlimmerBackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("gemma4",        Gemma4BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("deepseek4",     DeepSeek4BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("deepseek41",    DeepSeek4BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("inkling2_loop", Inkling2BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("inkling2",      Inkling2BackendConfig);
+LUCE_CHECK_ARCH_RUNTIME_FIELDS("nemochonk",     NemochonkBackendConfig);
+
+#undef LUCE_CHECK_ARCH_RUNTIME_FIELDS
 #undef LUCE_CHECK_ARCH
 #undef LUCE_CHECK_ARCH_OPTION
 

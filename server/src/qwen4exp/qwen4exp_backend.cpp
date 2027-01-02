@@ -1,5 +1,6 @@
 #include "qwen4exp_backend.h"
 #include "qwen4exp_chunk.h"
+#include "qwen4exp_fit_policy.h"
 #include "qwen4exp_graph.h"
 #include "qwen4exp_recall.h"
 #include "qwen35/qwen35_image_request.h"
@@ -273,6 +274,7 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
         size_t snapshot_keep, size_t reserved, int restore_spacing, size_t * chosen_required_out) {
     if (slots < 1 || resident_slots < 1 || resident_slots > slots) return 0;
     const size_t free_now = qwen4exp_free_memory(backend);
+    const size_t reserve_deficit = reserved > free_now ? reserved - free_now : 0;
     const size_t available = free_now > reserved ? free_now - reserved : 0;
     size_t shadow = 0, shadow_tmp = 0;
     if (w.gfx1151) {
@@ -447,14 +449,28 @@ int qwen4exp_select_chunk(ggml_backend_t backend, const Qwen4ExpWeights & w,
     if (plan) {
         const size_t floor = chunk_workspace(std::min({check_floor, max_rows, cache.max_ctx}));
         plan->available = available;
-        plan->required = floor == SIZE_MAX ? SIZE_MAX : fixed + floor + available / 10;
-        // Every slot's attention and indexer rows on the target; only this cache adds the MTP draft layer's.
+        if (floor == SIZE_MAX) {
+            plan->required = SIZE_MAX;
+        } else {
+            const size_t base_req = fixed + floor + available / 10;
+            plan->required = base_req > SIZE_MAX - reserve_deficit
+                ? SIZE_MAX
+                : base_req + reserve_deficit;
+        }
+        // Every slot's context-proportional attention/indexer rows on the target;
+        // under KVFlash, attn_k/attn_v are fixed at the pool size and do not shrink
+        // with max_ctx. Count MTP rows across all slots that carry MTP.
         size_t rows = 0, layer = 0;
         for (const auto * group : {&cache.attn_k, &cache.attn_v, &cache.indexer_raw, &cache.indexer_k}) {
-            for (const ggml_tensor * t : *group) if (t && t->buffer == cache.buf) rows += ggml_nbytes(t);
+            const bool fixed_pool_tensor =
+                cache.kvflash != nullptr && (group == &cache.attn_k || group == &cache.attn_v);
+            if (!fixed_pool_tensor) {
+                for (const ggml_tensor * t : *group) if (t && t->buffer == cache.buf) rows += ggml_nbytes(t);
+            }
             if (!group->empty() && group->front()) layer += ggml_nbytes(group->front());
         }
-        const size_t mtp_rows = (cache.mtp_k ? ggml_nbytes(cache.mtp_k) : 0) + (cache.mtp_v ? ggml_nbytes(cache.mtp_v) : 0);
+        const size_t mtp_rows_one = (cache.mtp_k ? ggml_nbytes(cache.mtp_k) : 0) + (cache.mtp_v ? ggml_nbytes(cache.mtp_v) : 0);
+        const size_t mtp_rows = (slot_mtp ? (size_t) slots : 1u) * mtp_rows_one;
         plan->position_bytes = ((size_t) slots * rows + mtp_rows) / cache.max_ctx + 1;
         plan->layer_bytes = (size_t) slots * layer;
         if (plan->required > available) return 0;   // the context fit moves on without searching smaller chunks
@@ -602,49 +618,80 @@ bool Qwen4ExpBackend::load_target() {
     if (weights_.expert_backend && (cfg_.expert_placement_path.empty() || cfg_.max_concurrency > 1)) {
         load_qwen4exp_read_ahead(weights_);
     }
+    // --max-ctx auto starts from the model's trained context (up to 1M on Qwen4-35B-A3B).
+    // Cap within QSA's 256K (262,144) sparse ceiling BEFORE sizing the KVFlash pool so
+    // 1M trained contexts do not inflate recall/PFlash reserves by 4x or disable pool_qsa.
+    const int ratio = weights_.compress_ratios.empty() ? 1 :
+        std::max(1, *std::max_element(weights_.compress_ratios.begin(), weights_.compress_ratios.end()));
+    const bool qsa_active = weights_.qsa && ratio > 1;
+    static_assert(kQwen4ExpStableQsaMaxCtx == kQwen4ExpStableQsaMaxCtxPolicy,
+                  "qwen4exp_fit_policy.h QSA cap must match qwen4exp_graph.h");
+    const size_t qsa_cap = qsa_active ? (size_t) kQwen4ExpStableQsaMaxCtx : (size_t) cfg_.device.max_ctx;
+    cfg_.device.max_ctx = qwen4exp_fit_ctx_ceiling(
+        cfg_.device.max_ctx, cfg_.device.fit_ctx, qsa_active, (int) kQwen4ExpStableQsaMaxCtx);
+
     resolve_indexer_recall();   // before the pool is sized: recall's rows come out of the auto budget
     size_kvflash_pool();
-    // --max-ctx auto starts from the model's trained context (up to 1M on Qwen4-35B-A3B). Cap within QSA's 256K
-    // (262,144) sparse ceiling; on single-GPU, clamp the initial allocation to GPU 0's free memory; with an
-    // expert device (including parallel replica split), pre-assign remote full-attention layers if all slots' KV
-    // won't fit on GPU 0 so both --max-ctx auto and explicit --max-ctx 262144 --max-concurrency 10 succeed cleanly.
+
+    // Pre-clamp --max-ctx auto for local-only context bytes (colocated PFlash, MTP K/V,
+    // pooled recall rows, or single-GPU unpooled K/V), and in split unpooled mode
+    // pre-assign remote full-attention layers if all slots' KV won't fit on GPU 0.
     Qwen4ExpContextFit search;
     size_t n_full_layers = 0;
     for (int il = 0; il < weights_.n_layer; ++il) {
         if (weights_.layers[il].is_full_attention) ++n_full_layers;
     }
-    if (kvflash_pool_for(cfg_.device.max_ctx) == 0 && n_full_layers > 0) {
-        const int ratio = weights_.compress_ratios.empty() ? 1 :
-            std::max(1, *std::max_element(weights_.compress_ratios.begin(), weights_.compress_ratios.end()));
-        const bool qsa_active = weights_.qsa && ratio > 1;
-        const size_t qsa_cap = qsa_active ? (size_t) kQwen4ExpStableQsaMaxCtx : (size_t) cfg_.device.max_ctx;
-        if (cfg_.device.fit_ctx && (size_t) cfg_.device.max_ctx > qsa_cap) {
-            cfg_.device.max_ctx = (int) qsa_cap;
-        }
+    if (n_full_layers > 0) {
         const size_t kv_per_layer = (size_t) weights_.n_head_kv *
             (ggml_row_size(kv_type_, weights_.n_embd_head_k) + ggml_row_size(kv_type_, weights_.n_embd_head_v));
         const size_t idx_per_layer = weights_.indexer_head_size > 0 && ratio > 0
             ? (size_t) weights_.indexer_head_size * sizeof(float) * (size_t) (ratio + 1) / (size_t) ratio : 0;
         const size_t layer_per_tok = kv_per_layer + idx_per_layer;
         const size_t free_now = qwen4exp_free_memory(backend_);
-        const size_t reserve = (3ull << 30) + vision_scratch_reserve(backend_);
-        if (!weights_.expert_backend) {
-            if (cfg_.device.fit_ctx && layer_per_tok > 0 && free_now > reserve) {
-                const size_t per_tok = (size_t) cfg_.max_concurrency * n_full_layers * layer_per_tok +
-                    (weights_.mtp_eh_proj ? (size_t) (cfg_.max_concurrency <= 4 ? cfg_.max_concurrency : 1) * kv_per_layer : 0);
-                const int cap = (int) std::min<size_t>({(size_t) cfg_.device.max_ctx, qsa_cap,
-                    ((free_now - reserve) / per_tok) / 4096 * 4096});
-                if (cap >= 4096 && cap < cfg_.device.max_ctx) {
-                    if ((size_t) cap < qsa_cap) search.misses = cfg_.device.max_ctx;
-                    cfg_.device.max_ctx = cap;
+        const size_t vision_res = vision_scratch_reserve(backend_);
+        const size_t reserve = (3ull << 30) + vision_res;
+        const int active_pool = kvflash_pool_for(cfg_.device.max_ctx);
+        const bool pooled = active_pool > 0;
+        if (cfg_.device.fit_ctx) {
+            const size_t mtp_slots = mtp_cache_slots();
+            size_t recall_f16_per_tok = 0;
+            if (pooled && recall_mode_ > 0) {
+                for (int il = 0; il < weights_.n_layer; ++il) {
+                    if (!weights_.layers[il].is_full_attention) continue;
+                    const int r = il < (int) weights_.compress_ratios.size() ? weights_.compress_ratios[il] : 0;
+                    // Per-token recall density (normalized over 4096 tokens to avoid small-ctx rounding error).
+                    recall_f16_per_tok += (size_t) q4_recall_layer_bytes(4096, weights_.indexer_head_size, r, /*f16_raw=*/true) / 4096;
                 }
+                recall_f16_per_tok *= (size_t) cfg_.max_concurrency;
             }
-        } else if (kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0 &&
-                   !qwen4exp_has_full_attn_lora(weights_)) {
+            const bool pflash_on_target = pflash_reserve(backend_, 0) > 0 ||
+                (cfg_.pflash_gpu >= 0 && backend_ &&
+                 ggml_backend_cuda_get_device_id(backend_) == cfg_.pflash_gpu);
+            Qwen4ExpPreClampInput clamp_in;
+            clamp_in.free_bytes = free_now;
+            clamp_in.base_reserve_bytes = pooled ? (2ull << 30) : (3ull << 30);
+            clamp_in.vision_scratch_bytes = vision_res;
+            clamp_in.pflash_fixed_bytes = pflash_reserve(backend_, 0);
+            clamp_in.pflash_bytes_per_token = pflash_on_target ? cfg_.pflash_bytes_per_token : 0;
+            clamp_in.mtp_bytes_per_token = mtp_slots * kv_per_layer;
+            clamp_in.pool_fixed_bytes = pooled
+                ? (size_t) active_pool * (size_t) cfg_.max_concurrency * n_full_layers * kv_per_layer : 0;
+            clamp_in.local_ctx_kv_bytes_per_token = pooled
+                ? recall_f16_per_tok
+                : (!weights_.expert_backend ? (size_t) cfg_.max_concurrency * n_full_layers * layer_per_tok : 0);
+            clamp_in.max_ctx = cfg_.device.max_ctx;
+            const int cap = qwen4exp_pre_cache_fit_ctx_clamp(clamp_in);
+            if (cap < cfg_.device.max_ctx) {
+                if ((size_t) cap < qsa_cap) search.misses = cfg_.device.max_ctx;
+                cfg_.device.max_ctx = cap;
+            }
+        }
+        if (kvflash_pool_for(cfg_.device.max_ctx) == 0 && weights_.expert_backend &&
+            kvflash_pool_ == 0 && remote_layers_ == 0 && layer_per_tok > 0 &&
+            !qwen4exp_has_full_attn_lora(weights_)) {
             // Pre-size remote full-attention layers on the expert device when GPU 0 cannot hold all slots' KV + headroom.
             const size_t per_layer_all_slots = (size_t) cfg_.max_concurrency * (size_t) cfg_.device.max_ctx * layer_per_tok;
-            const size_t mtp_kv = weights_.mtp_eh_proj
-                ? (size_t) (cfg_.max_concurrency <= 4 ? cfg_.max_concurrency : 1) * (size_t) cfg_.device.max_ctx * kv_per_layer : 0;
+            const size_t mtp_kv = mtp_cache_slots() * (size_t) cfg_.device.max_ctx * kv_per_layer;
             const size_t need_local = n_full_layers * per_layer_all_slots + mtp_kv + reserve +
                 pflash_reserve(backend_, cfg_.device.max_ctx);
             if (need_local > free_now && per_layer_all_slots > 0) {
@@ -714,8 +761,11 @@ bool Qwen4ExpBackend::load_target() {
         }
         if (!next) next = search.next(position);
         if (!next && !search.fits) {
-            std::fprintf(stderr, "[qwen4exp] no context fits beside the weights\n");
-            return false;
+            next = qwen4exp_unpooled_fallback_ctx(ctx, kvflash_pool_, cache_.kvflash != nullptr);
+            if (!next) {
+                std::fprintf(stderr, "[qwen4exp] no context fits beside the weights\n");
+                return false;
+            }
         }
         if (!next) {
             cfg_.device.fit_ctx = false;
@@ -728,20 +778,43 @@ bool Qwen4ExpBackend::load_target() {
         // On ROCm/AMDGPU, hipFree of a multi-GiB VRAM BO can return before TTM's delayed
         // worker releases the pages back to KFD, causing the next hipMalloc in the search
         // loop to OOM prematurely. Wait briefly for the freed buffer to become visible.
-        const size_t free_before = qwen4exp_free_memory(backend_);
-        const size_t freed_target = cache_.buf ? ggml_backend_buffer_get_size(cache_.buf) / 2 : 0;
-        ggml_backend_synchronize(backend_);
-        if (weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
-        free_qwen4exp_cache(cache_);
-        cache_ = {};
-        if (freed_target > 0) {
-            for (int wait_it = 0; wait_it < 50 &&
-                 qwen4exp_free_memory(backend_) < free_before + freed_target; ++wait_it) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto free_and_wait_cache = [&]() {
+            const size_t free_before = qwen4exp_free_memory(backend_);
+            const size_t freed_target = cache_.buf ? ggml_backend_buffer_get_size(cache_.buf) / 2 : 0;
+            ggml_backend_synchronize(backend_);
+            if (weights_.expert_backend) ggml_backend_synchronize(weights_.expert_backend);
+            free_qwen4exp_cache(cache_);
+            cache_ = {};
+            if (freed_target > 0) {
+                for (int wait_it = 0; wait_it < 50 &&
+                     qwen4exp_free_memory(backend_) < free_before + freed_target; ++wait_it) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
             }
-        }
-        cfg_.device.max_ctx = next;
-        if (!create_main_cache()) {
+        };
+        free_and_wait_cache();
+        for (;;) {
+            cfg_.device.max_ctx = next;
+            if (create_main_cache()) break;
+            if (cfg_.device.fit_ctx && search.fits > 0 && next > search.fits) {
+                // Failed probe allocation: record miss with unknown shortfall and bisect down.
+                free_and_wait_cache();
+                search.misses = next;
+                search.missing = 0;
+                next = search.next(position);
+                if (!next) {
+                    cfg_.device.fit_ctx = false;
+                    next = search.fits;
+                }
+                continue;
+            }
+            if (cfg_.device.fit_ctx && !search.fits && next > kQwen4ExpMinFitCtx) {
+                free_and_wait_cache();
+                search.misses = next;
+                search.missing = 0;
+                next = std::max(kQwen4ExpMinFitCtx, (next / 2) / kQwen4ExpMinFitCtx * kQwen4ExpMinFitCtx);
+                continue;
+            }
             std::fprintf(stderr, "[qwen4exp] cache creation failed\n");
             return false;
         }
@@ -1033,36 +1106,65 @@ bool Qwen4ExpBackend::create_main_cache() {
     return true;
 }
 
+size_t Qwen4ExpBackend::mtp_cache_slots() const {
+    if (!weights_.mtp_eh_proj) return 0;
+    if (cfg_.max_concurrency <= 1 || cfg_.verify_width == 1) return 1;
+    size_t dev_free = 0, dev_total = 0;
+    if (backend_) ggml_backend_dev_memory(ggml_backend_get_device(backend_), &dev_free, &dev_total);
+    const int max_all_slot_mtp = MoeSpecBufferPolicy::all_slot_mtp_ceiling(
+        dev_total, kQwen4ExpMaxBatchedSlots);
+    size_t count = 1;
+    for (int slot = 1; slot < cfg_.max_concurrency; ++slot) {
+        if (MoeSpecBufferPolicy::slot_keeps_mtp(slot, cfg_.max_concurrency, max_all_slot_mtp)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // --kvflash: each slot's pool, sized with the weights resident and no cache yet ("auto" takes a share of the free
-// memory). It holds the full-attention layers' F16 K/V; the MTP draft layer keeps one row per position.
+// memory). It holds the full-attention layers' K/V; the MTP draft layer keeps one row per position.
 void Qwen4ExpBackend::size_kvflash_pool() {
     const Qwen4ExpWeights & w = weights_;
-    int64_t n_full = 0, recall_bytes_f16 = 0, recall_bytes_f32 = 0;
+    int64_t n_full = 0, recall_per_tok_f16 = 0, recall_per_tok_f32 = 0;
     for (int il = 0; il < w.n_layer; ++il) {
         n_full += w.layers[il].is_full_attention;
         if (recall_mode_ > 0 && w.layers[il].is_full_attention) {
             const int ratio = il < (int) w.compress_ratios.size() ? w.compress_ratios[il] : 0;
-            recall_bytes_f16 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/true);
-            recall_bytes_f32 += q4_recall_layer_bytes(cfg_.device.max_ctx, w.indexer_head_size, ratio, /*f16_raw=*/false);
+            recall_per_tok_f16 += q4_recall_layer_bytes(4096, w.indexer_head_size, ratio, /*f16_raw=*/true) / 4096;
+            recall_per_tok_f32 += q4_recall_layer_bytes(4096, w.indexer_head_size, ratio, /*f16_raw=*/false) / 4096;
         }
     }
-    recall_bytes_f16 *= cfg_.max_concurrency;
-    recall_bytes_f32 *= cfg_.max_concurrency;
-    KvFlashAutoBudget budget;
-    budget.free_bytes = (int64_t) qwen4exp_free_memory(backend_);
-    // The decode graphs and a prompt chunk, which the planner sizes after, and a PFlash drafter on this GPU.
-    // No cache yet: the drafter's per-token room is counted at the configured context. recall_bytes: the indexer rows
-    // a recall mode keeps at the full context beside the pool (settling may still drop them; the pool then just stays smaller).
-    const int64_t base_reserve = (2ll << 30) + (int64_t) pflash_reserve(backend_, cfg_.device.max_ctx) +
-                                 (int64_t) vision_scratch_reserve(backend_);
-    budget.reserve_bytes = base_reserve + recall_bytes_f16;
-    budget.bytes_per_token = cfg_.max_concurrency * n_full * w.n_head_kv *
+    recall_per_tok_f16 *= cfg_.max_concurrency;
+    recall_per_tok_f32 *= cfg_.max_concurrency;
+
+    const int64_t kv_per_layer = (int64_t) w.n_head_kv *
         (int64_t) (ggml_row_size(kv_type_, w.n_embd_head_k) + ggml_row_size(kv_type_, w.n_embd_head_v));
+    const int64_t mtp_slots = (int64_t) mtp_cache_slots();
+    const bool pflash_on_target = cfg_.pflash_gpu >= 0 && backend_ &&
+        ggml_backend_cuda_get_device_id(backend_) == cfg_.pflash_gpu;
+
+    Qwen4ExpKvFlashReserveInput res_in;
+    res_in.free_bytes = (int64_t) qwen4exp_free_memory(backend_);
+    res_in.base_overhead_bytes = (2ll << 30);
+    res_in.vision_scratch_bytes = (int64_t) vision_scratch_reserve(backend_);
+    res_in.pflash_fixed_bytes = (int64_t) pflash_reserve(backend_, 0);
+    res_in.pflash_bytes_per_token = pflash_on_target ? (int64_t) cfg_.pflash_bytes_per_token : 0;
+    res_in.mtp_bytes_per_token = mtp_slots * kv_per_layer;
+    res_in.recall_bytes_per_token = recall_per_tok_f16;
+    res_in.max_ctx = cfg_.device.max_ctx;
+    res_in.fit_ctx = cfg_.device.fit_ctx;
+
+    KvFlashAutoBudget budget;
+    budget.free_bytes = res_in.free_bytes;
+    budget.reserve_bytes = qwen4exp_kvflash_auto_reserve_bytes(res_in);
+    budget.bytes_per_token = cfg_.max_concurrency * n_full * kv_per_layer;
     kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
     // If auto sized up to full context under F16 raw-key savings, kvflash_pool_for() disables paging and allocates
     // F32 raw keys; re-size with F32 reserve so auto does not overcommit when full context only fits with F16.
-    if (kvflash_pool_ >= cfg_.device.max_ctx && recall_bytes_f32 > recall_bytes_f16) {
-        budget.reserve_bytes = base_reserve + recall_bytes_f32;
+    if (kvflash_pool_ >= cfg_.device.max_ctx && recall_per_tok_f32 > recall_per_tok_f16) {
+        res_in.recall_bytes_per_token = recall_per_tok_f32;
+        budget.reserve_bytes = qwen4exp_kvflash_auto_reserve_bytes(res_in);
         kvflash_pool_ = kvflash_pool_from_env(cfg_.device.max_ctx, KvFlashConfig{}, /*scorer_expected=*/false, budget);
     }
 }

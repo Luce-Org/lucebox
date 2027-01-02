@@ -38,6 +38,10 @@ public:
     // These generation paths neither continue nor copy out a live state.
     bool snapshot_save_deferred(int slot) override { return snapshot_save(slot); }
     bool supports_dflash_spec_decode() const override { return true; }
+    bool supports_remote_draft() const override { return false; }
+    // Hybrid MoE keeps a raw pointer into w_.moe_hybrid across decode steps;
+    // parking target weights for PFlash would invalidate it.
+    bool pflash_gives_candidate_scores() const override { return false; }
 
     bool set_routing_collector(MoeRoutingCollector * c) override { routing_collector_ = c; return true; }
     const MoeHybridRoutingStats * get_routing_stats() const override { return routing_stats_.get(); }

@@ -153,6 +153,7 @@ private:
     size_t snapshot_bytes(int tokens, bool rows) const;
     bool create_main_cache();
     void size_kvflash_pool();
+    size_t mtp_cache_slots() const;
     void resolve_indexer_recall();
     void settle_indexer_recall();
     // LUCE_Q4_INDEXER_RECALL after the prompt (see qwen4exp_recall.h): score the chunks with the QSA indexer and log

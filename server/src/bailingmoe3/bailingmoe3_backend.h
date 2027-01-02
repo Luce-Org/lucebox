@@ -22,6 +22,7 @@ public:
     void print_ready_banner() const override;
     bool supports_dflash_spec_decode() const override { return false; }
     bool supports_remote_draft() const override { return false; }
+    bool pflash_gives_candidate_scores() const override { return false; }
 
 protected:
     bool load_target_model(ggml_backend_t backend, TargetWeights & out) override;

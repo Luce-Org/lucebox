@@ -48,8 +48,11 @@ struct ArchCapabilities {
 
     // Placement-independent.
     bool layer_split;         // has a LayerSplitAdapter (--target-devices)
+    bool expert_parallel;     // in-process multi-GPU expert split (--expert-device)
     bool remote_draft;        // draft over IPC (--draft-ipc-bin)
     bool pflash_compression;  // PFlash prefill compression (--pflash on)
+    bool pflash_concurrent;   // PFlash scores on BatchScheduler thread at C > 1
+    bool pflash_reserve_budget; // backend config reserves resident PFlash VRAM (pflash_gpu/bytes/per_token)
     bool expert_offload;      // hot/cold MoE expert residency (--spark, --freq,
                               // --collect-routing, --adaptive-experts). Note
                               // deepseek4 is mixture-of-experts but has no such
@@ -59,6 +62,9 @@ struct ArchCapabilities {
                               // adapters build the pool too; qwen4exp pools
                               // on the target, with or without --expert-device.
     bool auto_chunk;          // backend resolves chunk=0 from memory/model geometry
+    bool fit_ctx;             // backend fits --max-ctx auto to device memory
+    bool full_cache_concurrency; // C > 1 uses full per-slot caches without --paged-attention
+    int  max_concurrency_cap;    // 0 = engine global LUCE_MAX_CONCURRENCY, >0 = backend slot ceiling
 
     // Placement-dependent.
     FeatureSupport decode_draft;  // --draft
@@ -76,21 +82,21 @@ inline constexpr FeatureSupport kMono  = FeatureSupport::Monolithic;
 inline constexpr FeatureSupport kBoth  = FeatureSupport::Both;
 
 inline constexpr ArchCapabilities kArchCapabilities[] = {
-//   arch          split  rdraft pflash offload kvflash auto_ch draft  ddtree vwidth dblock fa_win dswa    paged   lora
-    {"qwen35",     true,  true,  true,  false,  true,   false,  kBoth, kBoth, kNever, kMono,  kBoth, kBoth,  kMono,  kBoth},
-    {"qwen35moe",  false, false, false, true,   true,   false,  kMono, kMono, kNever, kNever, kMono, kMono,  kNever, kMono},
-    {"bailingmoe3",false, false, false, false,  false,  false,  kNever,kNever,kNever, kNever, kNever,kNever, kNever, kNever},
-    {"qwen4exp",   false, false, true,  false,  true,   true,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"laguna",     true,  false, false, true,   true,   false,  kMono, kMono, kMono,  kNever, kNever,kNever, kNever, kNever},
-    {"qwen3",      false, false, true,  false,  false,  false,  kNever,kNever,kNever, kNever, kNever,kNever, kNever, kMono},
-    {"gemma4",     true,  false, false, false,  true,   false,  kMono, kNever,kNever, kNever, kBoth, kNever, kNever, kBoth},
-    {"deepseek4",  true,  false, true,  false,  false,  false,  kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kBoth},
-    {"deepseek41", false, false, true,  false,  false,  false,  kMono, kNever,kNever, kNever, kNever,kNever, kMono,  kMono},
-    {"inkling2_loop", false, false, true,  false, false, true,  kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"inkling2",   false, false, true,  false,  false,  true,   kMono, kNever,kMono,  kNever, kNever,kNever, kNever, kMono},
-    {"muse_glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"muse-glimmer", true,  false, true,  false, false, false,  kBoth, kNever,kNever, kNever, kNever,kNever, kMono,  kNever},
-    {"nemochonk",  false, false, true,  false,  false,  true,   kNever, kNever, kNever, kNever, kNever,kNever, kNever, kNever},
+//   arch            split  ep     rdraft pflash pf_c   pf_res offld  kvf    auto_c fit_c  full_c c_cap draft  ddtree vwidth dblock fa_win dswa   paged  lora
+    {"qwen35",       true,  false, true,  true,  true,  false, false, true,  false, false, false, 0,    kBoth, kBoth, kNever,kMono, kBoth, kBoth, kMono, kBoth},
+    {"qwen35moe",    false, false, false, false, false, false, true,  true,  false, false, false, 0,    kMono, kMono, kNever,kNever,kMono, kMono, kNever,kMono},
+    {"bailingmoe3",  false, false, false, false, false, false, false, false, false, false, false, 0,    kNever,kNever,kNever,kNever,kNever,kNever,kNever,kNever},
+    {"qwen4exp",     false, true,  false, true,  false, true,  false, true,  true,  true,  true,  0,    kMono, kNever,kMono, kNever,kNever,kNever,kNever,kMono},
+    {"laguna",       true,  false, false, false, false, false, true,  true,  false, false, false, 0,    kMono, kMono, kMono, kNever,kNever,kNever,kNever,kNever},
+    {"qwen3",        false, false, false, true,  false, false, false, false, false, false, false, 0,    kNever,kNever,kNever,kNever,kNever,kNever,kNever,kMono},
+    {"gemma4",       true,  false, false, false, false, false, false, true,  false, false, false, 0,    kMono, kNever,kNever,kNever,kBoth, kNever,kNever,kBoth},
+    {"deepseek4",    true,  true,  false, true,  false, false, false, false, false, false, false, 0,    kMono, kNever,kNever,kNever,kNever,kNever,kMono, kBoth},
+    {"deepseek41",   false, true,  false, true,  false, false, false, false, false, false, false, 0,    kMono, kNever,kNever,kNever,kNever,kNever,kMono, kMono},
+    {"inkling2_loop",false, true,  false, true,  false, true,  false, false, true,  true,  true,  8,    kMono, kNever,kMono, kNever,kNever,kNever,kNever,kMono},
+    {"inkling2",     false, true,  false, true,  false, true,  false, false, true,  true,  true,  8,    kMono, kNever,kMono, kNever,kNever,kNever,kNever,kMono},
+    {"muse_glimmer", true,  false, false, true,  true,  false, false, false, false, false, false, 0,    kBoth, kNever,kNever,kNever,kNever,kNever,kMono, kNever},
+    {"muse-glimmer", true,  false, false, true,  true,  false, false, false, false, false, false, 0,    kBoth, kNever,kNever,kNever,kNever,kNever,kMono, kNever},
+    {"nemochonk",    false, true,  false, true,  true,  true,  false, false, true,  false, true,  0,    kNever,kNever,kNever,kNever,kNever,kNever,kNever,kNever},
 };
 
 inline constexpr std::size_t kArchCount =
@@ -174,6 +180,55 @@ constexpr bool table_remote_draft_coherent() {
     return true;
 }
 
+// Concurrency models are mutually exclusive: an architecture either serves
+// concurrent slots via paged attention or via full per-slot caches, never both.
+constexpr bool table_concurrency_coherent() {
+    for (const ArchCapabilities & c : kArchCapabilities) {
+        if (c.full_cache_concurrency && c.paged_attn != FeatureSupport::Never) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// PFlash concurrency and resident reserve fields require PFlash compression;
+// concurrent PFlash also requires a concurrent serving path.
+constexpr bool table_pflash_coherent() {
+    for (const ArchCapabilities & c : kArchCapabilities) {
+        if (c.pflash_reserve_budget && !c.pflash_compression) return false;
+        if (c.pflash_concurrent) {
+            const bool has_conc =
+                c.full_cache_concurrency || c.paged_attn != FeatureSupport::Never;
+            if (!c.pflash_compression || !has_conc) return false;
+        }
+    }
+    return true;
+}
+
+constexpr bool capability_rows_equal(const ArchCapabilities & a,
+                                     const ArchCapabilities & b) {
+    return a.layer_split == b.layer_split &&
+           a.expert_parallel == b.expert_parallel &&
+           a.remote_draft == b.remote_draft &&
+           a.pflash_compression == b.pflash_compression &&
+           a.pflash_concurrent == b.pflash_concurrent &&
+           a.pflash_reserve_budget == b.pflash_reserve_budget &&
+           a.expert_offload == b.expert_offload &&
+           a.kvflash == b.kvflash &&
+           a.auto_chunk == b.auto_chunk &&
+           a.fit_ctx == b.fit_ctx &&
+           a.full_cache_concurrency == b.full_cache_concurrency &&
+           a.max_concurrency_cap == b.max_concurrency_cap &&
+           a.decode_draft == b.decode_draft &&
+           a.ddtree == b.ddtree &&
+           a.verify_width == b.verify_width &&
+           a.draft_block_size == b.draft_block_size &&
+           a.fa_window == b.fa_window &&
+           a.draft_swa == b.draft_swa &&
+           a.paged_attn == b.paged_attn &&
+           a.lora == b.lora;
+}
+
 }  // namespace detail
 
 static_assert(detail::table_rows_named(),
@@ -186,6 +241,18 @@ static_assert(detail::table_split_coherent(),
 static_assert(detail::table_remote_draft_coherent(),
               "remote draft execution requires an architecture that accepts a "
               "draft model");
+static_assert(detail::table_concurrency_coherent(),
+              "full_cache_concurrency and paged_attn are mutually exclusive");
+static_assert(detail::table_pflash_coherent(),
+              "pflash_concurrent/pflash_reserve_budget require coherent pflash and concurrency support");
+static_assert(detail::capability_rows_equal(
+                  arch_capabilities("muse_glimmer"),
+                  arch_capabilities("muse-glimmer")),
+              "muse_glimmer and muse-glimmer alias rows must match");
+static_assert(detail::capability_rows_equal(
+                  arch_capabilities("inkling2_loop"),
+                  arch_capabilities("inkling2")),
+              "inkling2_loop and inkling2 alias rows must match");
 
 namespace detail {
 
@@ -237,12 +304,24 @@ inline bool arch_supports_layer_split(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::layer_split);
 }
 
+inline bool arch_supports_expert_parallel(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::expert_parallel);
+}
+
 inline bool arch_supports_remote_draft(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::remote_draft);
 }
 
 inline bool arch_supports_pflash_compression(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::pflash_compression);
+}
+
+inline bool arch_supports_concurrent_pflash(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::pflash_concurrent);
+}
+
+inline bool arch_has_pflash_reserve_budget(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::pflash_reserve_budget);
 }
 
 inline bool arch_has_expert_offload(const std::string & arch) {
@@ -255,6 +334,41 @@ inline bool arch_supports_kvflash(const std::string & arch) {
 
 inline bool arch_supports_auto_chunk(const std::string & arch) {
     return detail::arch_has(arch, &ArchCapabilities::auto_chunk);
+}
+
+inline bool arch_supports_fit_ctx(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::fit_ctx);
+}
+
+inline bool arch_supports_full_cache_concurrency(const std::string & arch) {
+    return detail::arch_has(arch, &ArchCapabilities::full_cache_concurrency);
+}
+
+inline bool arch_supports_concurrency(const std::string & arch) {
+    const ArchCapabilities * caps = find_arch_capabilities(arch);
+    return caps && (caps->full_cache_concurrency ||
+                    caps->paged_attn != FeatureSupport::Never);
+}
+
+inline int arch_max_concurrency_cap(const std::string & arch, int default_cap) {
+    const ArchCapabilities * caps = find_arch_capabilities(arch);
+    if (!caps || caps->max_concurrency_cap <= 0) return default_cap;
+    return caps->max_concurrency_cap < default_cap ? caps->max_concurrency_cap : default_cap;
+}
+
+// Whether PFlash scores beside the resident model (no parking), keeping room
+// on the PFlash drafter's GPU for drafter weights + per-token scoring workspace.
+// Single source of truth shared by auto placement, load_model(), and invariants.
+inline bool arch_pflash_uses_resident_reserve(const std::string & arch,
+                                              bool fit_ctx,
+                                              bool pflash_skip_park,
+                                              int max_concurrency) {
+    const ArchCapabilities * caps = find_arch_capabilities(arch);
+    if (!caps || !caps->pflash_compression) return false;
+    if (max_concurrency > 1) return caps->pflash_concurrent;
+    if (!caps->pflash_reserve_budget) return false;
+    if (arch_is_inkling2_family(arch)) return fit_ctx || pflash_skip_park;
+    return true;
 }
 
 inline bool arch_supports_decode_draft(const std::string & arch,

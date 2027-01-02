@@ -135,7 +135,15 @@ bool Inkling2Backend::load_all() {
     // Match create_inkling2_cache() so auto-fit prices the exact KV storage type allocated.
     kv_type = (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) ? kv_type : GGML_TYPE_Q8_0;
 
-    const int n_seq_slots = (cfg_.max_concurrency > 1 && weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded)
+    const bool has_loaded_2dsd =
+        weights_.draft_mode == Inkling2DraftMode::TwoDSD && weights_.twodsd.loaded;
+    if (cfg_.max_concurrency > 1 && !has_loaded_2dsd) {
+        std::fprintf(stderr,
+            "[inkling2] ERROR: --max-concurrency %d requires a loaded 2DSD drafter\n",
+            cfg_.max_concurrency);
+        return false;
+    }
+    const int n_seq_slots = cfg_.max_concurrency > 1
         ? std::min(cfg_.max_concurrency, 8)
         : 1;
 

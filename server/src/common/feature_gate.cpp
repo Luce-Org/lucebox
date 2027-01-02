@@ -44,6 +44,15 @@ std::string check_feature_compatibility(
         return arch + " --verify-width expects 0 (auto), 1 (off), or 2..8 (fixed k=1..7)";
     }
 
+    if (args.chunk <= 0) {
+        return "--chunk must be a positive integer";
+    }
+
+    if (args.device.fit_ctx && !arch_supports_fit_ctx(arch)) {
+        return "--max-ctx auto is not supported on architecture '" + arch +
+               "' (supported: qwen4exp, inkling2)";
+    }
+
     // ── target placement × compiled backend
     if (target_backend != compiled_backend) {
         return "--target-device=" + placement_device_name(args.device) +
@@ -152,7 +161,7 @@ std::string check_feature_compatibility(
         return "--pflash on requires --prefill-drafter";
     }
     if (admission.pflash_enabled && arch_is_deepseek4_family(arch) &&
-        args.device.is_layer_split()) {
+        (args.device.is_layer_split() || args.remote_target_shard.enabled())) {
         return "--pflash on is not supported with DeepSeek4 layer splitting";
     }
 
@@ -337,12 +346,11 @@ std::string check_feature_compatibility(
         if (args.fa_window != 0) {
             return "--paged-attention requires full attention (--fa-window 0)";
         }
-        // Only concurrent dense Qwen3.5 and Muse Glimmer serving compress beside
-        // paged decode: their drafter scores on a thread of its own while the
-        // slots keep decoding, in memory the KV pool leaves free for it.
+        // Only concurrent paged architectures marked pflash_concurrent compress
+        // beside paged decode: their drafter scores on a thread of its own
+        // while the slots keep decoding, in memory the KV pool leaves free.
         if (admission.pflash_enabled &&
-            (args.max_concurrency <= 1 ||
-             (arch != "qwen35" && !arch_is_muse_glimmer_family(arch)))) {
+            (args.max_concurrency <= 1 || !arch_supports_concurrent_pflash(arch))) {
             return "--paged-attention combines with PFlash prefill compression "
                    "only for concurrent dense Qwen3.5 or Muse Glimmer serving "
                    "(--max-concurrency > 1)";
@@ -386,27 +394,37 @@ std::string check_feature_compatibility(
     if (args.max_concurrency < 1) {
         return "--max-concurrency must be at least 1";
     }
-    if (args.max_concurrency > LUCE_MAX_CONCURRENCY) {
+    const int arch_conc_cap = arch_max_concurrency_cap(arch, LUCE_MAX_CONCURRENCY);
+    if (args.max_concurrency > arch_conc_cap) {
+        if (arch_conc_cap < LUCE_MAX_CONCURRENCY) {
+            return "--max-concurrency must be at most " +
+                   std::to_string(arch_conc_cap) + " for " + arch;
+        }
         return "--max-concurrency must be at most " +
                std::to_string(LUCE_MAX_CONCURRENCY);
     }
     if (args.max_concurrency > 1) {
         // Concurrent serving compresses on the scheduler's PFlash thread,
-        // which only dense Qwen3.5, Muse Glimmer, and NemoChonk have; any other
+        // which only architectures marked pflash_concurrent have; any other
         // model would serve every prompt uncompressed.
-        if (admission.pflash_enabled &&
-            arch != "qwen35" && !arch_is_muse_glimmer_family(arch) &&
-            arch != "nemochonk") {
+        if (admission.pflash_enabled && !arch_supports_concurrent_pflash(arch)) {
             return "PFlash prefill compression with --max-concurrency > 1 is "
                    "supported only for dense Qwen3.5, Muse Glimmer, and "
                    "NemoChonk (use --max-concurrency 1)";
         }
         if (!args.paged_attention) {
-            const bool is_inkling2 = arch_is_inkling2_family(arch);
-            if (arch != "qwen4exp" && arch != "nemochonk" && !is_inkling2)
+            if (!arch_supports_full_cache_concurrency(arch))
                 return "--max-concurrency requires --paged-attention";
-            if (is_inkling2 && !args.draft_path.has_value())
-                return "inkling2 concurrent serving requires a 2DSD --draft";
+            if (arch_is_inkling2_family(arch)) {
+                const bool draft_disabled =
+                    args.verify_width == 1 ||
+                    !args.draft_path.has_value() ||
+                    *args.draft_path == "0" || *args.draft_path == "off" ||
+                    *args.draft_path == "none";
+                if (draft_disabled) {
+                    return "inkling2 concurrent serving requires a 2DSD --draft";
+                }
+            }
             if (args.kv_pool_tokens != 0)
                 return arch + " full-cache concurrency does not use --kv-pool-tokens";
             if (args.device.max_ctx <= 0 && !args.device.fit_ctx)

@@ -51,18 +51,16 @@ inline PlacementBackend resolved_placement_backend(PlacementBackend backend) {
 
 // Why the PFlash drafter cannot have a device of its own with this target, or
 // nullptr when it can. It scores in process on the target's backend: another
-// backend would need the IPC drafter, a layer-split target loads its drafter on
-// its first GPU, and a target placed by --target-device auto is chosen only
-// after the paged pool and parking are sized.
+// backend would need the IPC drafter, and a layer-split target loads its
+// drafter on its first GPU. `--target-device auto` validates the pinned device
+// and suppresses LayerSplit when `--prefill-drafter-device` is set.
 inline const char * pflash_drafter_device_refusal(
         const DevicePlacement & target,
         bool target_auto,
         const std::optional<DevicePlacement> & own) {
+    (void) target_auto;
     if (!own) {
         return nullptr;
-    }
-    if (target_auto) {
-        return "needs an explicit --target-device, not auto";
     }
     if (target.is_multi_device()) {
         return "is not supported with --target-devices";
