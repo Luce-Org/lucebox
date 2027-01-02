@@ -821,6 +821,131 @@ TEST_CASE(OutputConstraintFixture, schema_grammar_accepts_any_value_without_cons
     }
 }
 
+TEST_CASE(OutputConstraintFixture, schema_grammar_rejects_unsupported_constraints) {
+    const auto parse = [](const char * text) {
+        return nlohmann::ordered_json::parse(text);
+    };
+    const auto expect_rejected = [&](const char * schema_text, const char * expected_substring) {
+        bool threw = false;
+        try {
+            (void) json_schema_to_grammar(parse(schema_text));
+        } catch (const std::runtime_error & e) {
+            threw = true;
+            CHECK(std::string(e.what()).find(expected_substring) != std::string::npos);
+        }
+        CHECK(threw);
+    };
+
+    // Exact repro cases from Issue #1371 (previously accepted 7, [1,1], {}, [2]).
+    expect_rejected(R"({"type":"integer","multipleOf":5})", "multipleOf");
+    expect_rejected(R"({"type":"array","items":{"type":"integer"},"uniqueItems":true})", "uniqueItems");
+    expect_rejected(R"({"type":"object","minProperties":1})", "minProperties");
+    expect_rejected(R"({"type":"array","items":{"type":"integer"},"contains":{"const":1}})", "contains");
+
+    // Variants, invalid keyword values, nested schemas, and HTTP wrapper path.
+    for (const char * text : {
+             R"({"type":"integer","minimum":0,"multipleOf":5})",
+             R"({"type":"number","multipleOf":0.25})",
+             R"({"type":"integer","multipleOf":0})",
+             R"({"type":"integer","multipleOf":-5})",
+             R"({"type":"integer","multipleOf":"5"})",
+             R"({"type":"integer","multipleOf":18446744073709551615})",
+             R"({"type":"array","uniqueItems":true})",
+             R"({"type":"array","minItems":1,"uniqueItems":true})",
+             R"({"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"integer"},"uniqueItems":true})",
+             R"({"type":"array","items":{"type":"integer"},"uniqueItems":"yes"})",
+             R"({"type":"object","properties":{"a":{"type":"integer"}},"minProperties":1})",
+             R"({"type":"object","additionalProperties":{"type":"string"},"minProperties":2})",
+             R"({"type":"object","minProperties":-1})",
+             R"({"type":"object","minProperties":1.5})",
+             R"({"type":"object","minProperties":"1"})",
+             R"({"type":"array","contains":true})",
+             R"({"type":"array","items":[{"type":"integer"}],"contains":{"type":"integer"}})",
+             R"({"type":["integer","null"],"multipleOf":5})",
+             R"({"anyOf":[{"type":"array","items":{"type":"integer"},"uniqueItems":true},{"type":"null"}]})",
+             R"({"type":"object","properties":{"items":{"type":"array","items":{"type":"integer"},"contains":{"const":1}}}})",
+             R"({"$defs":{"Obj":{"type":"object"}},"$ref":"#/$defs/Obj","minProperties":1})",
+             R"({"allOf":[{"properties":{"a":{"type":"integer"}},"minProperties":1},{"properties":{"b":{"type":"integer"}}}]})",
+             R"({"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}},"minProperties":1}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","minProperties":1},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","multipleOf":5},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","uniqueItems":true},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+             R"({"allOf":[{"$ref":"#/$defs/A","contains":{"const":1}},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+         }) {
+        CHECK_THROW(std::runtime_error, json_schema_to_grammar(parse(text)));
+    }
+    expect_rejected(R"({"type":"object","minProperties":1.0})", "Unsupported JSON schema keyword 'minProperties'");
+    expect_rejected(R"({"type":"object","minProperties":-1.0})", "minProperties must be non-negative");
+    expect_rejected(R"({"type":"object","minProperties":1.5})", "minProperties must be a non-negative integer");
+    expect_rejected(R"({"type":"object","minProperties":null})", "minProperties must be a non-negative integer");
+    expect_rejected(R"({"type":"object","minProperties":false})", "minProperties must be a non-negative integer");
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(
+        nlohmann::ordered_json{{"type", "object"}, {"minProperties", std::numeric_limits<double>::quiet_NaN()}}));
+    CHECK_THROW(std::runtime_error, json_schema_to_grammar(
+        nlohmann::ordered_json{{"type", "object"}, {"minProperties", std::numeric_limits<double>::infinity()}}));
+    expect_rejected(
+        R"({"allOf":[{"$ref":"#/$defs/A","minProperties":1},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})",
+        "minProperties");
+    // Normal allOf with $ref continues to work without regression.
+    const auto allof_ref_ok = json_schema_to_grammar(parse(
+        R"({"allOf":[{"$ref":"#/$defs/A"},{"properties":{"b":{"type":"integer"}}}],"$defs":{"A":{"properties":{"a":{"type":"integer"}}}}})"));
+    CHECK(matches(allof_ref_ok, R"({"a":1,"b":2})"));
+    CHECK_THROW(std::runtime_error, http_detail::output_constraint_grammar(
+        parse(R"({"type":"array","items":{"type":"integer"},"uniqueItems":true})"), {}));
+
+    // Multiple unsupported keywords on the same schema are all reported.
+    try {
+        (void) json_schema_to_grammar(parse(
+            R"({"type":"array","items":{"type":"integer"},"uniqueItems":true,"contains":{"const":1}})"));
+        CHECK(false);
+    } catch (const std::runtime_error & e) {
+        const std::string msg = e.what();
+        CHECK(msg.find("uniqueItems") != std::string::npos);
+        CHECK(msg.find("contains") != std::string::npos);
+    }
+
+    // Trivial no-ops remain accepted and keep matching as before.
+    const auto non_unique = json_schema_to_grammar(parse(
+        R"({"type":"array","items":{"type":"integer"},"uniqueItems":false})"));
+    CHECK(matches(non_unique, "[1,1]"));
+    CHECK(matches(non_unique, "[1,2]"));
+
+    const auto zero_min_props = json_schema_to_grammar(parse(
+        R"({"type":"object","minProperties":0})"));
+    CHECK(matches(zero_min_props, "{}"));
+    CHECK(matches(zero_min_props, R"({"a":1})"));
+
+    const auto zero_min_props_typed = json_schema_to_grammar(parse(
+        R"({"type":"object","properties":{"a":{"type":"integer"}},"minProperties":0})"));
+    CHECK(matches(zero_min_props_typed, "{}"));
+    CHECK(matches(zero_min_props_typed, R"({"a":1})"));
+
+    const auto zero_float_min_props = json_schema_to_grammar(parse(
+        R"({"type":"object","minProperties":0.0})"));
+    CHECK(matches(zero_float_min_props, "{}"));
+    CHECK(matches(zero_float_min_props, R"({"a":1})"));
+
+    const auto neg_zero_float_min_props = json_schema_to_grammar(parse(
+        R"({"type":"object","minProperties":-0.0})"));
+    CHECK(matches(neg_zero_float_min_props, "{}"));
+    CHECK(matches(neg_zero_float_min_props, R"({"a":1})"));
+
+    // Property names matching those keywords are ordinary keys, not constraints.
+    const auto keyword_prop_names = json_schema_to_grammar(parse(R"({
+        "type": "object",
+        "properties": {
+            "multipleOf": {"type": "integer"},
+            "uniqueItems": {"type": "boolean"},
+            "minProperties": {"type": "integer"},
+            "contains": {"type": "string"}
+        },
+        "required": ["multipleOf", "uniqueItems", "minProperties", "contains"],
+        "additionalProperties": false
+    })"));
+    CHECK(matches(keyword_prop_names, R"({"multipleOf":5,"uniqueItems":true,"minProperties":1,"contains":"x"})"));
+    CHECK(!matches(keyword_prop_names, R"({"multipleOf":5})"));
+}
+
 TEST_CASE(OutputConstraintFixture, sampler_redraws_a_rejected_token_from_the_allowed_ones) {
     auto constraint = schema_constraint();
     SamplerCfg cfg;

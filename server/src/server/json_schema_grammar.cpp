@@ -1359,7 +1359,70 @@ public:
         return rule;
     }
 
+    // Reject schema keywords this converter cannot enforce in GBNF so a
+    // constrained reply cannot silently violate the caller's schema.
+    // Trivial no-ops (uniqueItems: false, minProperties: 0) are accepted.
+    bool _check_unsupported_constraints(const json & schema) {
+        const size_t errors_before = _errors.size();
+        if (schema.contains("multipleOf")) {
+            const json & val = schema["multipleOf"];
+            bool valid_positive = false;
+            if (val.is_number_unsigned()) {
+                valid_positive = val.get<uint64_t>() > 0;
+            } else if (val.is_number_integer()) {
+                valid_positive = val.get<int64_t>() > 0;
+            } else if (val.is_number_float()) {
+                const double d = val.get<double>();
+                valid_positive = std::isfinite(d) && d > 0.0;
+            }
+            _errors.push_back(valid_positive
+                ? "Unsupported JSON schema keyword 'multipleOf': " + schema.dump()
+                : "multipleOf must be a positive finite number: " + schema.dump());
+        }
+        if (schema.contains("uniqueItems")) {
+            const json & val = schema["uniqueItems"];
+            if (!val.is_boolean()) {
+                _errors.push_back("uniqueItems must be a boolean: " + schema.dump());
+            } else if (val.get<bool>()) {
+                _errors.push_back("Unsupported JSON schema keyword 'uniqueItems': " + schema.dump());
+            }
+        }
+        if (schema.contains("minProperties")) {
+            const json & val = schema["minProperties"];
+            if (val.is_number_unsigned()) {
+                if (val.get<uint64_t>() > 0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else if (val.is_number_integer()) {
+                const int64_t s = val.get<int64_t>();
+                if (s < 0) {
+                    _errors.push_back("minProperties must be non-negative: " + schema.dump());
+                } else if (s > 0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else if (val.is_number_float()) {
+                const double d = val.get<double>();
+                if (!std::isfinite(d) || std::trunc(d) != d) {
+                    _errors.push_back("minProperties must be a non-negative integer: " + schema.dump());
+                } else if (d < 0.0) {
+                    _errors.push_back("minProperties must be non-negative: " + schema.dump());
+                } else if (d > 0.0) {
+                    _errors.push_back("Unsupported JSON schema keyword 'minProperties': " + schema.dump());
+                }
+            } else {
+                _errors.push_back("minProperties must be a non-negative integer: " + schema.dump());
+            }
+        }
+        if (schema.contains("contains")) {
+            _errors.push_back("Unsupported JSON schema keyword 'contains': " + schema.dump());
+        }
+        return _errors.size() == errors_before;
+    }
+
     std::string visit(const json & schema, const std::string & name) {
+        if (schema.is_object() && !_check_unsupported_constraints(schema)) {
+            return "";
+        }
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1452,6 +1515,9 @@ public:
             std::string hybrid_name = name;
             std::unordered_set<std::string> ref_chain;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
+                if (comp_schema.is_object() && !_check_unsupported_constraints(comp_schema)) {
+                    return;
+                }
                 if (comp_schema.contains("$ref")) {
                     if (!comp_schema["$ref"].is_string()) {
                         _errors.push_back("Invalid $ref in allOf");
