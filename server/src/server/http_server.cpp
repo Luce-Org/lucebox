@@ -3636,7 +3636,8 @@ bool HttpServer::attach_output_constraint(SocketHandle fd, ParsedRequest & req) 
 // tools, prefix-cache overrides, stop sequences.
 bool HttpServer::parse_common_request_fields(
         SocketHandle fd, const json & body, ParsedRequest & req) {
-    req.stream = body.value("stream", false);
+    const auto * stream = non_null_request_field(body, "stream");
+    req.stream = stream && stream->get<bool>();
     req.model = config_.model_name;
     req.disk_cache_policy = config_.disk_cache_policy;
 
@@ -3811,8 +3812,8 @@ void apply_request_reasoning(
     if (body.contains("reasoning") && body["reasoning"].is_object()) {
         client_chose_thinking = true;
         const auto & reasoning = body["reasoning"];
-        if (reasoning.contains("effort")) {
-            apply_reasoning_effort(reasoning.value("effort", "high"));
+        if (const auto * effort = non_null_request_field(reasoning, "effort")) {
+            apply_reasoning_effort(effort->get<std::string>());
         } else {
             enable_thinking = true;
         }
@@ -5059,7 +5060,8 @@ bool HttpServer::serve_with_tool_checks(SocketHandle fd, ParsedRequest & req,
                                         EngineLoad::Place & waiting) {
     namespace tc = tool_checks;
     const auto started = std::chrono::steady_clock::now();
-    const bool stream = req.raw_body.value("stream", false);
+    const auto * stream_field = non_null_request_field(req.raw_body, "stream");
+    const bool stream = stream_field && stream_field->get<bool>();
     const auto include_usage = stream
         ? openai_stream_include_usage(req.raw_body) : std::nullopt;
     const std::string tool_effort = config_.default_reasoning_effort.empty()
