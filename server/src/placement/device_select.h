@@ -304,6 +304,11 @@ struct AutoPlacementRequest {
     uint64_t expert_min_bytes = 0;       // weights required on expert_device
     bool     expert_kv_overflow = false; // KV may spill from target to expert
     bool     expert_can_stream = false;  // excess experts may stream from storage
+    // Resident PFlash drafter + scoring workspace auto may place off-target
+    // (when --pflash is on for a resident-reserve arch and neither
+    // --prefill-drafter-device nor --draft-device was pinned). 0: no unplaced
+    // resident PFlash reserve.
+    uint64_t pflash_drafter_bytes = 0;
 };
 
 struct AutoPlacement {
@@ -315,14 +320,52 @@ struct AutoPlacement {
     // Single device with a drafter auto places: the GPU the drafter moves to
     // when the target's cannot also hold it; -1 leaves it on the target's.
     int         draft_gpu = -1;
+    // GPU the resident PFlash drafter moves to when auto places it off the
+    // target GPU (single device or expert parallel); -1 leaves it on the target's.
+    int         pflash_drafter_gpu = -1;
     bool        fits = false;
     std::string reason;
 };
+
+// Architectures where PFlash scores beside the resident model (no parking),
+// keeping room on the PFlash drafter's GPU for both drafter weights and the
+// per-context-token scoring workspace. Mirrors feature_gate's concurrency
+// eligibility so placement does not reserve PFlash for launches that disable it.
+inline bool pflash_uses_resident_reserve(const std::string & arch,
+                                         bool fit_ctx,
+                                         bool pflash_skip_park,
+                                         int max_concurrency) {
+    if (arch == "nemochonk") return true;
+    if (max_concurrency > 1) {
+        return arch == "qwen35" || arch_is_muse_glimmer_family(arch);
+    }
+    return arch == "qwen4exp" ||
+           (arch_is_inkling2_family(arch) && (fit_ctx || pflash_skip_park));
+}
 
 // Live placement requires queried free memory. Zero is an exhausted device,
 // not a missing measurement: falling back to total memory would select it.
 inline uint64_t auto_device_capacity(const GpuDeviceInfo & device) {
     return device.free_bytes;
+}
+
+// Pick the best available peer GPU (discrete first, then roomiest) that is
+// neither `exclude_a` nor `exclude_b` and has at least `required_bytes` free.
+inline int choose_peer_gpu(const std::vector<GpuDeviceInfo> & available,
+                           int exclude_a,
+                           int exclude_b,
+                           uint64_t required_bytes) {
+    const GpuDeviceInfo * best = nullptr;
+    for (const GpuDeviceInfo & device : available) {
+        if (device.index == exclude_a || device.index == exclude_b) continue;
+        if (device.total_bytes < required_bytes) continue;
+        if (!best || (best->integrated && !device.integrated) ||
+            (best->integrated == device.integrated &&
+             device.total_bytes > best->total_bytes)) {
+            best = &device;
+        }
+    }
+    return best ? best->index : -1;
 }
 
 // The GPU for a drafter auto places, once the target sits alone on
@@ -342,21 +385,35 @@ inline int choose_auto_draft_gpu(const std::vector<GpuDeviceInfo> & available,
     const uint64_t beside =
         auto_device_required_bytes(request.model_bytes, request.kv_bytes) +
         request.draft_bytes + request.rollback_bytes;
-    const uint64_t alone = auto_device_required_bytes(request.draft_bytes);
-    const GpuDeviceInfo * best = nullptr;
     for (const GpuDeviceInfo & device : available) {
-        if (device.index == target_index) {
-            if (device.total_bytes >= beside) return -1;
-            continue;
-        }
-        if (device.total_bytes < alone) continue;
-        if (!best || (best->integrated && !device.integrated) ||
-            (best->integrated == device.integrated &&
-             device.total_bytes > best->total_bytes)) {
-            best = &device;
+        if (device.index == target_index && device.total_bytes >= beside) {
+            return -1;
         }
     }
-    return best ? best->index : -1;
+    return choose_peer_gpu(available, target_index, -1,
+                           auto_device_required_bytes(request.draft_bytes));
+}
+
+// Whether a single candidate GPU can hold the model + KV, and — when resident
+// PFlash is enabled without an explicit drafter device — either also hold the
+// PFlash reserve beside the model (`pflash_gpu_out = -1`) or offload the PFlash
+// drafter to another available GPU (`pflash_gpu_out >= 0`).
+inline bool single_device_fits_with_pflash(const std::vector<GpuDeviceInfo> & available,
+                                           const GpuDeviceInfo & target,
+                                           const AutoPlacementRequest & request,
+                                           int & pflash_gpu_out) {
+    pflash_gpu_out = -1;
+    const uint64_t base_need = auto_device_required_bytes(request.model_bytes, request.kv_bytes);
+    if (target.total_bytes < base_need) return false;
+    if (request.pflash_drafter_bytes == 0) return true;
+    const uint64_t beside = auto_device_required_bytes(
+        request.model_bytes, sat_add_u64(request.kv_bytes, request.pflash_drafter_bytes));
+    if (target.total_bytes >= beside) return true;
+    const int peer = choose_peer_gpu(available, target.index, -1,
+                                     auto_device_required_bytes(request.pflash_drafter_bytes));
+    if (peer < 0) return false;
+    pflash_gpu_out = peer;
+    return true;
 }
 
 // `--target-device auto` over live device state. Devices another process
@@ -396,15 +453,18 @@ inline AutoPlacement choose_auto_placement(
         return placement;
     }
 
-    const uint64_t need = auto_device_required_bytes(request.model_bytes, request.kv_bytes);
+    const uint64_t split_kv_bytes = sat_add_u64(request.kv_bytes, request.pflash_drafter_bytes);
+    const uint64_t split_need = auto_device_required_bytes(request.model_bytes, split_kv_bytes);
     const GpuDeviceInfo * fastest = nullptr;  // the roomiest discrete GPU
     for (const GpuDeviceInfo & device : available) {
         if (device.integrated) continue;
         if (!fastest || device.total_bytes > fastest->total_bytes) fastest = &device;
     }
-    if (fastest && fastest->total_bytes >= need) {
+    int fastest_pflash_gpu = -1;
+    if (fastest && single_device_fits_with_pflash(available, *fastest, request, fastest_pflash_gpu)) {
         placement.gpus = {fastest->index};
         placement.draft_gpu = choose_auto_draft_gpu(available, fastest->index, request);
+        placement.pflash_drafter_gpu = fastest_pflash_gpu;
         placement.fits = true;
         placement.reason = "a discrete GPU holds the model alone" + busy_note;
         return placement;
@@ -415,7 +475,7 @@ inline AutoPlacement choose_auto_placement(
         for (const GpuDeviceInfo & device : available) {
             combined = sat_add_u64(combined, device.total_bytes);
         }
-        if (request.technique == MultiGpuTechnique::LayerSplit && combined >= need) {
+        if (request.technique == MultiGpuTechnique::LayerSplit && combined >= split_need) {
             placement.technique = MultiGpuTechnique::LayerSplit;
             for (const GpuDeviceInfo & device : available) {
                 placement.gpus.push_back(device.index);
@@ -428,13 +488,17 @@ inline AutoPlacement choose_auto_placement(
         if (request.technique == MultiGpuTechnique::ExpertParallel) {
             bool any_single_fits = false;
             for (const GpuDeviceInfo & device : available) {
-                if (device.total_bytes >= need) { any_single_fits = true; break; }
+                int dummy_pf = -1;
+                if (single_device_fits_with_pflash(available, device, request, dummy_pf)) {
+                    any_single_fits = true;
+                    break;
+                }
             }
-            const uint64_t t_need = sat_add_u64(
+            const uint64_t base_t_need = sat_add_u64(
                 sat_add_u64(request.target_min_bytes,
                             request.expert_kv_overflow ? 0 : request.kv_bytes),
                 auto_device_margin(request.target_min_bytes));
-            const uint64_t e_need = sat_add_u64(
+            const uint64_t base_e_need = sat_add_u64(
                 request.expert_min_bytes, auto_device_margin(request.expert_min_bytes));
             const uint64_t fixed = sat_add_u64(request.target_min_bytes, request.expert_min_bytes);
             const uint64_t flex_weights =
@@ -445,6 +509,7 @@ inline AutoPlacement choose_auto_placement(
             struct Candidate {
                 int      target = -1;
                 int      expert = -1;
+                int      pflash_gpu = -1;
                 bool     streams = false;
                 bool     target_discrete = false;
                 bool     expert_discrete = false;
@@ -462,37 +527,67 @@ inline AutoPlacement choose_auto_placement(
                     -c.expert);
             };
             Candidate best;
+            auto consider = [&](const GpuDeviceInfo & target, const GpuDeviceInfo & expert,
+                                uint64_t t_need, uint64_t e_need, int pf_gpu) -> bool {
+                if (target.total_bytes < t_need || expert.total_bytes < e_need) return false;
+                const uint64_t t_spare = target.total_bytes - t_need;
+                const uint64_t e_spare = expert.total_bytes - e_need;
+                const uint64_t total_spare = sat_add_u64(t_spare, e_spare);
+                const bool resident = total_spare >= shared_need;
+                if (!resident && !request.expert_can_stream) return false;
+                Candidate cand;
+                cand.target = target.index;
+                cand.expert = expert.index;
+                cand.pflash_gpu = pf_gpu;
+                cand.streams = !resident;
+                cand.target_discrete = !target.integrated;
+                cand.expert_discrete = !expert.integrated;
+                cand.combined = sat_add_u64(target.total_bytes, expert.total_bytes);
+                cand.headroom = resident
+                    ? std::min(std::min(t_spare, e_spare), (total_spare - shared_need) / 2)
+                    : 0;
+                if (best.target < 0 || rank(cand) > rank(best)) best = cand;
+                return resident;
+            };
             for (const GpuDeviceInfo & target : available) {
                 if (target.integrated && any_single_fits) continue;
-                if (target.total_bytes < t_need) continue;
+                if (target.total_bytes < base_t_need) continue;
                 for (const GpuDeviceInfo & expert : available) {
-                    if (expert.index == target.index || expert.total_bytes < e_need) continue;
+                    if (expert.index == target.index || expert.total_bytes < base_e_need) continue;
                     if (request.paged_expert_parallel &&
                         (compiled_placement_backend() != PlacementBackend::Hip ||
                          target.arch != "gfx1201" || expert.arch != "gfx1151")) {
                         continue;
                     }
-                    const uint64_t t_spare = target.total_bytes - t_need;
-                    const uint64_t e_spare = expert.total_bytes - e_need;
-                    const uint64_t total_spare = sat_add_u64(t_spare, e_spare);
-                    const bool resident = total_spare >= shared_need;
-                    if (!resident && !request.expert_can_stream) continue;
-                    Candidate cand;
-                    cand.target = target.index;
-                    cand.expert = expert.index;
-                    cand.streams = !resident;
-                    cand.target_discrete = !target.integrated;
-                    cand.expert_discrete = !expert.integrated;
-                    cand.combined = sat_add_u64(target.total_bytes, expert.total_bytes);
-                    cand.headroom = resident
-                        ? std::min(std::min(t_spare, e_spare), (total_spare - shared_need) / 2)
-                        : 0;
-                    if (best.target < 0 || rank(cand) > rank(best)) best = cand;
+                    if (request.pflash_drafter_bytes == 0) {
+                        consider(target, expert, base_t_need, base_e_need, -1);
+                    } else {
+                        // Keep PFlash on the target GPU when it fits there beside
+                        // the resident pair; only offload to the expert GPU or a
+                        // 3rd peer when the target cannot hold its reserve.
+                        const bool fits_on_target = consider(
+                            target, expert,
+                            sat_add_u64(base_t_need, request.pflash_drafter_bytes),
+                            base_e_need, -1);
+                        if (!fits_on_target) {
+                            consider(target, expert,
+                                     base_t_need,
+                                     sat_add_u64(base_e_need, request.pflash_drafter_bytes),
+                                     expert.index);
+                            const int peer = choose_peer_gpu(
+                                available, target.index, expert.index,
+                                auto_device_required_bytes(request.pflash_drafter_bytes));
+                            if (peer >= 0) {
+                                consider(target, expert, base_t_need, base_e_need, peer);
+                            }
+                        }
+                    }
                 }
             }
             if (best.target >= 0) {
                 placement.technique = MultiGpuTechnique::ExpertParallel;
                 placement.gpus = {best.target, best.expert};
+                placement.pflash_drafter_gpu = best.pflash_gpu;
                 expert_parallel_streams = best.streams;
             }
         }
@@ -507,8 +602,32 @@ inline AutoPlacement choose_auto_placement(
         }
     }
 
-    const AutoDeviceChoice single = choose_auto_target_device(
-        available, request.model_bytes, request.kv_bytes);
+    AutoDeviceChoice single = choose_auto_target_device(
+        available, request.model_bytes, split_kv_bytes);
+    int single_pflash_gpu = -1;
+    if (!single.fits && request.pflash_drafter_bytes > 0) {
+        // Check if an available GPU holds model + KV alone while another holds
+        // the PFlash drafter (discrete first, then first integrated that fits).
+        const GpuDeviceInfo * best_single = nullptr;
+        int best_pf = -1;
+        for (const GpuDeviceInfo & device : available) {
+            int pf = -1;
+            if (!single_device_fits_with_pflash(available, device, request, pf)) continue;
+            if (!best_single || (best_single->integrated && !device.integrated) ||
+                (!device.integrated && device.total_bytes > best_single->total_bytes)) {
+                best_single = &device;
+                best_pf = pf;
+            }
+        }
+        if (best_single) {
+            single.index = best_single->index;
+            single.fits = true;
+            single.reason = best_single->integrated
+                ? "first integrated GPU that fits the model"
+                : "roomiest discrete GPU that fits the model";
+            single_pflash_gpu = best_pf;
+        }
+    }
     if (!single.fits && !request.can_offload) {
         if (available.size() >= 2) {
             if (request.technique == MultiGpuTechnique::ExpertParallel) {
@@ -530,6 +649,7 @@ inline AutoPlacement choose_auto_placement(
     placement.gpus = {single.index};
     if (single.fits) {
         placement.draft_gpu = choose_auto_draft_gpu(available, single.index, request);
+        placement.pflash_drafter_gpu = single_pflash_gpu;
     }
     placement.fits = single.fits;
     placement.reason = (single.fits ? single.reason

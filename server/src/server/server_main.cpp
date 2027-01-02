@@ -511,6 +511,7 @@ struct ModelOptions {
     bool target_device_auto = false;   // --target-device auto
     bool target_device_from_env = false;  // the device came from LUCE_TARGET_DEVICE
     bool draft_device_set = false;     // --draft-device given explicitly
+    bool pflash_pin_rejected = false;  // --pflash auto dropped an invalid/busy pinned drafter GPU
     std::optional<DevicePlacement> pflash_drafter_device;  // --prefill-drafter-device
     bool pflash_set = false;           // --pflash on|off given explicitly (unset: auto)
     bool pflash_threshold_set = false; // --prefill-threshold given explicitly
@@ -1587,7 +1588,7 @@ static int qwen4exp_kvflash_pool(const ModelOptions & model) {
 // cache-type flags (already validated) as overrides; 0 when the family is not
 // estimated or when `--max-ctx auto` sizes itself to the chosen devices.
 static uint64_t model_kv_cache_bytes(const ModelOptions & model) {
-    if (model.bargs.device.fit_ctx) return 0;
+    if (model.bargs.device.fit_ctx || model.bargs.model_path.empty()) return 0;
     const std::string arch = inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
     auto override_type = [](const std::string & name) {
         return name.empty() ? GGML_TYPE_COUNT : luce::parse_kv_type(name.c_str());
@@ -1622,13 +1623,15 @@ static AutoPlacement plan_auto_placement(const std::vector<GpuDeviceInfo> & devi
                                          bool allow_multi_gpu,
                                          uint64_t draft_bytes = 0,
                                          uint64_t rollback_bytes = 0,
-                                         int qwen4_kvflash_pool = 0) {
+                                         int qwen4_kvflash_pool = 0,
+                                         uint64_t pflash_drafter_bytes = 0) {
     const std::string arch = inspect_gguf_model_info(args.model_path.c_str()).arch;
     AutoPlacementRequest request;
     request.model_bytes = mem.total_bytes;
     request.kv_bytes = kv_bytes;
     request.draft_bytes = draft_bytes;
     request.rollback_bytes = rollback_bytes;
+    request.pflash_drafter_bytes = pflash_drafter_bytes;
     if (mem.has_expert_split) {
         request.target_min_bytes =
             arch_is_inkling2_family(arch) ? mem.total_bytes : mem.dense_bytes;
@@ -1723,19 +1726,22 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     const uint64_t model_bytes = mem.total_bytes;
     // One sequence at --max-ctx must fit (or all slots for full-cache models);
     // paged serving and `--max-ctx auto` size themselves from remaining memory.
-    // Concurrent PFlash reserves device memory beside the target GPU; include
-    // that reserve conservatively while auto picks a target GPU (exact colocation
-    // with --draft-device is resolved immediately after auto placement).
-    uint64_t pflash_reserve_bytes = (uint64_t) model.bargs.kv_pool_reserve_bytes;
+    // Resident PFlash reserves device memory beside the model on the PFlash
+    // drafter's GPU (weights + per-context-token scoring workspace). When the
+    // user did not pin --prefill-drafter-device / --draft-device, pass it to
+    // auto placement so a fast discrete GPU can hold the model alone while the
+    // PFlash drafter moves to another GPU, or auto falls back to a larger GPU.
+    uint64_t pflash_reserve_bytes = 0;
+    uint64_t pflash_auto_bytes = 0;
     int pflash_explicit_gpu = -1;
-    if (pflash_reserve_bytes == 0 && model.sconfig.pflash) {
+    if (model.sconfig.pflash) {
         const std::string auto_arch =
             inspect_gguf_model_info(model.bargs.model_path.c_str()).arch;
-        const bool needs_resident_pflash =
-            auto_arch == "nemochonk" ||
-            (model.bargs.max_concurrency > 1 &&
-             (auto_arch == "qwen35" ||
-              luce::common::arch_is_muse_glimmer_family(auto_arch)));
+        const bool needs_resident_pflash = pflash_uses_resident_reserve(
+            auto_arch, model.bargs.device.fit_ctx, model.sconfig.pflash_skip_park,
+            model.bargs.max_concurrency);
+        // --prefill-drafter-device with --target-device auto is already refused
+        // by pflash_drafter_device_refusal(); only --draft-device can pin here.
         const bool local_drafter =
             !model.draft_device_set ||
             resolved_placement_backend(model.bargs.draft_device.backend) ==
@@ -1744,25 +1750,49 @@ static bool resolve_auto_target_device(ModelOptions & model) {
             std::error_code size_error;
             const auto drafter_bytes =
                 std::filesystem::file_size(model.sconfig.pflash_drafter_path, size_error);
-            pflash_reserve_bytes = (uint64_t) pflash_concurrent_reserve_bytes(
-                size_error ? 0 : (long long) drafter_bytes, model.bargs.device.max_ctx);
+            // --max-ctx auto starts at the trained context and shrinks inside
+            // the backend; charge only the minimum viable context here so
+            // single-GPU fitting is not rejected prematurely.
+            const int reserve_ctx = model.bargs.device.fit_ctx
+                ? std::min(model.bargs.device.max_ctx, 4096)
+                : model.bargs.device.max_ctx;
+            const uint64_t reserve = (uint64_t) pflash_concurrent_reserve_bytes(
+                size_error ? 0 : (long long) drafter_bytes, reserve_ctx);
             if (model.draft_device_set && model.bargs.draft_device.gpu >= 0) {
+                pflash_reserve_bytes = reserve;
                 pflash_explicit_gpu = model.bargs.draft_device.gpu;
+            } else {
+                pflash_auto_bytes = reserve;
             }
         }
     }
     std::vector<GpuDeviceInfo> placement_devices = devices;
+    bool pinned_pflash_invalid = false;
+    std::string pinned_pflash_reason;
+    uint64_t pinned_pflash_orig_cap = 0;
     if (pflash_explicit_gpu >= 0 && pflash_reserve_bytes > 0) {
-        for (GpuDeviceInfo & d : placement_devices) {
-            if (d.index == pflash_explicit_gpu) {
-                d.free_bytes = d.free_bytes > pflash_reserve_bytes
-                    ? (d.free_bytes - pflash_reserve_bytes) : 0;
+        const auto it = std::find_if(placement_devices.begin(), placement_devices.end(),
+            [&](const GpuDeviceInfo & d) { return d.index == pflash_explicit_gpu; });
+        if (it == placement_devices.end()) {
+            pinned_pflash_invalid = true;
+            pinned_pflash_reason = "pinned PFlash GPU " + std::to_string(pflash_explicit_gpu) +
+                                   " was not found";
+        } else if (it->busy) {
+            pinned_pflash_invalid = true;
+            pinned_pflash_reason = "pinned PFlash GPU " + std::to_string(pflash_explicit_gpu) +
+                                   " is busy" + (it->busy_by.empty() ? "" : " (" + it->busy_by + ")");
+        } else {
+            pinned_pflash_orig_cap = auto_device_capacity(*it);
+            if (pinned_pflash_orig_cap < pflash_reserve_bytes) {
+                pinned_pflash_invalid = true;
+                pinned_pflash_reason = "pinned PFlash GPU " + std::to_string(pflash_explicit_gpu) +
+                                       " does not have enough free memory for its PFlash reserve";
+            } else {
+                it->free_bytes = pinned_pflash_orig_cap - pflash_reserve_bytes;
             }
         }
     }
-    const uint64_t kv_bytes = sat_add_u64(
-        model_kv_cache_bytes(model),
-        pflash_explicit_gpu >= 0 ? 0 : pflash_reserve_bytes);
+    const uint64_t kv_bytes = model_kv_cache_bytes(model);
     for (const GpuDeviceInfo & device : devices) {
         std::fprintf(stderr,
             "[server] --target-device auto: %s:%d (%s, %s) %.1f GiB free%s%s\n",
@@ -1773,19 +1803,68 @@ static bool resolve_auto_target_device(ModelOptions & model) {
     uint64_t draft_bytes = 0, rollback_bytes = 0;
     auto_drafter_bytes(model, draft_bytes, rollback_bytes);
     const bool allow_multi_gpu = !model.profile || model.profile_by_default;
-    const AutoPlacement placement = plan_auto_placement(
-        placement_devices, model.bargs, mem, kv_bytes,
-        allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model));
-    if (placement.gpus.empty()) {
+    AutoPlacement placement = pinned_pflash_invalid
+        ? AutoPlacement{}
+        : plan_auto_placement(
+              placement_devices, model.bargs, mem, kv_bytes,
+              allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model),
+              pflash_auto_bytes);
+    if (!pinned_pflash_invalid && pflash_explicit_gpu >= 0 && pflash_reserve_bytes > 0 &&
+        !placement.gpus.empty()) {
+        const bool pinned_on_model = std::find(placement.gpus.begin(), placement.gpus.end(),
+                                               pflash_explicit_gpu) != placement.gpus.end();
+        if (!pinned_on_model && pinned_pflash_orig_cap < auto_device_required_bytes(pflash_reserve_bytes)) {
+            pinned_pflash_invalid = true;
+            pinned_pflash_reason = "pinned PFlash GPU " + std::to_string(pflash_explicit_gpu) +
+                                   " does not have enough free memory for its PFlash reserve";
+            placement.gpus.clear();
+        }
+    }
+    uint64_t active_pflash_bytes =
+        pflash_auto_bytes > 0 ? pflash_auto_bytes
+                              : (pflash_explicit_gpu >= 0 ? pflash_reserve_bytes : 0);
+    if ((pinned_pflash_invalid || placement.gpus.empty()) &&
+        active_pflash_bytes > 0 && !model.pflash_set) {
+        const AutoPlacement without_pflash = plan_auto_placement(
+            devices, model.bargs, mem, model_kv_cache_bytes(model),
+            allow_multi_gpu, draft_bytes, rollback_bytes, qwen4exp_kvflash_pool(model),
+            /*pflash_drafter_bytes=*/0);
+        if (!without_pflash.gpus.empty()) {
+            if (pinned_pflash_invalid) {
+                std::fprintf(stderr, "[server] PFlash off: %s\n", pinned_pflash_reason.c_str());
+                model.pflash_pin_rejected = true;
+            } else {
+                std::fprintf(stderr,
+                    "[server] PFlash off: --target-device auto found no GPU with room for its %.1f GiB reserve\n",
+                    bytes_to_gib(active_pflash_bytes));
+            }
+            model.sconfig.pflash = false;
+            pflash_auto_bytes = 0;
+            pflash_reserve_bytes = 0;
+            pflash_explicit_gpu = -1;
+            active_pflash_bytes = 0;
+            pinned_pflash_invalid = false;
+            placement = without_pflash;
+        }
+    }
+    if (pinned_pflash_invalid || placement.gpus.empty()) {
+        const std::string & reason = pinned_pflash_invalid ? pinned_pflash_reason : placement.reason;
+        std::string pflash_note;
+        if (active_pflash_bytes > 0) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), " + %.1f GiB PFlash", bytes_to_gib(active_pflash_bytes));
+            pflash_note = buf;
+        }
         if (mem.has_expert_split) {
             std::fprintf(stderr,
-                "[server] --target-device auto: %s (%.1f GiB model [%.1f GiB dense + %.1f GiB experts] + %.1f GiB KV)\n",
-                placement.reason.c_str(), bytes_to_gib(model_bytes),
+                "[server] --target-device auto: %s (%.1f GiB model [%.1f GiB dense + %.1f GiB experts] + %.1f GiB KV%s)\n",
+                reason.c_str(), bytes_to_gib(model_bytes),
                 bytes_to_gib(mem.dense_bytes), bytes_to_gib(mem.expert_bytes),
-                bytes_to_gib(kv_bytes));
+                bytes_to_gib(kv_bytes), pflash_note.c_str());
         } else {
-            std::fprintf(stderr, "[server] --target-device auto: %s (%.1f GiB model + %.1f GiB KV)\n",
-                         placement.reason.c_str(), bytes_to_gib(model_bytes), bytes_to_gib(kv_bytes));
+            std::fprintf(stderr, "[server] --target-device auto: %s (%.1f GiB model + %.1f GiB KV%s)\n",
+                         reason.c_str(), bytes_to_gib(model_bytes),
+                         bytes_to_gib(kv_bytes), pflash_note.c_str());
         }
         return false;
     }
@@ -1869,6 +1948,19 @@ static bool resolve_auto_target_device(ModelOptions & model) {
             placement_backend_name(backend), target.gpu,
             bytes_to_gib(draft_bytes), bytes_to_gib(rollback_bytes));
     }
+    if (placement.pflash_drafter_gpu >= 0) {
+        DevicePlacement pf_dev;
+        pf_dev.backend = backend;
+        pf_dev.gpu = placement.pflash_drafter_gpu;
+        model.pflash_drafter_device = pf_dev;
+        model.bargs.kvflash_drafter_gpu = pf_dev.gpu;
+        std::fprintf(stderr,
+            "[server] --target-device auto: PFlash drafter on %s:%d: beside the model on %s:%d its %.1f GiB "
+            "reserve does not fit\n",
+            placement_backend_name(backend), placement.pflash_drafter_gpu,
+            placement_backend_name(backend), target.gpu,
+            bytes_to_gib(pflash_auto_bytes));
+    }
     return true;
 }
 
@@ -1876,8 +1968,9 @@ static bool resolve_auto_target_device(ModelOptions & model) {
 // the fixed one is too small for the model and a different one is available.
 static void print_target_device_hint(const std::string & model_path,
                                      const DevicePlacement & target,
-                                     uint64_t kv_bytes) {
-    if (target.is_multi_device()) return;
+                                     uint64_t kv_bytes,
+                                     bool has_prefill_drafter_device = false) {
+    if (model_path.empty() || target.is_multi_device()) return;
     const std::vector<GpuDeviceInfo> devices = enumerate_gpu_devices();
     const uint64_t model_bytes = gguf_model_memory(model_path).total_bytes;
     if (devices.size() < 2 || model_bytes == 0) return;
@@ -1890,11 +1983,12 @@ static void print_target_device_hint(const std::string & model_path,
     const char * backend = placement_backend_name(compiled_placement_backend());
     std::fprintf(stderr,
         "[server] hint: the %.1f GiB model is too large for %s:%d (%s, %.1f GiB). "
-        "%s:%d (%s, %s, %.1f GiB) is the better fit: pass --target-device %s:%d "
-        "or --target-device auto (see --list-devices).\n",
+        "%s:%d (%s, %s, %.1f GiB) is the better fit: pass --target-device %s:%d"
+        "%s (see --list-devices).\n",
         bytes_to_gib(model_bytes), backend, target.gpu, current.name.c_str(),
         bytes_to_gib(current.total_bytes), backend, choice.index, better.name.c_str(),
-        better.arch.c_str(), bytes_to_gib(better.total_bytes), backend, choice.index);
+        better.arch.c_str(), bytes_to_gib(better.total_bytes), backend, choice.index,
+        has_prefill_drafter_device ? "" : " or --target-device auto");
 }
 
 // --expert-device: in-process expert parallelism. For DeepSeek4 the flag is the
@@ -2202,10 +2296,8 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     // drafter's room kept free on the drafter's GPU: its weights and the
     // scoring workspace per prompt token measured for concurrent Qwen3.5 (the
     // same drafter, whatever the target).
-    const std::string pflash_arch = sconfig.pflash
-        ? inspect_gguf_model_info(bargs.model_path.c_str()).arch
-        : std::string();
     if (sconfig.pflash) {
+        const std::string pflash_arch = inspect_gguf_model_info(bargs.model_path.c_str()).arch;
         const DevicePlacement eff_pflash_dev =
             pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device);
         const bool same_backend =
@@ -2217,6 +2309,9 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         const bool drafter_on_any_target = same_backend &&
             std::find(target_gpus.begin(), target_gpus.end(),
                       eff_pflash_dev.gpu) != target_gpus.end();
+        const bool drafter_on_model_gpu = drafter_on_any_target ||
+            (model.expert_device && same_backend &&
+             eff_pflash_dev.gpu == model.expert_device->gpu);
         const bool concurrent_paged_pflash =
             bargs.max_concurrency > 1 &&
             (pflash_arch == "qwen35" ||
@@ -2242,28 +2337,26 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
                 "[server] PFlash drafter on gpu %d, apart from the target: nothing reserved "
                 "or parked on the target's GPU\n", eff_pflash_dev.gpu);
         }
-    }
-    const bool pflash_resident_reserve =
-        pflash_arch == "qwen4exp" ||
-        pflash_arch == "nemochonk" ||
-        (luce::common::arch_is_inkling2_family(pflash_arch) &&
-         (bargs.device.fit_ctx || sconfig.pflash_skip_park));
-    if (pflash_resident_reserve) {
-        std::error_code size_error;
-        const auto drafter_bytes =
-            std::filesystem::file_size(sconfig.pflash_drafter_path, size_error);
-        bargs.pflash_reserve_gpu =
-            pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device).gpu;
-        bargs.pflash_reserve_bytes = size_error ? 0 : (long long) drafter_bytes;
-        bargs.pflash_reserve_bytes_per_token = kPFlashScoringBytesPerToken;
-        // Parking would drop and reload the whole model for every prompt.
-        sconfig.pflash_skip_park = true;
-        std::fprintf(stderr,
-            "[server] PFlash: the drafter scores beside the resident model (--prefill-skip-park); where the model "
-            "plans its context on gpu %d (target or expert device) it keeps %.2f GiB plus %lld KiB per context "
-            "token free there for it\n",
-            bargs.pflash_reserve_gpu,
-            bargs.pflash_reserve_bytes / 1073741824.0, kPFlashScoringBytesPerToken / 1024);
+        const bool pflash_resident_reserve =
+            drafter_on_model_gpu && !concurrent_paged_pflash &&
+            pflash_uses_resident_reserve(pflash_arch, bargs.device.fit_ctx,
+                                         sconfig.pflash_skip_park, bargs.max_concurrency);
+        if (pflash_resident_reserve) {
+            std::error_code size_error;
+            const auto drafter_bytes =
+                std::filesystem::file_size(sconfig.pflash_drafter_path, size_error);
+            bargs.pflash_reserve_gpu = eff_pflash_dev.gpu;
+            bargs.pflash_reserve_bytes = size_error ? 0 : (long long) drafter_bytes;
+            bargs.pflash_reserve_bytes_per_token = kPFlashScoringBytesPerToken;
+            // Parking would drop and reload the whole model for every prompt.
+            sconfig.pflash_skip_park = true;
+            std::fprintf(stderr,
+                "[server] PFlash: the drafter scores beside the resident model (--prefill-skip-park); where the model "
+                "plans its context on gpu %d (target or expert device) it keeps %.2f GiB plus %lld KiB per context "
+                "token free there for it\n",
+                bargs.pflash_reserve_gpu,
+                bargs.pflash_reserve_bytes / 1073741824.0, kPFlashScoringBytesPerToken / 1024);
+        }
     }
 
     // Explicit --cache-type-* overrides enter the request here; the qwen35
@@ -2353,6 +2446,21 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         : kvflash_pool_requested(kvflash_config)
             ? KvFlashRequest::Auto
             : KvFlashRequest::Off;
+    // Resolve the effective local PFlash/KVFlash drafter GPU before
+    // prepare_backend() moves bargs into BackendPlan, only when PFlash is
+    // active or an explicit drafter device was pinned and not rejected.
+    if (!sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0 &&
+        (sconfig.pflash || model.pflash_drafter_device.has_value() ||
+         (model.draft_device_set && !model.pflash_pin_rejected))) {
+        const DevicePlacement eff_pf =
+            pflash_drafter_device(bargs.draft_device, model.pflash_drafter_device);
+        const bool same_backend =
+            resolved_placement_backend(bargs.device.backend) ==
+            resolved_placement_backend(eff_pf.backend);
+        if (same_backend && eff_pf.gpu >= 0) {
+            bargs.kvflash_drafter_gpu = eff_pf.gpu;
+        }
+    }
     // --pflash auto: a launch PFlash cannot combine with (paged attention without concurrency, tensor
     // parallelism, ...) is admitted with PFlash off instead of refused.
     const bool pflash_auto = sconfig.pflash && !model.pflash_set;
@@ -2363,7 +2471,13 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
         pflash_off_args.pflash_reserve_gpu = -1;   // no drafter to keep room for
         pflash_off_args.pflash_reserve_bytes = 0;
         pflash_off_args.pflash_reserve_bytes_per_token = 0;
+        if (!model.draft_device_set && !model.pflash_drafter_device) {
+            pflash_off_args.kvflash_drafter_gpu = -1;
+        }
     }
+    // Snapshot base KV bytes before prepare_backend() moves bargs so a failed
+    // create_backend() hint never reads a moved-from model_path.
+    const uint64_t base_hint_kv_bytes = model_kv_cache_bytes(model);
     BackendPreparation backend_preparation = [&]() -> BackendPreparation {
         BackendPreparation first = prepare_backend(std::move(bargs), backend_admission);
         const auto * failure = std::get_if<BackendPreparationFailure>(&first);
@@ -2485,10 +2599,6 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
             backend_placement.remote_draft,
             sconfig.pflash);
     sconfig.pflash_drafter_gpu = pflash_placement.drafter_gpu;
-    if (!pflash_placement.remote_drafter && pflash_placement.drafter_gpu >= 0 &&
-        !sconfig.pflash_drafter_path.empty() && bargs.kvflash_drafter_gpu < 0) {
-        bargs.kvflash_drafter_gpu = pflash_placement.drafter_gpu;
-    }
     {
         std::vector<int> target_gpus = backend_placement.target.is_multi_device()
             ? backend_placement.target.layer_split_gpus
@@ -2680,8 +2790,21 @@ static int load_model(ModelOptions & model, LoadedModel & loaded, bool multi_mod
     if (!backend_owner) {
         std::fprintf(stderr, "[server] backend creation failed\n");
         if (!model.expert_device) {
-            print_target_device_hint(backend_model.path, backend_placement.target,
-                                     model_kv_cache_bytes(model));
+            const uint64_t admitted_pflash_reserve =
+                backend_cache.kv_pool_reserve_bytes > 0
+                    ? (uint64_t) backend_cache.kv_pool_reserve_bytes
+                    : (backend_cache.pflash_reserve_gpu >= 0 &&
+                       backend_cache.pflash_reserve_gpu == backend_placement.target.gpu
+                           ? (uint64_t) pflash_concurrent_reserve_bytes(
+                                 backend_cache.pflash_reserve_bytes,
+                                 backend_placement.target.fit_ctx
+                                     ? std::min(backend_placement.target.max_ctx, 4096)
+                                     : backend_placement.target.max_ctx)
+                           : 0ULL);
+            print_target_device_hint(
+                backend_model.path, backend_placement.target,
+                sat_add_u64(base_hint_kv_bytes, admitted_pflash_reserve),
+                model.pflash_drafter_device.has_value());
         }
         return 1;
     }

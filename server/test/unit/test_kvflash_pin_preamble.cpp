@@ -174,3 +174,15 @@ TEST_CASE(KvflashPinPreambleFixture, preamble_gate_requires_every_id) {
     CHECK(kvflash_preamble_gate(-1, SYS) == "<|im_start|> id missing");
     CHECK(kvflash_preamble_gate(S, -1) == "system id missing");
 }
+
+TEST_CASE(KvflashPinPreambleFixture, preamble_reserve_that_leaves_no_history_is_off) {
+    // Like a missing <|im_start|> id, a reserve the pool cannot hold turns the pin off (the backend logs why).
+    const int ct = 64;
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 0, ct) == 0);
+    CHECK(kvflash_preamble_reserve_in_pool(0, 1152, ct) == 0);              // KVFlash off stays off
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 1100, ct) == 1152);       // rounded up to a chunk
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 16320, ct) == 16320);     // one chunk of history left
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 16384, ct) == 0);         // reserve == pool
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 20000, ct) == 0);         // reserve > pool
+    CHECK(kvflash_preamble_reserve_in_pool(16384, 1152, 0) == 0);           // unusable chunk size
+}
